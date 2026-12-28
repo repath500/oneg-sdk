@@ -10,7 +10,7 @@ import {
   selectSandboxProvider
 } from '../sandboxes/index.mjs'
 
-const SDK_VERSION = '0.1.0'
+const SDK_VERSION = '0.2.0'
 
 const PROVIDER_CATALOG = Object.freeze([
   {
@@ -62,20 +62,93 @@ const PROVIDER_CATALOG = Object.freeze([
     notes: 'Vercel AI Gateway (pairs with Vercel Sandbox or OIDC auth)'
   },
   {
+    id: 'groq',
+    envVars: ['GROQ_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Groq fast inference preset (api.groq.com/openai/v1)'
+  },
+  {
+    id: 'together',
+    envVars: ['TOGETHER_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Together AI open-weights preset (api.together.xyz/v1)'
+  },
+  {
+    id: 'deepseek',
+    envVars: ['DEEPSEEK_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: true,
+    notes: 'DeepSeek Chat Completions preset (api.deepseek.com/v1)'
+  },
+  {
+    id: 'xai',
+    envVars: ['XAI_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'xAI Grok preset (api.x.ai/v1)'
+  },
+  {
+    id: 'fireworks',
+    envVars: ['FIREWORKS_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Fireworks AI preset (api.fireworks.ai/inference/v1)'
+  },
+  {
+    id: 'mistral',
+    envVars: ['MISTRAL_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Mistral AI preset (api.mistral.ai/v1)'
+  },
+  {
+    id: 'cerebras',
+    envVars: ['CEREBRAS_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Cerebras ultra-fast inference preset (api.cerebras.ai/v1)'
+  },
+  {
+    id: 'ollama',
+    envVars: ['OLLAMA_BASE_URL', 'OLLAMA_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Local Ollama OpenAI-compatible server (default http://127.0.0.1:11434/v1, no key required)'
+  },
+  {
+    id: 'lmstudio',
+    envVars: ['LMSTUDIO_BASE_URL', 'LMSTUDIO_API_KEY'],
+    streaming: true,
+    multiTool: true,
+    promptCaching: false,
+    notes: 'Local LM Studio OpenAI-compatible server (default http://127.0.0.1:1234/v1, no key required)'
+  },
+  {
     id: 'openai-compatible',
     envVars: ['OPENAI_COMPATIBLE_API_KEY', 'OPENAI_BASE_URL'],
     streaming: true,
     multiTool: true,
     promptCaching: false,
-    notes: 'Any OpenAI-compatible inference endpoint (vLLM, Together, Groq, Ollama)'
+    notes: 'Any OpenAI-compatible inference endpoint (vLLM, LiteLLM, custom gateways)'
   }
 ])
 
 const HARNESS_CATALOG = Object.freeze([
   {
     id: 'blood',
+    alias: 'agentred',
     kind: 'native',
-    notes: 'Turnkeep native Blood deterministic reducer + SQLite WAL journal + fresh-sandbox verification'
+    notes: 'AgentRed (native Blood) deterministic reducer + SQLite WAL journal + fresh-sandbox verification'
   },
   {
     id: 'opencode',
@@ -90,7 +163,27 @@ const HARNESS_CATALOG = Object.freeze([
   {
     id: 'claude-code',
     kind: 'external',
-    notes: 'Claude Code harness route (Anthropic provider)'
+    notes: 'Claude Code CLI adapter (host-side relay, headless JSON output)'
+  },
+  {
+    id: 'aider',
+    kind: 'external',
+    notes: 'Aider CLI adapter (--yes-always --no-git, host-side relay)'
+  },
+  {
+    id: 'goose',
+    kind: 'external',
+    notes: 'Goose CLI adapter (requires explicit shell: enabled, host-side relay)'
+  },
+  {
+    id: 'amp',
+    kind: 'external',
+    notes: 'Amp CLI adapter (requires explicit shell: enabled and Amp-compatible relay)'
+  },
+  {
+    id: 'custom',
+    kind: 'external',
+    notes: 'Bring any coding CLI via createCustomHarness({ id, buildInvocation, parseOutput })'
   }
 ])
 
@@ -109,6 +202,21 @@ const SANDBOX_ENV_HINTS = Object.freeze({
     envVars: ['E2B_API_KEY'],
     isolation: 'Ephemeral Firecracker microVM with allowInternetAccess: false',
     nativeSizes: ['custom cpuCount/memoryMB']
+  },
+  daytona: {
+    envVars: ['DAYTONA_API_KEY', 'DAYTONA_BASE_URL'],
+    isolation: 'Cloud sandbox via Daytona REST API (networkBlockAll requested; tiers 1-2 org policies may allow registries)',
+    nativeSizes: ['custom cpu/memoryGB/diskGB']
+  },
+  fly: {
+    envVars: ['FLY_API_TOKEN', 'FLY_APP_NAME'],
+    isolation: 'Fly Machines microVM with app network policy installed before create (use a dedicated app with no secrets)',
+    nativeSizes: ['custom cpus/memoryMB']
+  },
+  modal: {
+    envVars: ['MODAL_TOKEN_ID', 'MODAL_TOKEN_SECRET', 'MODAL_BASE_URL'],
+    isolation: 'Modal sandbox via user-run gateway REST proxy (block_network: true)',
+    nativeSizes: ['custom cpu/memoryMB']
   },
   docker: {
     envVars: ['DOCKER_HOST'],
@@ -155,12 +263,24 @@ export function detectEnvironment(env = process.env) {
       anthropic: has('ANTHROPIC_API_KEY'),
       google: has('GOOGLE_API_KEY') || has('GEMINI_API_KEY'),
       'vercel-gateway': has('AI_GATEWAY_API_KEY') || has('VERCEL_OIDC_TOKEN'),
+      groq: has('GROQ_API_KEY'),
+      together: has('TOGETHER_API_KEY'),
+      deepseek: has('DEEPSEEK_API_KEY'),
+      xai: has('XAI_API_KEY'),
+      fireworks: has('FIREWORKS_API_KEY'),
+      mistral: has('MISTRAL_API_KEY'),
+      cerebras: has('CEREBRAS_API_KEY'),
+      ollama: has('OLLAMA_BASE_URL') || has('OLLAMA_HOST'),
+      lmstudio: has('LMSTUDIO_BASE_URL'),
       'openai-compatible': has('OPENAI_COMPATIBLE_API_KEY') && has('OPENAI_BASE_URL')
     },
     sandboxes: {
       boat: has('BOAT_API_KEY'),
       vercel: (has('VERCEL_TOKEN') || has('VERCEL_OIDC_TOKEN')) && has('VERCEL_PROJECT_ID'),
       e2b: has('E2B_API_KEY'),
+      daytona: has('DAYTONA_API_KEY'),
+      fly: has('FLY_API_TOKEN') && has('FLY_APP_NAME'),
+      modal: has('MODAL_TOKEN_ID') && has('MODAL_TOKEN_SECRET') && has('MODAL_BASE_URL'),
       docker: true
     },
     integrations: {
@@ -218,12 +338,21 @@ export function resolveProviderConfigFromEnv(providerArg, env = process.env, def
       'openai-direct',
       'google',
       'vercel-gateway',
-      'openai-compatible'
+      'groq',
+      'deepseek',
+      'together',
+      'xai',
+      'fireworks',
+      'mistral',
+      'cerebras',
+      'openai-compatible',
+      'ollama',
+      'lmstudio'
     ]
     id = order.find(candidate => detected[candidate])
     if (!id) {
       throw new Error(
-        'No model provider credentials found in environment. Set one of OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, or AI_GATEWAY_API_KEY.'
+        'No model provider credentials found in environment. Set OPENROUTER_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY, GOOGLE_API_KEY, GROQ_API_KEY, DEEPSEEK_API_KEY, TOGETHER_API_KEY, XAI_API_KEY, FIREWORKS_API_KEY, MISTRAL_API_KEY, CEREBRAS_API_KEY, AI_GATEWAY_API_KEY, or OLLAMA_BASE_URL.'
       )
     }
   }
@@ -238,15 +367,31 @@ export function resolveProviderConfigFromEnv(providerArg, env = process.env, def
     anthropic: env?.ANTHROPIC_API_KEY,
     google: env?.GOOGLE_API_KEY || env?.GEMINI_API_KEY,
     'vercel-gateway': env?.AI_GATEWAY_API_KEY || env?.VERCEL_OIDC_TOKEN,
+    groq: env?.GROQ_API_KEY,
+    together: env?.TOGETHER_API_KEY,
+    deepseek: env?.DEEPSEEK_API_KEY,
+    xai: env?.XAI_API_KEY,
+    fireworks: env?.FIREWORKS_API_KEY,
+    mistral: env?.MISTRAL_API_KEY,
+    cerebras: env?.CEREBRAS_API_KEY,
+    ollama: env?.OLLAMA_API_KEY,
+    lmstudio: env?.LMSTUDIO_API_KEY,
     'openai-compatible': env?.OPENAI_COMPATIBLE_API_KEY
   }
   const apiKey = keyByProvider[id]?.trim()
-  if (!apiKey) {
+  const keyOptional = id === 'ollama' || id === 'lmstudio'
+  if (!apiKey && !keyOptional) {
     throw new Error(`Missing API key in environment for provider '${id}'`)
   }
-  const config = { ...base, id, apiKey }
+  const config = { ...base, id, ...(apiKey ? { apiKey } : {}) }
   if (id === 'openai-compatible' && !config.baseUrl && env?.OPENAI_BASE_URL) {
     config.baseUrl = env.OPENAI_BASE_URL.trim()
+  }
+  if (id === 'ollama' && !config.baseUrl && (env?.OLLAMA_BASE_URL || env?.OLLAMA_HOST)) {
+    config.baseUrl = (env.OLLAMA_BASE_URL || env.OLLAMA_HOST).trim()
+  }
+  if (id === 'lmstudio' && !config.baseUrl && env?.LMSTUDIO_BASE_URL) {
+    config.baseUrl = env.LMSTUDIO_BASE_URL.trim()
   }
   return config
 }
@@ -256,11 +401,11 @@ export function resolveSandboxConfigFromEnv(sandboxArg, env = process.env, defau
   const detected = detectEnvironment(env).sandboxes
   let id = typeof sandboxArg === 'string' ? sandboxArg : sandboxArg?.id
   if (!id || id === 'auto') {
-    const order = defaults.sandboxOrder ?? ['boat', 'vercel', 'e2b', 'docker']
+    const order = defaults.sandboxOrder ?? ['boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker']
     const available = order.filter(candidate => detected[candidate])
     if (available.length === 0) {
       throw new Error(
-        'No sandbox provider configured. Set BOAT_API_KEY, E2B_API_KEY, VERCEL_TOKEN+VERCEL_PROJECT_ID, or ensure Docker is available.'
+        'No sandbox provider configured. Set BOAT_API_KEY, E2B_API_KEY, VERCEL_TOKEN+VERCEL_PROJECT_ID, DAYTONA_API_KEY, FLY_API_TOKEN+FLY_APP_NAME, MODAL_TOKEN_ID+MODAL_TOKEN_SECRET+MODAL_BASE_URL, or ensure Docker is available.'
       )
     }
     if (specInput !== undefined) {
@@ -304,6 +449,47 @@ export function resolveSandboxConfigFromEnv(sandboxArg, env = process.env, defau
       credentials: { token, projectId, ...(teamId ? { teamId } : {}) }
     }
   }
+  if (id === 'daytona') {
+    const apiKey = env?.DAYTONA_API_KEY?.trim()
+    if (!apiKey) throw new Error('Missing DAYTONA_API_KEY in environment for daytona sandbox')
+    return {
+      ...base,
+      id: 'daytona',
+      credentials: {
+        apiKey,
+        ...(env?.DAYTONA_BASE_URL ? { baseUrl: env.DAYTONA_BASE_URL.trim() } : {})
+      }
+    }
+  }
+  if (id === 'fly') {
+    const apiToken = env?.FLY_API_TOKEN?.trim()
+    const appName = env?.FLY_APP_NAME?.trim()
+    if (!apiToken || !appName) {
+      throw new Error('Missing FLY_API_TOKEN or FLY_APP_NAME in environment for fly sandbox')
+    }
+    return {
+      ...base,
+      id: 'fly',
+      credentials: {
+        apiToken,
+        appName,
+        ...(env?.FLY_BASE_URL ? { baseUrl: env.FLY_BASE_URL.trim() } : {})
+      }
+    }
+  }
+  if (id === 'modal') {
+    const tokenId = env?.MODAL_TOKEN_ID?.trim()
+    const tokenSecret = env?.MODAL_TOKEN_SECRET?.trim()
+    const baseUrl = env?.MODAL_BASE_URL?.trim()
+    if (!tokenId || !tokenSecret || !baseUrl) {
+      throw new Error('Missing MODAL_TOKEN_ID, MODAL_TOKEN_SECRET, or MODAL_BASE_URL in environment for modal sandbox')
+    }
+    return {
+      ...base,
+      id: 'modal',
+      credentials: { tokenId, tokenSecret, baseUrl }
+    }
+  }
   if (id === 'docker') {
     return { ...base, id: 'docker', credentials: {} }
   }
@@ -343,7 +529,7 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'cloud_agent_select_sandbox',
     description:
-      'Preview and rank which configured sandbox provider (boat, vercel, e2b, docker) best matches a portable tier or resource spec, including effective vCPUs, memoryMB, driver options, and any rounding/capability warnings.',
+      'Preview and rank which configured sandbox provider (boat, vercel, e2b, daytona, fly, modal, docker) best matches a portable tier or resource spec, including effective vCPUs, memoryMB, driver options, and any rounding/capability warnings.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -354,7 +540,7 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         },
         provider: {
           type: 'string',
-          enum: ['boat', 'vercel', 'e2b', 'docker'],
+          enum: ['boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker'],
           description: 'If provided, resolve the exact spec for this single provider.'
         },
         strict: { type: 'boolean', description: 'Reject rounding or advisory warnings as errors.' }
@@ -407,12 +593,30 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         },
         provider: {
           type: 'string',
-          enum: ['auto', 'openrouter', 'openai-direct', 'openai-responses', 'anthropic', 'google', 'vercel-gateway', 'openai-compatible'],
+          enum: [
+            'auto',
+            'openrouter',
+            'openai-direct',
+            'openai-responses',
+            'anthropic',
+            'google',
+            'vercel-gateway',
+            'groq',
+            'together',
+            'deepseek',
+            'xai',
+            'fireworks',
+            'mistral',
+            'cerebras',
+            'ollama',
+            'lmstudio',
+            'openai-compatible'
+          ],
           description: 'Model provider ID or "auto" to pick from configured environment credentials.'
         },
         sandbox: {
           type: 'string',
-          enum: ['auto', 'boat', 'vercel', 'e2b', 'docker'],
+          enum: ['auto', 'boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker'],
           description: 'Sandbox provider ID or "auto" to pick from configured environment credentials.'
         },
         sandboxTier: {
@@ -544,10 +748,24 @@ export function createAgentToolset(options = {}) {
     env?.GOOGLE_API_KEY,
     env?.GEMINI_API_KEY,
     env?.AI_GATEWAY_API_KEY,
+    env?.GROQ_API_KEY,
+    env?.TOGETHER_API_KEY,
+    env?.DEEPSEEK_API_KEY,
+    env?.XAI_API_KEY,
+    env?.FIREWORKS_API_KEY,
+    env?.MISTRAL_API_KEY,
+    env?.CEREBRAS_API_KEY,
+    env?.OLLAMA_API_KEY,
+    env?.LMSTUDIO_API_KEY,
+    env?.OPENAI_COMPATIBLE_API_KEY,
     env?.VERCEL_TOKEN,
     env?.VERCEL_OIDC_TOKEN,
     env?.E2B_API_KEY,
     env?.BOAT_API_KEY,
+    env?.DAYTONA_API_KEY,
+    env?.FLY_API_TOKEN,
+    env?.MODAL_TOKEN_ID,
+    env?.MODAL_TOKEN_SECRET,
     env?.GITHUB_TOKEN,
     env?.GH_TOKEN,
     token

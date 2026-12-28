@@ -4,6 +4,8 @@
  * format translate to and from it, so validation lives in one place.
  */
 
+import { PROVIDER_PRESETS } from "./presets.mjs";
+export { PROVIDER_PRESETS, SUPPORTED_PROVIDERS, parseModelSpec } from "./presets.mjs";
 import { anthropic } from "./anthropic.mjs";
 import { google } from "./google.mjs";
 import { responses } from "./responses.mjs";
@@ -150,7 +152,7 @@ function validateOptionalSignal(signal) {
  * results of `complete()`.
  *
  * @param {{
- *   id: "openai-direct" | "openrouter" | "vercel-gateway" | "anthropic" | "openai-responses" | "google" | "openai-compatible",
+ *   id: "openai-direct" | "openrouter" | "vercel-gateway" | "anthropic" | "openai-responses" | "google" | "openai-compatible" | keyof typeof PROVIDER_PRESETS,
  *   apiKey?: string,
  *   fetch?: typeof globalThis.fetch,
  *   timeoutMs?: number,
@@ -166,17 +168,18 @@ export function createProvider(options) {
   const { id, apiKey, fetch: fetchOption = globalThis.fetch, timeoutMs: timeoutOption, upstream, baseUrl } =
     options;
 
-  const compatible = id === "openai-compatible";
+  const preset = typeof id === "string" && Object.hasOwn(PROVIDER_PRESETS, id) ? PROVIDER_PRESETS[id] : undefined;
+  const compatible = id === "openai-compatible" || !!preset;
   if (typeof id !== "string" || (!compatible && !Object.hasOwn(ENDPOINTS, id) && !Object.hasOwn(TRANSLATORS, id))) {
     throw new TypeError("Unsupported provider id");
   }
   const translator = Object.hasOwn(TRANSLATORS, id) ? TRANSLATORS[id] : undefined;
   if (!compatible && baseUrl !== undefined) {
-    throw new TypeError("baseUrl is only supported when id is 'openai-compatible'");
+    throw new TypeError("baseUrl is only supported for OpenAI-compatible providers");
   }
 
   // Local model servers often have no key at all.
-  const validatedApiKey = compatible && apiKey === undefined ? undefined : validateApiKey(apiKey);
+  const validatedApiKey = compatible && !preset?.requiresApiKey && apiKey === undefined ? undefined : validateApiKey(apiKey);
 
   if (typeof fetchOption !== "function") {
     throw new TypeError("fetch must be a function");
@@ -196,7 +199,7 @@ export function createProvider(options) {
     throw new TypeError("upstream is only supported when id is 'openrouter'");
   }
 
-  const endpointUrl = compatible ? `${validateBaseUrl(baseUrl)}/chat/completions` : ENDPOINTS[id];
+  const endpointUrl = compatible ? `${validateBaseUrl(baseUrl === undefined ? preset?.baseUrl : baseUrl)}/chat/completions` : ENDPOINTS[id];
 
   /**
    * Executes one bounded model turn and returns a Blood harness fact plus token

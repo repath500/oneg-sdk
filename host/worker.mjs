@@ -7,7 +7,42 @@ import { broker, nextStep, readBatch } from './native.mjs'
 import { emit, id } from './transport.mjs'
 import { digest, snapshot, exportChanges } from './workspace.mjs'
 
+const SNAP_CACHE_MAX = 64
+const snapCache = new Map()
+
+function getCachedSnapshot(run, route, writable) {
+  if (run.generation === 0 && route.baseSnapshot) return route.baseSnapshot
+  const cached = snapCache.get(run.id)
+  if (cached && cached.generation === run.generation && cached.digest === run.digest && cached.files === run.files) {
+    return cached.entries
+  }
+  const entries = snapshot(run.files, writable, { allowEmptyWritable: mayLackWritable(route) })
+  if (snapCache.size >= SNAP_CACHE_MAX) snapCache.delete(snapCache.keys().next().value)
+  snapCache.set(run.id, { generation: run.generation, digest: run.digest, files: run.files, entries })
+  return entries
+}
+
+function updateCachedSnapshotEdit(run, prevEntries, path, text, fileDigest, writable) {
+  const nextEntries = []
+  let replaced = false
+  for (const entry of prevEntries) {
+    if (entry.path === path) {
+      nextEntries.push({ path, text, digest: fileDigest, writable: entry.writable })
+      replaced = true
+    } else {
+      nextEntries.push(entry)
+    }
+  }
+  if (!replaced) {
+    nextEntries.push({ path, text, digest: fileDigest, writable: writable.includes(path) || true })
+    nextEntries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  }
+  if (snapCache.size >= SNAP_CACHE_MAX) snapCache.delete(snapCache.keys().next().value)
+  snapCache.set(run.id, { generation: run.generation, digest: run.digest, files: run.files, entries: nextEntries })
+}
+
 export function finish(run, outcome, reason, verification = { status: 'skipped' }) {
+  snapCache.delete(run.id)
   run.phase = 'finished'
   run.result = {
     runId: run.id, outcome, reason, verification, generation: run.generation,
@@ -102,9 +137,7 @@ export function prepare(run, route) {
     }
     return request(run, 'reads')
   }
-  const snap = run.generation === 0 && route.baseSnapshot
-    ? route.baseSnapshot
-    : snapshot(run.files, writable, { allowEmptyWritable: mayLackWritable(route) })
+  const snap = getCachedSnapshot(run, route, writable)
   const result = broker(snap, action)
   switch (result.kind) {
     case 'recipe':
@@ -140,11 +173,17 @@ export function prepare(run, route) {
         throw new Error('Invalid edit receipt')
       }
       const updated = { ...run.files, [path]: text }
-      try { snapshot(updated, writable, { allowEmptyWritable: mayLackWritable(route) }) } catch {
+      const nextDigest = digest(text)
+      if (isNew) {
+        try { snapshot(updated, writable, { allowEmptyWritable: mayLackWritable(route) }) } catch {
+          return toolResult(run, action, JSON.stringify({ error: 'workspace_limit' }))
+        }
+      } else if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) {
         return toolResult(run, action, JSON.stringify({ error: 'workspace_limit' }))
       }
       run.files = updated
-      const receipt = { path, digest: digest(text), generation: ++run.generation }
+      const receipt = { path, digest: nextDigest, generation: ++run.generation }
+      updateCachedSnapshotEdit(run, snap, path, text, nextDigest, writable)
       emit(run, 'journal.committed', { ...receipt, callId })
       return toolResult(run, action, JSON.stringify(receipt))
     }
@@ -158,6 +197,12 @@ export function prepare(run, route) {
       delete updated[path]
       run.files = updated
       const receipt = { path, deleted: true, generation: ++run.generation }
+      snapCache.set(run.id, {
+        generation: run.generation,
+        digest: run.digest,
+        files: run.files,
+        entries: snap.filter(e => e.path !== path)
+      })
       emit(run, 'journal.committed', { ...receipt, callId })
       return toolResult(run, action, JSON.stringify(receipt))
     }
@@ -276,7 +321,11 @@ const COMPACT_ABOVE_BYTES = 96 * 1024
 const compactAbove = pricing => Math.min(COMPACT_ABOVE_BYTES, pricing ? pricing.maxInputTokens * 2 : Infinity)
 
 function providerFacts(facts) {
-  return facts.map(f => f.kind === 'next_call' ? { ...f, kind: 'call' } : { ...f })
+  let hasNext = false
+  for (let i = 0; i < facts.length; i++) {
+    if (facts[i].kind === 'next_call') { hasNext = true; break }
+  }
+  return hasNext ? facts.map(f => f.kind === 'next_call' ? { ...f, kind: 'call' } : f) : facts
 }
 
 export async function dispatch(run, route, signal, recordLease, onDelta, devSandbox) {

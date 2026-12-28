@@ -1,3 +1,6 @@
+import { resolveCli } from './adapters.mjs'
+import { createCliClient } from './cli.mjs'
+export { aider, amp, claudeCode, goose, createCustomHarness } from './adapters.mjs'
 import { posix } from 'node:path'
 import { createCodexClient } from './codex.mjs'
 import { createOpenCodeClient } from './opencode.mjs'
@@ -27,7 +30,9 @@ function normalize({ runId, task, model, provider, files, writable, maxCalls }) 
 
 function checkSession(session, id, input, { shell, allowCreateDelete }) {
   const { policy, transport, workspace } = session ?? {}
-  if (typeof transport?.write !== 'function' || typeof transport.stop !== 'function' ||
+  const ready = Object.hasOwn(clients, id) ? typeof transport?.write === 'function'
+    : typeof transport?.launch === 'function' && text(transport.relay?.token) && text(transport.relay?.baseUrl)
+  if (!ready || typeof transport.stop !== 'function' ||
       typeof transport.output?.[Symbol.asyncIterator] !== 'function' ||
       typeof workspace?.write !== 'function' || typeof workspace.snapshot !== 'function' ||
       typeof session.receipt !== 'function' || typeof session.close !== 'function' ||
@@ -112,11 +117,13 @@ function within(promise, ms, code, message) {
 
 /** See README.md for the session factory contract. */
 export function createExternalHarness({
-  id, connect, modelProvider = 'relay', wallMs = 120_000, rpcTimeoutMs = 20_000, cancelGraceMs = 1_000,
+  id: selection, connect, modelProvider = 'relay', wallMs = 120_000, rpcTimeoutMs = 20_000, cancelGraceMs = 1_000,
   cleanupTimeoutMs = 15_000, maxLineBytes = 1 << 20, maxTotalBytes = 16 << 20,
   shell = 'disabled', allowCreateDelete = false, verifyModelMatch = false
 }) {
-  if (!Object.hasOwn(clients, id) || typeof connect !== 'function' || !text(modelProvider) ||
+  const cli = resolveCli(selection)
+  const id = cli?.id ?? selection
+  if ((!cli && !Object.hasOwn(clients, id)) || typeof connect !== 'function' || !text(modelProvider) ||
       !['enabled', 'disabled'].includes(shell) || ![allowCreateDelete, verifyModelMatch].every(flag => typeof flag === 'boolean') ||
       ![wallMs, rpcTimeoutMs, cancelGraceMs, cleanupTimeoutMs, maxLineBytes, maxTotalBytes]
         .every(value => Number.isSafeInteger(value) && value > 0)) {
@@ -154,7 +161,7 @@ export function createExternalHarness({
     try {
       const connecting = Promise.resolve().then(() => connect({
         id, runId: input.runId, model: input.model, provider: { ...input.provider },
-        writable: [...input.writable], maxCalls: input.maxCalls, ...access, signal
+        writable: [...input.writable], maxCalls: input.maxCalls, ...(cli && { maxTotalBytes }), ...access, signal
       }))
       // A factory that ignores the signal must not leak its guest.
       const release = late => Promise.resolve().then(() => late?.close?.()).catch(() => {})
@@ -170,11 +177,12 @@ export function createExternalHarness({
       const { transport, workspace } = session
       await guard(workspace.write({ ...input.files }))
       checkFiles(await guard(workspace.snapshot()), { ...input, writable: [] })
-      client = clients[id]({
-        transport, cwd: workspace.cwd, model: input.model, modelProvider, writable: input.writable,
+      const context = {
+        transport, cwd: workspace.cwd, model: input.model, modelProvider, writable: [...input.writable],
         readOnly: Object.keys(input.files).filter(path => !input.writable.includes(path)), allowCreateDelete,
-        limits: { maxLineBytes, maxTotalBytes }, rpcTimeoutMs
-      })
+        limits: { maxLineBytes, maxTotalBytes }, rpcTimeoutMs, shell
+      }
+      client = cli ? createCliClient(cli, context) : clients[id](context)
       await guard(client.run(instructions(id, input, access)))
     } catch (error) {
       failure = error

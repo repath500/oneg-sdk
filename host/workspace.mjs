@@ -59,7 +59,7 @@ const CAPABILITY_FLAGS = [
 // are accepted from a plan request, persisted in SQLite or sent to inference.
 export function registerRoute({
   revision, repository, commit, files, writable, task, provider, sandbox, model, slot = 'M1',
-  recipe, harness, exec, toolRegistry, finalOnly = false,
+  recipe, harness, exec, toolRegistry, finalOnly = false, prewarmSandbox = false,
   stream = false, parallelReads = false, preserveReasoning = false,
   writeFile = false, deleteFile = false, glob = false, lineReads = false,
   optionalPatchDigest = false, multiTool = false, recoverableErrors = false, allowCreate = false,
@@ -97,7 +97,11 @@ export function registerRoute({
   }
   requireValid(CAPABILITY_FLAGS.every(flag => typeof caps[flag] === 'boolean'), 'capabilities')
   if (harness) {
-    requireValid(['opencode', 'codex', 'claude-code'].includes(harness.id) && typeof harness.run === 'function', 'harness')
+    requireValid(
+      ['opencode', 'codex', 'claude-code', 'aider', 'goose', 'amp', 'custom'].includes(harness.id) &&
+      typeof harness.run === 'function',
+      'harness'
+    )
     requireValid(
       !pricing && !rateLimitRetries && !execPolicy && !toolRegistry && maxRepairRounds === 0 &&
       CAPABILITY_FLAGS.every(flag => !caps[flag]),
@@ -157,7 +161,7 @@ export function registerRoute({
   return {
     spec, source, baseSnapshot: entries, command, hash, row: matrix.row, pricing, exec: execPolicy,
     toolRegistry: toolRegistry ?? null, externalToolNames,
-    caps, allowCreate, maxRepairRounds,
+    caps, allowCreate, maxRepairRounds, prewarmSandbox: !!prewarmSandbox,
     external: harness?.run.bind(harness),
     complete: provider.complete.bind(provider), create: sandbox.create.bind(sandbox)
   }

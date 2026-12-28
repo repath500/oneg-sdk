@@ -353,3 +353,48 @@ test('guest configuration opens the shell and other paths only on request', () =
   const toml = guestConfig({ id: 'codex', ...base, shell: 'enabled' }).files['/h/codex/config.toml']
   assert.ok(!toml.includes('shell_tool') && toml.includes('network_access = false'))
 })
+
+for (const id of ['aider', 'goose', 'claude-code']) {
+  test(id + ' starts after workspace verification and uses only the run token', async t => {
+    const { sandbox, binary, log } = await machine(t)
+    await writeFile(binary, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs'
+const env = process.env
+const claude = !!env.ANTHROPIC_BASE_URL
+const endpoint = claude ? env.ANTHROPIC_BASE_URL + '/v1/messages?beta=true'
+  : (env.OPENAI_API_BASE || env.OPENAI_HOST + '/v1') + '/chat/completions'
+if (!readFileSync('README.md', 'utf8') || JSON.stringify(env).includes('${KEY}')) process.exit(1)
+if (claude && !readFileSync(0, 'utf8').startsWith('Fix')) process.exit(2)
+const ask = tools => fetch(endpoint, { method: 'POST',
+  headers: { authorization: 'Bearer ' + (env.ANTHROPIC_AUTH_TOKEN || env.OPENAI_API_KEY) },
+  body: JSON.stringify({ model: 'gpt-test', stream: true, tools, max_tokens: 99999 }) })
+if ((await ask([{ type: 'web_search', name: 'search' }])).status !== 403) process.exit(3)
+const reply = await ask(claude ? [{ name: 'Read', input_schema: {} }] : [])
+if (!reply.ok) process.exit(4)
+writeFileSync('src/units.json', '${fixed}')
+console.log(JSON.stringify({ type: 'result', subtype: 'success' }))
+`)
+    const claude = id === 'claude-code'
+    const provider = claude ? 'anthropic' : 'groq'
+    const shell = id === 'goose' ? 'enabled' : 'disabled'
+    const model = upstream((_, init) => {
+      if (!claude) return
+      assert.equal(init.headers['x-api-key'], KEY)
+      const events = [
+        { type: 'message_start', message: { model: 'gpt-test', usage: { input_tokens: 5, cache_read_input_tokens: 5 } } },
+        { type: 'message_delta', usage: { output_tokens: 2 } }, { type: 'message_stop' }
+      ]
+      return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''),
+        { headers: { 'content-type': 'text/event-stream' } })
+    })
+    const run = build(sandbox('vercel'), { id, model, input: { provider }, harness: { shell },
+      connector: { shell, provider, upstream: undefined } })
+    const result = await run('Fix')
+    assert.deepEqual(result.usage, { modelCalls: 1, inputTokens: 10, outputTokens: 2 })
+    assert.equal(result.files['src/units.json'], fixed)
+    assert.equal(model.requests.length, 1)
+    assert.equal(model.requests[0].url, claude ? 'https://api.anthropic.com/v1/messages' : 'https://api.groq.com/openai/v1/chat/completions')
+    assert.equal(model.requests[0].body.max_tokens, 8192)
+    assert.equal(log.destroyed, 1)
+  })
+}

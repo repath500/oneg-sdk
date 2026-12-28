@@ -7,14 +7,16 @@
  *
  * Rules that hold for every provider:
  * - A requirement a provider cannot honor (GPU, region, image, ...) is an error,
- *   never silently dropped. `diskGB` is the one advisory field: no driver can set
- *   it, so an explicit value warns (and fails under `strict`).
- * - Compute is never silently reduced. Providers that couple vCPUs to RAM
- *   (vercel, boat) round up to the smallest shape that covers both and warn.
+ *   never silently dropped. `diskGB` is the one advisory field: only daytona can
+ *   set it, so elsewhere an explicit value warns (and fails under `strict`).
+ * - Compute is never silently reduced. Providers with fixed shapes or steps
+ *   (vercel, boat, fly, daytona) round up to the smallest one that covers both
+ *   vCPUs and RAM, and warn.
  * - `strict: true` turns any rounding, coupling or clamping into an error.
  */
 
 import { DEFAULT_LIMITS, SandboxDriverError, isPlainObject } from "./common.mjs";
+import { FLY_GUEST } from "./fly.mjs";
 
 const ERROR_CODE = "UNSUPPORTED_TIER_SPEC";
 
@@ -28,7 +30,15 @@ export const SANDBOX_TIERS = Object.freeze({
 
 export const DEFAULT_SANDBOX_TIER = "small";
 
-export const SANDBOX_TIER_PROVIDERS = Object.freeze(["vercel", "e2b", "docker", "boat"]);
+export const SANDBOX_TIER_PROVIDERS = Object.freeze([
+  "vercel",
+  "e2b",
+  "docker",
+  "boat",
+  "daytona",
+  "fly",
+  "modal",
+]);
 
 const TIER_NAMES = Object.freeze(Object.keys(SANDBOX_TIERS));
 
@@ -61,6 +71,10 @@ const BOAT_MIN_TTL_SECONDS = 60;
 const BOAT_MAX_TTL_SECONDS = 86_400;
 const BOAT_MAX_CI_TTL_SECONDS = 21_600;
 
+/** CPU counts a Fly organization gets without asking for a higher limit. */
+const FLY_MAX_CPUS = Object.freeze({ shared: 8, performance: 16 });
+
+const MB_PER_GB = 1024;
 const MIN_TIMEOUT_MS = 1_000;
 const MAX_TIMEOUT_MS = 86_400_000;
 
@@ -120,6 +134,50 @@ const PROVIDERS = Object.freeze({
       "The small size is billed at half rate.",
       "The driver sends no network policy when ci is true, so do not use ci where egress must be denied.",
     ],
+  },
+  daytona: {
+    isolation: "container",
+    fields: ["region", "image"],
+    vcpus: { min: 1, max: 128, integer: true },
+    memoryMB: { min: 1, max: 1024 * MB_PER_GB },
+    computeModel: "vCPUs and RAM are independent; RAM is whole GB (1024 MB), rounded up.",
+    driverOptions: ["cpu", "memoryGB", "diskGB", "image", "target", "limits"],
+    networkPolicy: { egress: "deny (networkBlockAll)", inbound: "private" },
+    snapshots: { provider: true, driver: false },
+    notes: [
+      "`region` becomes the Daytona target, such as 'us' or 'eu'.",
+      "An explicit diskGB is applied; a tier's own diskGB is not.",
+      "The real ceiling is the organization's vCPU/RAM/disk quota.",
+      "On Daytona tiers 1 and 2 the organization's network policy takes precedence and keeps essential services reachable, so egress is fully denied only on tiers 3 and 4.",
+      "The first use of an image builds it, which slows down that start.",
+    ],
+  },
+  fly: {
+    isolation: "firecracker",
+    fields: ["region", "image"],
+    vcpus: { min: 1, max: FLY_MAX_CPUS.performance, integer: true },
+    memoryMB: { min: 1, max: FLY_MAX_CPUS.performance * FLY_GUEST.performance.maxMemoryMB },
+    computeModel:
+      "CPUs are 1, 2, 4, 6, 8, ... 16. Shared CPUs (up to 8) take 256..2048 MB each in 256 MB steps, performance CPUs 2048..8192 MB each in 1024 MB steps.",
+    driverOptions: ["cpuKind", "cpus", "memoryMB", "region", "image", "limits"],
+    networkPolicy: { egress: "deny except tcp/9 (app network policy)", inbound: "deny except tcp/9; no public services" },
+    snapshots: { provider: true, driver: false },
+    notes: [
+      "Shared CPUs are chosen whenever they fit; performance CPUs must be enabled for the organization.",
+      "App secrets are visible inside every machine: use a dedicated Fly app without secrets.",
+      "The driver installs the network policy on the app before its first create.",
+    ],
+  },
+  modal: {
+    isolation: "gvisor",
+    fields: ["image"],
+    vcpus: { min: 0.125, max: 64, integer: false },
+    memoryMB: { min: 128, max: 344_064 },
+    computeModel: "Any CPU/RAM combination, including fractional CPUs. The values are reservations, not hard caps.",
+    driverOptions: ["cpu", "memoryMB", "image", "limits"],
+    networkPolicy: { egress: "deny (block_network)", inbound: "none" },
+    snapshots: { provider: true, driver: false },
+    notes: ["Modal has no public sandbox REST API: the driver needs a gateway URL or an injected transport."],
   },
 });
 
@@ -225,6 +283,17 @@ function parseSpec(specInput) {
   return spec;
 }
 
+function assertProvider(providerId) {
+  if (SANDBOX_TIER_PROVIDERS.includes(providerId)) return;
+  const nearest = nearestString(providerId, SANDBOX_TIER_PROVIDERS);
+  fail(`Unknown sandbox provider '${String(providerId)}' (did you mean '${nearest}'?)`, undefined, {
+    field: "provider",
+    value: providerId,
+    nearest,
+    supported: [...SANDBOX_TIER_PROVIDERS],
+  });
+}
+
 function parseOptions(options) {
   if (
     !isPlainObject(options) ||
@@ -323,6 +392,22 @@ function assertComputeBounds(provider, compute) {
   }
 }
 
+/**
+ * Smallest Fly guest covering the request, on shared CPUs when they can.
+ * Provider bounds are already checked, so the largest performance guest always fits.
+ */
+function flyShape(compute) {
+  for (const cpuKind of ["shared", "performance"]) {
+    const { memoryStepMB, minMemoryMB, maxMemoryMB } = FLY_GUEST[cpuKind];
+    for (const vcpus of FLY_GUEST.cpus) {
+      if (vcpus < compute.vcpus || vcpus > FLY_MAX_CPUS[cpuKind]) continue;
+      const memoryMB = Math.ceil(Math.max(compute.memoryMB, minMemoryMB * vcpus) / memoryStepMB) * memoryStepMB;
+      if (memoryMB <= maxMemoryMB * vcpus) return { cpuKind, vcpus, memoryMB };
+    }
+  }
+  return fail("fly has no machine size for this spec", "fly", { ...compute });
+}
+
 function timeoutLimits(timeoutMs) {
   if (timeoutMs === undefined) return undefined;
   return {
@@ -338,20 +423,12 @@ function timeoutLimits(timeoutMs) {
  * `driverOptions` spreads into `createSandboxDriver({ id, ...driverOptions, credentials })`.
  * A driver takes its lifetime from `limits.defaultTimeoutMs`, so `create()` needs no `timeoutMs`.
  *
- * @param {'vercel' | 'e2b' | 'docker' | 'boat'} providerId
+ * @param {'vercel' | 'e2b' | 'docker' | 'boat' | 'daytona' | 'fly' | 'modal'} providerId
  * @param {string | Record<string, unknown>} [specInput] tier name or spec; defaults to 'small'
  * @param {{ strict?: boolean }} [options]
  */
 export function resolveSandboxSpec(providerId, specInput, options = {}) {
-  if (!SANDBOX_TIER_PROVIDERS.includes(providerId)) {
-    const nearest = nearestString(providerId, SANDBOX_TIER_PROVIDERS);
-    fail(`Unknown sandbox provider '${String(providerId)}' (did you mean '${nearest}'?)`, undefined, {
-      field: "provider",
-      value: providerId,
-      nearest,
-      supported: [...SANDBOX_TIER_PROVIDERS],
-    });
-  }
+  assertProvider(providerId);
   const strict = parseOptions(options);
   const spec = parseSpec(specInput);
   assertSupportedFields(providerId, spec);
@@ -392,7 +469,7 @@ export function resolveSandboxSpec(providerId, specInput, options = {}) {
   }
 
   /** Reports vCPU/RAM that differ from the request after provider rounding. */
-  const reportShape = (shape) => {
+  const reportShape = (shape, reason = "couples vCPUs and RAM") => {
     for (const field of ["vcpus", "memoryMB"]) {
       const requested = compute[field];
       const got = shape[field];
@@ -402,7 +479,7 @@ export function resolveSandboxSpec(providerId, specInput, options = {}) {
         field,
         requested,
         got,
-        `${providerId} couples vCPUs and RAM: ${field} ${requested} becomes ${got} (${shape.vcpus} vCPU / ${shape.memoryMB} MB)`
+        `${providerId} ${reason}: ${field} ${requested} becomes ${got} (${shape.vcpus} vCPU / ${shape.memoryMB} MB)`
       );
     }
     effective.vcpus = shape.vcpus;
@@ -509,9 +586,61 @@ export function resolveSandboxSpec(providerId, specInput, options = {}) {
       effective.timeoutMs = ttlSeconds * 1000;
       break;
     }
+    case "daytona": {
+      const memoryGB = Math.ceil(compute.memoryMB / MB_PER_GB);
+      reportShape({ vcpus: compute.vcpus, memoryMB: memoryGB * MB_PER_GB }, "sizes RAM in whole GB");
+      if (spec.diskGB !== undefined) {
+        effective.diskGB = Math.ceil(spec.diskGB);
+        if (effective.diskGB !== spec.diskGB) {
+          adjust(
+            "diskGB",
+            spec.diskGB,
+            effective.diskGB,
+            `daytona sizes disk in whole GB: diskGB ${spec.diskGB} becomes ${effective.diskGB}`
+          );
+        }
+      }
+      driverOptions = {
+        cpu: compute.vcpus,
+        memoryGB,
+        ...(effective.diskGB !== null ? { diskGB: effective.diskGB } : {}),
+        ...(spec.image !== undefined ? { image: spec.image } : {}),
+        ...(spec.region !== undefined ? { target: spec.region } : {}),
+        ...(limits ? { limits } : {}),
+      };
+      if (spec.image !== undefined) effective.image = spec.image;
+      if (spec.region !== undefined) effective.region = spec.region;
+      break;
+    }
+    case "fly": {
+      const { cpuKind, ...shape } = flyShape(compute);
+      reportShape(shape, "has fixed CPU counts and RAM steps");
+      driverOptions = {
+        cpuKind,
+        cpus: shape.vcpus,
+        memoryMB: shape.memoryMB,
+        ...(spec.region !== undefined ? { region: spec.region } : {}),
+        ...(spec.image !== undefined ? { image: spec.image } : {}),
+        ...(limits ? { limits } : {}),
+      };
+      effective.cpuKind = cpuKind;
+      if (spec.region !== undefined) effective.region = spec.region;
+      if (spec.image !== undefined) effective.image = spec.image;
+      break;
+    }
+    case "modal": {
+      driverOptions = {
+        cpu: compute.vcpus,
+        memoryMB: compute.memoryMB,
+        ...(spec.image !== undefined ? { image: spec.image } : {}),
+        ...(limits ? { limits } : {}),
+      };
+      if (spec.image !== undefined) effective.image = spec.image;
+      break;
+    }
   }
 
-  if (spec.diskGB !== undefined) {
+  if (spec.diskGB !== undefined && effective.diskGB === null) {
     adjust("diskGB", spec.diskGB, null, `${providerId} disk size is provider-managed: diskGB=${spec.diskGB} is not applied`);
   }
 
@@ -572,6 +701,25 @@ export function selectSandboxProvider(specInput, availableProviders, options = {
   });
 }
 
+/**
+ * Parses `"provider"` or `"provider:tier"`, e.g. `"boat:small"` -> `{ id: "boat", tier: "small" }`.
+ * Without a tier the result has only `id`. Unknown names throw with the closest match.
+ *
+ * @param {string} shorthand
+ * @returns {{ id: string, tier?: string }}
+ */
+export function parseSandboxShorthand(shorthand) {
+  const [id, tier, ...extra] = typeof shorthand === "string" ? shorthand.trim().split(":") : [];
+  if (!id || tier === "" || extra.length > 0) {
+    fail("Sandbox shorthand must look like 'provider' or 'provider:tier'", undefined, {
+      field: "shorthand",
+      value: shorthand,
+    });
+  }
+  assertProvider(id);
+  return { id, ...parseSpec({ tier }) };
+}
+
 function buildCatalog() {
   const providers = {};
   for (const id of SANDBOX_TIER_PROVIDERS) {
@@ -608,7 +756,7 @@ function buildCatalog() {
     specKeys: [...SPEC_KEYS],
     errorCode: ERROR_CODE,
     notes: [
-      "diskGB is advisory: no driver can set disk size.",
+      "diskGB is advisory: only daytona applies it, and only when given explicitly.",
       "Pass { strict: true } to reject any rounding instead of receiving warnings.",
     ],
     providers,

@@ -1,7 +1,7 @@
 {
   "name": "oneg-sdk",
-  "version": "0.1.0",
-  "description": "Universal cloud coding agent SDK with AgentRed (Blood) harness, 7 model providers, 4 sandboxes, portable compute tiers, SQLite crash recovery, and MCP/GitHub tools.",
+  "version": "0.2.0",
+  "description": "Universal cloud coding agent SDK with AgentRed (Blood) harness, 16 model providers, 7 sandboxes, 7+ harnesses, portable compute tiers, SQLite crash recovery, context compaction, and MCP/GitHub tools.",
   "license": "MIT",
   "author": "LeemerLabs <hello@leemerlabs.ie>",
   "homepage": "https://www.leemerlabs.com/oneg",
@@ -31,6 +31,8 @@
   "files": [
     "index.mjs",
     "index.d.mts",
+    "oneg.mjs",
+    "oneg.d.mts",
     "Makefile",
     "LICENSE",
     "README.md",
@@ -58,6 +60,7 @@
   },
   "exports": {
     ".": { "types": "./index.d.mts", "import": "./index.mjs" },
+    "./oneg": { "types": "./oneg.d.mts", "import": "./oneg.mjs" },
     "./client": { "types": "./client/index.d.mts", "import": "./client/index.mjs" },
     "./providers": { "types": "./providers/index.d.mts", "import": "./providers/index.mjs" },
     "./sandboxes": { "types": "./sandboxes/index.d.mts", "import": "./sandboxes/index.mjs" },

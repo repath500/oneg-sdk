@@ -8,8 +8,30 @@ import type {
   McpServerConfig,
   OpenAIToolDefinition
 } from './tools/index.mjs'
-export { createExternalHarness, createSandboxConnector, ExternalHarnessError, guestConfig } from './external/index.mjs'
-export type { Connect, ConnectorSandbox, ExternalHarness, ExternalSession, GuestSandbox } from './external/index.mjs'
+export {
+  createExternalHarness,
+  createSandboxConnector,
+  ExternalHarnessError,
+  guestConfig,
+  claudeCode,
+  aider,
+  goose,
+  amp,
+  createCustomHarness
+} from './external/index.mjs'
+export type {
+  CliAdapter,
+  CliContext,
+  CliInvocation,
+  Connect,
+  ConnectorSandbox,
+  ExternalHarness,
+  ExternalHarnessId,
+  ExternalSession,
+  GuestSandbox
+} from './external/index.mjs'
+export { oneg, parseModelString, parseSandboxString } from './oneg.mjs'
+export type { OnegAgent, OnegFunction, OnegOptions, OnegParallelItem, OnegResult } from './oneg.mjs'
 export {
   connectMcpServer,
   createGitHubTools,
@@ -44,6 +66,17 @@ type ResultFact = { kind: 'result', callId: string, name: Tool, args: string }
 type ModelErrorFact = { kind: 'model_error', callId: '', name: '', args: string }
 type DoneFact = { kind: 'done', callId: '', name: '', args: string }
 
+export type ProviderPresetId =
+  | 'groq'
+  | 'together'
+  | 'deepseek'
+  | 'xai'
+  | 'fireworks'
+  | 'mistral'
+  | 'cerebras'
+  | 'ollama'
+  | 'lmstudio'
+
 export type ProviderId =
   | 'openai-direct'
   | 'openai-responses'
@@ -52,6 +85,17 @@ export type ProviderId =
   | 'anthropic'
   | 'google'
   | 'openai-compatible'
+  | ProviderPresetId
+
+export declare const PROVIDER_PRESETS: Readonly<Record<ProviderPresetId, Readonly<{
+  baseUrl: string
+  apiKeyEnv: string
+  requiresApiKey: boolean
+  capabilities: Readonly<{ chatCompletions: true, streaming: true, tools: true }>
+}>>>
+
+export declare const SUPPORTED_PROVIDERS: readonly ProviderId[]
+export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string, upstream?: string }
 
 export interface AssistantContext {
   content?: string
@@ -112,6 +156,8 @@ export declare function createProvider(options: {
   | { id: 'openai-direct' | 'openai-responses' | 'vercel-gateway' | 'anthropic' | 'google', apiKey: string, upstream?: never, baseUrl?: never }
   | { id: 'openrouter', apiKey: string, upstream: string, baseUrl?: never }
   | { id: 'openai-compatible', baseUrl: string, apiKey?: string, upstream?: never }
+  | { id: 'groq' | 'together' | 'deepseek' | 'xai' | 'fireworks' | 'mistral' | 'cerebras', apiKey: string, baseUrl?: string, upstream?: never }
+  | { id: 'ollama' | 'lmstudio', apiKey?: string, baseUrl?: string, upstream?: never }
 )): Provider
 
 export interface Command {
@@ -136,7 +182,7 @@ export interface Sandbox {
   close(): Promise<void>
 }
 
-export type SandboxDriverId = 'e2b' | 'vercel' | 'docker' | 'boat'
+export type SandboxDriverId = 'e2b' | 'vercel' | 'docker' | 'boat' | 'daytona' | 'fly' | 'modal'
 export type SandboxTierName = 'micro' | 'small' | 'medium' | 'large' | 'xlarge'
 
 export interface SandboxTierSpec {
@@ -183,6 +229,8 @@ export declare function selectSandboxProvider(
   excluded: { provider: SandboxDriverId, code: string, reason: string }[]
 }
 
+export declare function parseSandboxShorthand(shorthand: string): { id: SandboxDriverId, tier?: SandboxTierName }
+
 export declare function getSandboxCatalog(): Record<string, unknown>
 
 export interface SandboxDriver {
@@ -199,13 +247,19 @@ export declare function createSandboxDriver(options:
   | { id: 'vercel', credentials: { token: string, projectId: string, teamId?: string, baseUrl?: string }, image?: string, region?: string, resources?: { vcpus: number }, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'docker', image?: string, memory?: string, cpus?: string, pidsLimit?: number, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'boat', credentials: { apiKey: string, baseUrl?: string }, size?: 'small' | 'default' | 'large' | 'xlarge', ttlSeconds?: number, ci?: boolean, environment?: string, enforceNetworkPolicy?: boolean, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
+  | { id: 'daytona', credentials: { apiKey: string, baseUrl?: string }, image?: string, snapshot?: string, cpu?: number, memoryGB?: number, diskGB?: number, target?: string, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
+  | { id: 'fly', credentials: { apiToken: string, appName: string, baseUrl?: string }, image?: string, cpuKind?: 'shared' | 'performance', cpus?: number, memoryMB?: number, region?: string, enforceNetworkPolicy?: boolean, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
+  | { id: 'modal', credentials: { tokenId: string, tokenSecret: string, baseUrl?: string }, image?: string, cpu?: number, memoryMB?: number, transport?: (request: { method: string, path: string, query: Record<string, string>, body?: unknown, signal: AbortSignal }) => Promise<{ status: number, body?: unknown }>, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
 ): SandboxDriver
 
 type DriverOptions<Id extends SandboxDriverId> = Omit<Extract<Parameters<typeof createSandboxDriver>[0], { id: Id }>, 'id' | 'tier' | 'spec' | 'strictSpec'>
 
 export declare function createBoatSandboxDriver(options: DriverOptions<'boat'>): SandboxDriver
+export declare function createDaytonaSandboxDriver(options: DriverOptions<'daytona'>): SandboxDriver
 export declare function createDockerSandboxDriver(options?: DriverOptions<'docker'>): SandboxDriver
 export declare function createE2BSandboxDriver(options: DriverOptions<'e2b'>): SandboxDriver
+export declare function createFlySandboxDriver(options: DriverOptions<'fly'>): SandboxDriver
+export declare function createModalSandboxDriver(options: DriverOptions<'modal'>): SandboxDriver
 export declare function createVercelSandboxDriver(options: DriverOptions<'vercel'>): SandboxDriver
 
 /** Integer millionths of a US dollar. A local estimate, not a vendor invoice. */
@@ -236,6 +290,8 @@ export interface Route {
   harness?: ExternalHarness
   /** Opt-in allowlisted commands the agent may run in an isolated dev sandbox. */
   exec?: ExecPolicy
+  /** Boot the dev sandbox in parallel with Turn 1 model inference when exec is enabled. */
+  prewarmSandbox?: boolean
   /** Optional external tool registry (MCP servers, GitHub tools, custom tools). */
   toolRegistry?: ExternalToolRegistry
   stream?: boolean
@@ -358,8 +414,9 @@ export interface LaunchOptions {
   sandboxTier?: SandboxTierName
   sandboxSpec?: SandboxTierSpec
   strictSandboxSpec?: boolean
-  verify?: Command | [string, ...string[]]
+  verify?: string | Command | [string, ...string[]]
   exec?: ExecPolicy
+  prewarmSandbox?: boolean
   harness?: ExternalHarness
   mcpServers?: McpServerConfig[]
   github?: GitHubToolsConfig
@@ -401,4 +458,5 @@ export declare function launch(options: LaunchOptions): Promise<{
   result(): Promise<FinishedRunResult | { status: 'pending', pending: true, runId: string }>
   cancel(): Promise<unknown>
   close(): Promise<void>
+  [Symbol.asyncDispose](): Promise<void>
 }>

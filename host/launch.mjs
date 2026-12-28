@@ -45,6 +45,7 @@ export async function launch({
   allowCreate = false,
   compactHistory = !preserveReasoning,
   finalOnly = true,
+  prewarmSandbox = false,
   maxRepairRounds = 0,
   modelCalls = 24,
   maxOutputTokens = 8192,
@@ -77,7 +78,14 @@ export async function launch({
           ...(sandboxSpec !== undefined && sandbox?.spec === undefined ? { spec: sandboxSpec } : {}),
           ...(strictSandboxSpec ? { strictSpec: true } : {})
         })
-  const recipe = Array.isArray(verify) ? { cmd: verify[0], args: verify.slice(1) } : verify
+  const recipe = Array.isArray(verify)
+    ? { cmd: verify[0], args: verify.slice(1) }
+    : typeof verify === 'string'
+      ? (() => {
+          const parts = verify.trim().split(/\s+/).filter(Boolean)
+          return { cmd: parts[0] ?? 'true', args: parts.slice(1) }
+        })()
+      : verify
   const ownedRegistry =
     !providedToolRegistry && (mcpServers?.length || github || customTools?.length)
       ? await createExternalToolRegistry({ mcpServers, github, custom: customTools })
@@ -100,7 +108,7 @@ export async function launch({
       ? { harness, finalOnly }
       : {
           exec, ...(activeToolRegistry ? { toolRegistry: activeToolRegistry } : {}),
-          finalOnly, stream, parallelReads, preserveReasoning,
+          finalOnly, prewarmSandbox, stream, parallelReads, preserveReasoning,
           writeFile, deleteFile, glob, lineReads, optionalPatchDigest,
           multiTool, recoverableErrors, allowCreate, compactHistory, maxRepairRounds,
           pricing, rateLimitRetries
@@ -183,6 +191,7 @@ export async function launch({
     },
     result: () => handle.result(),
     cancel: () => handle.cancel(),
-    close
+    close,
+    [Symbol.asyncDispose]: close
   }
 }

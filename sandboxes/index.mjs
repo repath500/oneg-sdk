@@ -8,13 +8,17 @@ import {
   truncateUtf8Tail,
 } from "./common.mjs";
 import { createBoatSandboxDriver } from "./boat.mjs";
+import { createDaytonaSandboxDriver } from "./daytona.mjs";
 import { createDockerSandboxDriver } from "./docker.mjs";
 import { createE2BSandboxDriver } from "./e2b.mjs";
+import { createFlySandboxDriver } from "./fly.mjs";
+import { createModalSandboxDriver } from "./modal.mjs";
 import {
   DEFAULT_SANDBOX_TIER,
   SANDBOX_TIER_PROVIDERS,
   SANDBOX_TIERS,
   getSandboxCatalog,
+  parseSandboxShorthand,
   resolveSandboxSpec,
   selectSandboxProvider,
 } from "./tiers.mjs";
@@ -31,25 +35,42 @@ export {
   truncateUtf8,
   truncateUtf8Tail,
   createBoatSandboxDriver,
+  createDaytonaSandboxDriver,
   createDockerSandboxDriver,
   createE2BSandboxDriver,
+  createFlySandboxDriver,
+  createModalSandboxDriver,
   createVercelSandboxDriver,
   getSandboxCatalog,
+  parseSandboxShorthand,
   resolveSandboxSpec,
   selectSandboxProvider,
 };
 
-export const SUPPORTED_SANDBOX_DRIVERS = Object.freeze(["e2b", "vercel", "docker", "boat"]);
+export const SUPPORTED_SANDBOX_DRIVERS = Object.freeze([
+  "e2b",
+  "vercel",
+  "docker",
+  "boat",
+  "daytona",
+  "fly",
+  "modal",
+]);
 
 /**
- * Creates a sandbox driver for an official provider SDK (`'e2b'` or `'vercel'`).
+ * Creates a sandbox driver by ID. Options beyond `id`, `tier`, `spec` and
+ * `strictSpec` go to that provider's factory; see each factory for its own.
  *
- * Provider SDK packages are lazily imported at `driver.create()` time unless an
- * injected mock `Sandbox` class is supplied.
+ * `e2b` and `vercel` use the provider SDK, lazily imported at `driver.create()`
+ * time unless a mock `Sandbox` class is injected. The other drivers have no
+ * npm dependencies.
  *
  * @param {{
- *   id: 'e2b' | 'vercel',
- *   credentials: Record<string, unknown>,
+ *   id: 'e2b' | 'vercel' | 'docker' | 'boat' | 'daytona' | 'fly' | 'modal',
+ *   credentials?: Record<string, unknown>,
+ *   tier?: string,
+ *   spec?: string | Record<string, unknown>,
+ *   strictSpec?: boolean,
  *   Sandbox?: { create: Function },
  *   loadSdk?: () => Promise<{ Sandbox?: { create: Function } }>,
  *   template?: string,
@@ -63,7 +84,7 @@ export const SUPPORTED_SANDBOX_DRIVERS = Object.freeze(["e2b", "vercel", "docker
  *   sleep?: (ms: number) => Promise<void>
  * }} options
  * @returns {{
- *   readonly id: 'e2b' | 'vercel',
+ *   readonly id: string,
  *   create(params: { runId: string, timeoutMs?: number, signal?: AbortSignal }): Promise<{
  *     readonly id: string,
  *     writeFiles(files: Record<string, string>): Promise<void>,
@@ -112,6 +133,12 @@ export function createSandboxDriver(options) {
       return createDockerSandboxDriver(/** @type {any} */ (driverArgs));
     case "boat":
       return createBoatSandboxDriver(/** @type {any} */ (driverArgs));
+    case "daytona":
+      return createDaytonaSandboxDriver(/** @type {any} */ (driverArgs));
+    case "fly":
+      return createFlySandboxDriver(/** @type {any} */ (driverArgs));
+    case "modal":
+      return createModalSandboxDriver(/** @type {any} */ (driverArgs));
     default:
       throw new SandboxDriverError(
         `Unsupported sandbox driver '${String(id)}'. Expected one of: ${SUPPORTED_SANDBOX_DRIVERS.join(", ")}`,

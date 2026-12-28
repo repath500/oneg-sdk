@@ -14,10 +14,14 @@ pub enum Harness {
     OpenCode,
     Codex,
     ClaudeCode,
+    Aider,
+    Goose,
+    Amp,
+    Custom,
 }
 
 pub fn Harness.from_id(id: str) -> Option<Harness> {
-    if id == "blood" {
+    if id == "blood" || id == "agentred" {
         .Some(.Blood)
     } else if id == "opencode" {
         .Some(.OpenCode)
@@ -25,6 +29,14 @@ pub fn Harness.from_id(id: str) -> Option<Harness> {
         .Some(.Codex)
     } else if id == "claude-code" {
         .Some(.ClaudeCode)
+    } else if id == "aider" {
+        .Some(.Aider)
+    } else if id == "goose" {
+        .Some(.Goose)
+    } else if id == "amp" {
+        .Some(.Amp)
+    } else if id == "custom" {
+        .Some(.Custom)
     } else {
         .None
     }
@@ -36,6 +48,10 @@ pub fn Harness.as_id(h: Harness) -> str {
         .OpenCode => "opencode",
         .Codex => "codex",
         .ClaudeCode => "claude-code",
+        .Aider => "aider",
+        .Goose => "goose",
+        .Amp => "amp",
+        .Custom => "custom",
     }
 }
 
@@ -46,6 +62,9 @@ pub enum Sandbox {
     Vercel,
     Docker,
     Boat,
+    Daytona,
+    Fly,
+    Modal,
 }
 
 pub fn Sandbox.from_id(id: str) -> Option<Sandbox> {
@@ -59,6 +78,12 @@ pub fn Sandbox.from_id(id: str) -> Option<Sandbox> {
         .Some(.Docker)
     } else if id == "boat" {
         .Some(.Boat)
+    } else if id == "daytona" {
+        .Some(.Daytona)
+    } else if id == "fly" {
+        .Some(.Fly)
+    } else if id == "modal" {
+        .Some(.Modal)
     } else {
         .None
     }
@@ -71,6 +96,9 @@ pub fn Sandbox.as_id(s: Sandbox) -> str {
         .Vercel => "vercel",
         .Docker => "docker",
         .Boat => "boat",
+        .Daytona => "daytona",
+        .Fly => "fly",
+        .Modal => "modal",
     }
 }
 
@@ -111,6 +139,15 @@ pub enum Provider {
     Google,
     OpenAiResponses,
     OpenAiCompatible,
+    Groq,
+    Together,
+    DeepSeek,
+    Xai,
+    Fireworks,
+    Mistral,
+    Cerebras,
+    Ollama,
+    LmStudio,
 }
 
 pub fn Provider.from_id(id: str) -> Option<Provider> {
@@ -130,6 +167,24 @@ pub fn Provider.from_id(id: str) -> Option<Provider> {
         .Some(.OpenAiResponses)
     } else if id == "openai-compatible" {
         .Some(.OpenAiCompatible)
+    } else if id == "groq" {
+        .Some(.Groq)
+    } else if id == "together" {
+        .Some(.Together)
+    } else if id == "deepseek" {
+        .Some(.DeepSeek)
+    } else if id == "xai" {
+        .Some(.Xai)
+    } else if id == "fireworks" {
+        .Some(.Fireworks)
+    } else if id == "mistral" {
+        .Some(.Mistral)
+    } else if id == "cerebras" {
+        .Some(.Cerebras)
+    } else if id == "ollama" {
+        .Some(.Ollama)
+    } else if id == "lmstudio" {
+        .Some(.LmStudio)
     } else {
         .None
     }
@@ -145,6 +200,15 @@ pub fn Provider.as_id(p: Provider) -> str {
         .Google => "google",
         .OpenAiResponses => "openai-responses",
         .OpenAiCompatible => "openai-compatible",
+        .Groq => "groq",
+        .Together => "together",
+        .DeepSeek => "deepseek",
+        .Xai => "xai",
+        .Fireworks => "fireworks",
+        .Mistral => "mistral",
+        .Cerebras => "cerebras",
+        .Ollama => "ollama",
+        .LmStudio => "lmstudio",
     }
 }
 

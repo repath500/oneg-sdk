@@ -16,7 +16,7 @@ check:
 	cd broker && $(BLOOD) check && $(BLOOD) lint && $(BLOOD) test
 
 test: check build
-	$(NODE) --test client/*.test.mjs providers/*.test.mjs sandboxes/*.test.mjs external/*.test.mjs tools/*.test.mjs agent/*.test.mjs tests/*.test.mjs
+	$(NODE) --test oneg.test.mjs client/*.test.mjs providers/*.test.mjs sandboxes/*.test.mjs external/*.test.mjs tools/*.test.mjs agent/*.test.mjs tests/*.test.mjs
 
 demo: build
 	$(NODE) examples/recover.mjs

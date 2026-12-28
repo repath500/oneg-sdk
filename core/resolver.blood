@@ -13,10 +13,25 @@ pub fn all_matrix_rows() -> Vec<MatrixRow> {
 /// The offline resolver never grants launch authority for these rows.
 pub fn Resolution.native_candidate(res: Resolution) -> bool {
     if res.code != ErrorCode.DesignOnlyCandidate.as_id() { return false }
+    if res.row == "OPEN_NATIVE" { return true }
     for row in all_matrix_rows() {
         if row.as_id() == res.row { return row.is_native() }
     }
     false
+}
+
+/// Whether a cloud tuple outside the legacy numbered rows is an open cloud candidate.
+/// Preserves strict policy guards: offline-only axes never mix with cloud, and
+/// vercel-gateway stays paired with non-E2B sandboxes.
+priv fn is_open_cloud_candidate(choice: Choice) -> bool {
+    if has_offline_only_axis(choice) { return false }
+    if choice.model != .M1 { return false }
+    if choice.provider == .Gateway && choice.sandbox == .E2b { return false }
+    let has_new_axis =
+        (choice.sandbox is .Daytona | .Fly | .Modal)
+        || (choice.provider is .Groq | .Together | .DeepSeek | .Xai | .Fireworks | .Mistral | .Cerebras | .Ollama | .LmStudio)
+        || (choice.harness is .Aider | .Goose | .Amp | .Custom)
+    has_new_axis
 }
 
 pub fn design_only_rows() -> Vec<MatrixRow> {
@@ -235,6 +250,18 @@ priv fn resolve_valid_choice(choice: Choice, calls: u64) -> Resolution {
                     message: "Tuple (${choice.label()}) mixes offline-only and cloud axes; offline axes (memory, scripted, fixture) are only supported together in LOCAL (blood/memory/scripted/fixture).",
                     alternatives: alts,
                 }
+            } else if is_open_cloud_candidate(choice) {
+                let open_row = if choice.harness == .Blood { "OPEN_NATIVE" } else { "OPEN_EXTERNAL" }
+                Resolution {
+                    ready: false,
+                    row: open_row,
+                    code: ErrorCode.DesignOnlyCandidate.as_id(),
+                    path: "",
+                    message: "Open cloud candidate (${choice.label()}) is design-only and cannot launch offline; register it on a trusted cloud host or use LOCAL offline.",
+                    alternatives: [
+                        local_alternative(calls, "Only offline-launchable tuple"),
+                    ],
+                }
             } else {
                 let alts: Vec<Alternative> = [
                     local_alternative(calls, "Only offline-launchable tuple"),
@@ -327,7 +354,7 @@ priv fn resolve_raw_with_input(req: RawPlanInput) -> Resolution {
             row: "",
             code: ErrorCode.UnknownHarness.as_id(),
             path: "/harness",
-            message: "Unknown harness '${req.harness}'; allowed values: blood, opencode, codex, claude-code.",
+            message: "Unknown harness '${req.harness}'; allowed values: blood, agentred, opencode, codex, claude-code, aider, goose, amp, custom.",
             alternatives: partial_match_alternatives(.None, sandbox_opt, model_opt, provider_opt, safe_calls),
         }
     }
@@ -338,7 +365,7 @@ priv fn resolve_raw_with_input(req: RawPlanInput) -> Resolution {
             row: "",
             code: ErrorCode.UnknownSandbox.as_id(),
             path: "/sandbox",
-            message: "Unknown sandbox '${req.sandbox}'; allowed values: memory, e2b, vercel, docker, boat.",
+            message: "Unknown sandbox '${req.sandbox}'; allowed values: memory, e2b, vercel, docker, boat, daytona, fly, modal.",
             alternatives: partial_match_alternatives(.Some(harness), .None, model_opt, provider_opt, safe_calls),
         }
     }
@@ -360,7 +387,7 @@ priv fn resolve_raw_with_input(req: RawPlanInput) -> Resolution {
             row: "",
             code: ErrorCode.UnknownProvider.as_id(),
             path: "/provider",
-            message: "Unknown provider '${req.provider}'; allowed values: fixture, openai-direct, openrouter, vercel-gateway, anthropic, google, openai-responses, openai-compatible.",
+            message: "Unknown provider '${req.provider}'; allowed values: fixture, openai-direct, openrouter, vercel-gateway, anthropic, google, openai-responses, openai-compatible, groq, together, deepseek, xai, fireworks, mistral, cerebras, ollama, lmstudio.",
             alternatives: partial_match_alternatives(.Some(harness), .Some(sandbox), .Some(model), .None, safe_calls),
         }
     }

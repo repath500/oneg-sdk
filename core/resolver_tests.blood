@@ -328,7 +328,7 @@ test "unknown axis values are rejected with exact paths and case sensitivity" {
     assert case_h.code == "UNKNOWN_HARNESS"
     assert case_h.path == "/harness"
 
-    let bad_s = resolve_json(make_req_json("blood", "daytona", "scripted", "fixture", 8))
+    let bad_s = resolve_json(make_req_json("blood", "unknown-sandbox", "scripted", "fixture", 8))
     assert !bad_s.ready
     assert bad_s.code == "UNKNOWN_SANDBOX"
     assert bad_s.path == "/sandbox"
@@ -343,7 +343,7 @@ test "unknown axis values are rejected with exact paths and case sensitivity" {
     assert bad_m.code == "UNKNOWN_MODEL"
     assert bad_m.path == "/model"
 
-    let bad_p = resolve_json(make_req_json("opencode", "e2b", "M1", "mistral", 8))
+    let bad_p = resolve_json(make_req_json("opencode", "e2b", "M1", "unknown-provider", 8))
     assert !bad_p.ready
     assert bad_p.code == "UNKNOWN_PROVIDER"
     assert bad_p.path == "/provider"
@@ -357,6 +357,41 @@ test "unknown axis values are rejected with exact paths and case sensitivity" {
     assert !ws_p.ready
     assert ws_p.code == "UNKNOWN_PROVIDER"
     assert ws_p.path == "/provider"
+}
+
+test "open cloud candidates accept new providers, sandboxes, harnesses, and agentred alias" {
+    let alias_local = resolve_json(make_req_json("agentred", "memory", "scripted", "fixture", 8))
+    assert alias_local.ready
+    assert alias_local.row == "LOCAL"
+
+    let native_open = resolve_json(make_req_json("agentred", "daytona", "M1", "groq", 40))
+    assert !native_open.ready
+    assert native_open.row == "OPEN_NATIVE"
+    assert native_open.code == "DESIGN_ONLY_CANDIDATE"
+    assert native_open.native_candidate()
+
+    let fly_deepseek = resolve_json(make_req_json("blood", "fly", "M1", "deepseek", 40))
+    assert fly_deepseek.row == "OPEN_NATIVE"
+    assert fly_deepseek.native_candidate()
+
+    let modal_ollama = resolve_json(make_req_json("blood", "modal", "M1", "ollama", 24))
+    assert modal_ollama.row == "OPEN_NATIVE"
+    assert modal_ollama.native_candidate()
+
+    let ext_aider = resolve_json(make_req_json("aider", "boat", "M1", "anthropic", 40))
+    assert ext_aider.row == "OPEN_EXTERNAL"
+    assert ext_aider.code == "DESIGN_ONLY_CANDIDATE"
+    assert !ext_aider.native_candidate()
+
+    let ext_goose = resolve_json(make_req_json("goose", "fly", "M1", "openai-direct", 40))
+    assert ext_goose.row == "OPEN_EXTERNAL"
+
+    let ext_amp = resolve_json(make_req_json("amp", "daytona", "M1", "xai", 40))
+    assert ext_amp.row == "OPEN_EXTERNAL"
+
+    // Policy guard still rejects offline axes mixed with new cloud axes.
+    let bad_mix = resolve_json(make_req_json("blood", "daytona", "scripted", "groq", 8))
+    assert bad_mix.code == "OFFLINE_AXIS_MISMATCH"
 }
 
 test "malformed JSON and non-object roots are rejected safely" {

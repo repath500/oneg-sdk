@@ -1,4 +1,4 @@
-# OpenCode and Codex adapters
+# External coding agents
 
 `createExternalHarness` runs one coding task through a real agent CLI in a guest that your host supplies. OpenCode uses [Agent Client Protocol v1](https://agentclientprotocol.com/protocol/v1/overview) through `opencode acp`. Codex uses the [app-server](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) thread and turn protocol through `codex app-server`. The module has no dependencies and never starts a process itself.
 
@@ -40,13 +40,62 @@ const harness = createExternalHarness({ id: 'opencode', connect })
 
 - **Provider key.** It stays in your process. A small bridge in the guest serves the model endpoint on loopback and passes each request over the command's own stdio. The host checks the run token, model and tools, counts the call, adds the key and calls the provider. No public relay URL is needed.
 - **Network.** The guest can reach only `registry.npmjs.org` while npm installs the pinned CLI version. Access is then removed and tested before any source arrives. Set `sandbox.binary` to a CLI in your own image to skip the install and never open the network.
-- **Providers.** OpenCode needs Chat Completions and Codex needs Responses. `openai-direct`, `openrouter` and `vercel-gateway` offer both. `openai-responses` works with Codex. `{ id: 'openai-compatible', baseUrl }` must offer the one your CLI uses. Anthropic and Gemini are not supported here.
+- **Providers.** OpenCode needs Chat Completions and Codex needs Responses. `openai-direct`, `openrouter` and `vercel-gateway` offer both. `openai-responses` works with Codex. `{ id: 'openai-compatible', baseUrl }` must offer the one your CLI uses. Claude Code uses Anthropic Messages. Aider, Goose and custom Chat Completions clients can use any compatible preset, including keyless Ollama and LM Studio on the host.
 - **Usage.** A call that ends without a token count makes the whole receipt unavailable. A 4xx counts as a call with no tokens.
 - **Matching options.** `shell` and `allowCreateDelete` must be the same on the connector and the harness, or the run stops with `policy_unavailable`.
 - **Time.** The install counts toward `wallMs`, which defaults to two minutes.
 - **Other sandboxes.** Pass an object with `create()` as `sandbox`. `GuestSandbox` in [index.d.mts](index.d.mts) is the contract.
 
 The guest image needs Node.js 18 or later and, without `binary`, npm. With a shell, the agent can read its run token and spend calls directly, but only within `maxCalls`.
+
+## One-shot CLIs
+
+Install a trusted CLI in the sandbox image and specify its absolute path. The bridge starts the binary after the host checks the session policy and reads back the workspace. It passes arguments directly, closes stdin after the prompt and discards stderr. A zero exit, accepted stdout, a valid receipt and confirmed teardown are all required.
+
+| ID | Adapter | Guest requirements |
+| --- | --- | --- |
+| `claude-code` | `claudeCode` | `claude` with `dontAsk` and stream JSON support. Reads and edits are allowed. Bash requires explicit shell access. Use `provider: 'anthropic'`. |
+| `aider` | `aider` | Aider with Git, auto-commits, lint and shell suggestions disabled. Omit project `.env` and `.aider.*` configuration. |
+| `goose` | `goose` | Goose with the developer extension. Its shell and file tools ship together, so set `shell: 'enabled'` on both sides. |
+| `amp` | `amp` | Amp execute mode requires shell access and your own `connect` with an Amp-compatible broker. The built-in relay cannot pin models or account for calls on Amp's proprietary service and rejects this route. |
+
+```js
+import { createExternalHarness, createSandboxConnector } from './external/index.mjs'
+
+const model = 'qwen2.5-coder:32b'
+const connect = createSandboxConnector({
+  sandbox: { id: 'e2b', credentials, template, binary: '/opt/bin/aider' },
+  harness: 'aider', provider: 'ollama', model
+})
+const agent = createExternalHarness({ id: 'aider', connect })
+await agent.run({ runId, task, files, writable, maxCalls: 8, provider: 'ollama', model })
+```
+
+Aider and Goose use plain text and must produce nonempty output. Claude Code and Amp must end with a successful JSON result. stdout is limited to 1 MiB per line and 16 MiB total by default. The final snapshot enforces file rules. Verify edits independently. Tests cover scripted processes and session doubles. Validate the installed CLI version in your image before production use.
+
+### Bring your own CLI
+
+`createCustomHarness` returns an adapter. Pass it as both `harness` on the connector and `id` on the harness. Use the ID `custom` for the SDK's custom route. The callbacks are trusted host code. Build the environment from the provided run token and guest URL, and keep secrets and host environment variables out of the invocation.
+
+```js
+import { createCustomHarness, createExternalHarness, createSandboxConnector } from './external/index.mjs'
+
+const cli = createCustomHarness({
+  id: 'custom',
+  buildInvocation({ prompt, model, baseUrl, token }) {
+    return {
+      command: 'my-agent', args: ['--model', model, '--no-shell'], stdin: prompt,
+      env: { OPENAI_BASE_URL: baseUrl, OPENAI_API_KEY: token }
+    }
+  },
+  parseOutput(stdout) { return JSON.parse(stdout).status === 'done' }
+})
+const connect = createSandboxConnector({ sandbox: { ...sandbox, binary: '/opt/bin/my-agent' },
+  harness: cli, provider: 'groq', apiKey, model })
+const harness = createExternalHarness({ id: cli, connect })
+```
+
+The sandbox connector always launches the pinned `sandbox.binary`. A custom session may use `command` to select an approved binary. Reject unsupported policy combinations in your builder. Return false or throw from `parseOutput` to reject a run. Output cannot override the model, usage or workspace.
 
 ## What `connect` must supply
 
@@ -57,14 +106,16 @@ Read this if you write your own.
 | Field | Contract |
 | --- | --- |
 | `id`, `policy` | The session ID and the guarantees already in force. Every `SessionPolicy` field must match the request exactly. |
-| `transport` | Agent stdout as `output`, stdin as `write`, and `stop()`, which resolves only once the whole process tree is dead. |
+| `transport` | Agent stdout as `output`, RPC stdin as `write` (or CLI launch as described below), and `stop()`, which resolves only once the whole process tree is dead. |
 | `workspace` | An empty canonical `cwd`, `write(files)` and `snapshot()`. The snapshot lists every entry, with `null` for links, directories without files and other non-text entries. |
 | `receipt()` | The broker's final ledger, read after `stop()`. Revoke the run credential and settle in-flight calls first. |
 | `close()` | Destroys the guest and returns `{ cleanup: 'confirmed' }` only when that is known. |
 
+For one-shot CLIs supply `transport.relay = { baseUrl, token }` and `transport.launch({ command, args, env, stdin })`. Start in the isolated workspace with a clean environment, feed stdin, close it, end the stdout iterable and resolve with the exit code. For Amp, supply the root URL of your restricted Amp service and a run-scoped Amp credential. Enforce the requested model and call budget in that service.
+
 The adapter can check these claims for consistency but cannot prove them. The relay has to enforce these rules:
 
-- Accept only the run token, the pinned model and one endpoint: `POST /v1/chat/completions` for OpenCode, `POST /v1/responses` for Codex.
+- Accept only the run token, the pinned model and one endpoint: `POST /v1/chat/completions` for Chat Completions clients, `POST /v1/responses` for Codex or `POST /v1/messages` for Claude Code.
 - Count a call before forwarding it. Refuse calls over `maxCalls` with HTTP 403 and add them to `deniedCalls`.
 - Pin the upstream, cap output tokens and concurrency, and reject hosted tools. `run()` has no output token setting.
 - Add the provider key outside the guest. The guest holds only the short-lived run token.

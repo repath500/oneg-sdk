@@ -36,6 +36,9 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     CREATE TABLE IF NOT EXISTS cloud_plans (id TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
     CREATE TABLE IF NOT EXISTS cloud_runs (id TEXT PRIMARY KEY, launchKey TEXT UNIQUE, state TEXT);
   `)
+  const stmtBegin = db.prepare('BEGIN IMMEDIATE')
+  const stmtCommit = db.prepare('COMMIT')
+  const stmtRollback = db.prepare('ROLLBACK')
   const stmtRead = db.prepare('SELECT state FROM cloud_runs WHERE id = ?')
   const stmtByKey = db.prepare('SELECT state FROM cloud_runs WHERE launchKey = ?')
   const stmtListRuns = db.prepare('SELECT state FROM cloud_runs')
@@ -73,13 +76,13 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
   }
 
   function atomic(fn) {
-    db.exec('BEGIN IMMEDIATE')
+    stmtBegin.run()
     try {
       const result = fn()
-      db.exec('COMMIT')
+      stmtCommit.run()
       return result
     } catch (cause) {
-      db.exec('ROLLBACK')
+      stmtRollback.run()
       throw cause
     }
   }
@@ -229,8 +232,13 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     const dev = devGuests.get(runId)
     if (!dev) return 'not_started'
     devGuests.delete(runId)
+    let guest = dev.guest
+    if (!guest && dev.pending) {
+      try { guest = await dev.pending } catch { return 'not_started' }
+    }
+    if (!guest) return 'not_started'
     try {
-      await dev.guest.close()
+      await guest.close()
       return 'confirmed'
     } catch {
       return 'unconfirmed'
@@ -239,11 +247,37 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
 
   function devHandle(runId) {
     return {
+      prewarm(createGuest) {
+        if (devGuests.has(runId)) return
+        const entry = { guest: null, paths: new Set(), pending: null }
+        entry.pending = Promise.resolve()
+          .then(() => createGuest())
+          .then(guest => {
+            entry.guest = guest
+            entry.pending = null
+            if (devGuests.get(runId) !== entry) {
+              // Run already finished or closed while booting — destroy immediately.
+              void guest.close().catch(() => {})
+              return null
+            }
+            return guest
+          })
+          .catch(() => {
+            entry.pending = null
+            if (devGuests.get(runId) === entry) devGuests.delete(runId)
+            return null
+          })
+        devGuests.set(runId, entry)
+      },
       async acquire(createGuest) {
         let dev = devGuests.get(runId)
-        if (!dev) {
+        if (dev?.pending) {
+          await dev.pending
+          dev = devGuests.get(runId)
+        }
+        if (!dev || !dev.guest) {
           const guest = await createGuest()
-          dev = { guest, paths: new Set() }
+          dev = { guest, paths: new Set(), pending: null }
           devGuests.set(runId, dev)
         }
         return dev
@@ -296,9 +330,16 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       }
     }) : undefined
     const route = byHash.get(run.digest)
+    const dev = devHandle(runId)
+    // Pre-warm the dev sandbox in parallel with the first model call so exec()
+    // starts immediately on turn 2/3 with zero cold-boot wait.
+    if (intent.kind === 'model' && route?.exec && route.prewarmSandbox && run.usage.modelCalls === 1 && !devGuests.has(runId)) {
+      const remaining = Math.max(1000, run.deadline - Date.now())
+      dev.prewarm(() => route.create({ runId: run.id + '-dev', timeoutMs: remaining, signal: controller.signal }))
+    }
     let response
     try {
-      response = await dispatch(run, route, controller.signal, recordLease, forward, devHandle(runId))
+      response = await dispatch(run, route, controller.signal, recordLease, forward, dev)
     } catch {
       // Unknown network outcome. Do not retry or expose provider error text.
     } finally {

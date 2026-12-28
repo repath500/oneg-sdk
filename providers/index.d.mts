@@ -1,7 +1,27 @@
 import type { OpenAIToolDefinition } from '../tools/index.mjs'
 
-export { createProvider } from '../index.mjs'
-export type { AssistantContext, Provider, ProviderId } from '../index.mjs'
+import type { createProvider as original, Provider as OriginalProvider, ProviderId as OriginalId } from '../index.mjs'
+export type { AssistantContext } from '../index.mjs'
+
+export type PresetId = 'groq' | 'together' | 'deepseek' | 'xai' | 'fireworks' | 'mistral' | 'cerebras' | 'ollama' | 'lmstudio'
+export type ProviderId = OriginalId | PresetId
+export interface Provider extends Omit<OriginalProvider, 'id'> { readonly id: ProviderId }
+export declare const PROVIDER_PRESETS: Readonly<Record<PresetId, Readonly<{
+  baseUrl: string
+  apiKeyEnv: string
+  requiresApiKey: boolean
+  capabilities: Readonly<{ chatCompletions: true, streaming: true, tools: true }>
+}>>>
+export declare const SUPPORTED_PROVIDERS: readonly ProviderId[]
+export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string, upstream?: string }
+type LocalId = 'ollama' | 'lmstudio'
+type Options = Parameters<typeof original>[0] | ({
+  fetch?: Parameters<typeof original>[0]['fetch']
+  timeoutMs?: number
+  baseUrl?: string
+  upstream?: never
+} & ({ id: LocalId, apiKey?: string } | { id: Exclude<PresetId, LocalId>, apiKey: string }))
+export declare function createProvider<T extends Options>(options: T): Provider & { readonly id: T['id'] }
 
 export declare const DEFAULT_TIMEOUT_MS: number
 export declare const MAX_REQUEST_BYTES: number

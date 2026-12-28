@@ -1,6 +1,39 @@
 import type { FetchLike } from '../client/index.mjs'
 
-export type ExternalHarnessId = 'opencode' | 'codex'
+import type { PresetId } from '../providers/index.mjs'
+
+type RpcId = 'opencode' | 'codex'
+export type ExternalHarnessId = RpcId | 'claude-code' | 'aider' | 'goose' | 'amp' | 'custom'
+export interface CliInvocation {
+  command: string
+  args: string[]
+  env?: Record<string, string>
+  stdin?: string
+}
+export interface CliContext {
+  prompt: string
+  cwd: string
+  model: string
+  writable: string[]
+  readOnly: string[]
+  shell: ShellAccess
+  allowCreateDelete: boolean
+  baseUrl: string
+  /** A short-lived guest credential, never the upstream API key. */
+  token: string
+}
+export interface CliAdapter<Id extends string = string> {
+  readonly id: Id
+  buildInvocation(context: CliContext): CliInvocation
+  /** Throw or return false to reject a zero exit. */
+  parseOutput(stdout: string): Awaitable<boolean | void>
+}
+export declare function createCustomHarness<Id extends string>(definition: CliAdapter<Id>): Readonly<CliAdapter<Id>>
+export declare const claudeCode: CliAdapter<'claude-code'>
+export declare const aider: CliAdapter<'aider'>
+export declare const goose: CliAdapter<'goose'>
+export declare const amp: CliAdapter<'amp'>
+type Selection = Exclude<ExternalHarnessId, 'custom'> | CliAdapter
 export type ShellAccess = 'enabled' | 'disabled'
 type Files = Record<string, string>
 type Awaitable<T> = T | Promise<T>
@@ -20,12 +53,13 @@ export interface ExternalRunInput {
 }
 
 export interface ConnectRequest {
-  id: ExternalHarnessId
+  id: string
   runId: string
   model: string
   provider: { id: string, upstream?: string }
   writable: string[]
   maxCalls: number
+  maxTotalBytes?: number
   shell: ShellAccess
   allowCreateDelete: boolean
   signal: AbortSignal
@@ -36,7 +70,7 @@ export interface SessionPolicy {
   runId: string
   /** Equal to ExternalSession.id. */
   sessionId: string
-  harness: ExternalHarnessId
+  harness: string
   model: string
   provider: string
   upstream?: string
@@ -74,7 +108,11 @@ export interface ExternalSession {
     /** Agent stdout only. Drain stderr separately. */
     output: AsyncIterable<Uint8Array | string>
     /** Write to agent stdin, resolving once accepted. */
-    write(data: string): Promise<void>
+    write?(data: string): Promise<void>
+    /** Required for one-shot CLIs. */
+    relay?: { baseUrl: string, token: string }
+    /** End stdout and resolve with the guest process exit code. */
+    launch?(invocation: CliInvocation): Promise<number | null>
     /** Kill the whole guest process tree. Resolve only once it is dead. Idempotent. */
     stop(): Promise<void>
   }
@@ -93,7 +131,7 @@ export interface ExternalSession {
 export type Connect = (request: ConnectRequest) => Awaitable<ExternalSession>
 
 export interface ExternalHarnessOptions {
-  id: ExternalHarnessId
+  id: Selection
   connect: Connect
   /** Provider name in the guest configuration. Default `relay`. */
   modelProvider?: string
@@ -114,7 +152,7 @@ export interface ExternalHarnessOptions {
 }
 
 export interface ExternalHarness {
-  readonly id: ExternalHarnessId
+  readonly id: string
   /** `files` is the whole final workspace. With `allowCreateDelete`, a missing path was deleted. */
   run(input: ExternalRunInput): Promise<{ files: Files, usage: ExternalUsage, model: string }>
 }
@@ -135,10 +173,10 @@ export declare class ExternalHarnessError extends Error {
   cleanup?: 'confirmed' | 'unconfirmed' | 'unknown'
 }
 
-export declare const TESTED_VERSIONS: Readonly<Record<ExternalHarnessId, string>>
+export declare const TESTED_VERSIONS: Readonly<Record<RpcId, string>>
 
 export declare function guestConfig(options: {
-  id: ExternalHarnessId
+  id: RpcId
   model: string
   writable: string[]
   /** Model relay as reached from the guest, including /v1. */
@@ -200,9 +238,9 @@ export type ConnectorSandbox = GuestOptions & (
 
 export declare function createSandboxConnector(options: {
   sandbox: ConnectorSandbox
-  harness: ExternalHarnessId
-  provider: 'openai-direct' | 'openai-responses' | 'openrouter' | 'vercel-gateway' | { id: string, baseUrl?: string }
-  /** Stays in this process. Optional only for openai-compatible. */
+  harness: Selection
+  provider: PresetId | 'anthropic' | 'openai-direct' | 'openai-responses' | 'openrouter' | 'vercel-gateway' | { id: string, baseUrl?: string }
+  /** Stays in this process. Optional for openai-compatible, ollama and lmstudio. */
   apiKey?: string
   model: string
   /** Required for OpenRouter, rejected otherwise. */

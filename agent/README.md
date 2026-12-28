@@ -32,7 +32,7 @@ Tool calls run side by side, so `cloud_agent_status` and `cloud_agent_cancel` an
 | Tool | Purpose |
 | --- | --- |
 | `cloud_agent_capabilities` | Inspect harnesses, providers, sandboxes, portable tiers, built-in tools, and configured env flags (boolean only, zero secrets) |
-| `cloud_agent_select_sandbox` | Preview and rank which configured sandbox provider (`boat`, `vercel`, `e2b`, `docker`) best fits a portable tier or custom resource spec |
+| `cloud_agent_select_sandbox` | Preview and rank which configured sandbox provider (`boat`, `vercel`, `e2b`, `daytona`, `fly`, `modal`, `docker`) best fits a portable tier or custom resource spec |
 | `cloud_agent_launch` | Launch an isolated, journaled cloud agent from inline files or pinned Git commit, with optional verification, `exec`, GitHub access, and `wait: true/false` |
 | `cloud_agent_list` | List active and completed runs |
 | `cloud_agent_status` | Get current phase, pending operation, and metadata for a run |
@@ -43,7 +43,7 @@ Tool calls run side by side, so `cloud_agent_status` and `cloud_agent_cancel` an
 ## Programmatic usage
 
 ```js
-import { createAgentToolset, getCapabilities } from '@leemerlabs/cloud-agent/agent'
+import { createAgentToolset, getCapabilities } from 'oneg-sdk/agent'
 
 const caps = getCapabilities()
 const toolset = createAgentToolset({

@@ -1,8 +1,35 @@
-# Cloud Agent SDK · experimental
+# ONeg SDK (`oneg-sdk`) · AgentRed Blood Harness
 
-The [typed SDK](index.d.mts) runs a Blood coding harness with a [native tool broker](broker/README.md), a SQLite worker and an optional authenticated loopback service. See the [cloud worker guide](CLOUD.md) for registered routes, Git source selection, CLI, crash recovery and opt-in vendor setup.
+The [typed SDK](index.d.mts) runs the native **AgentRed** (`blood`) coding harness with a [native tool broker](broker/README.md), a SQLite WAL worker, an ergonomic 5-line API ([`oneg()`](oneg.mjs)), and an optional authenticated loopback HTTP/SSE service. See the [cloud worker guide](CLOUD.md) for registered routes, Git source selection, CLI, crash recovery and opt-in vendor setup.
 
-Two demos work without credentials. The original fixture reopens a database after an edit and verifies the recovered patch. The cloud demo exercises all five tools over HTTP with a simulated provider and simulated guests. Adapters are implemented for **7 providers** (`openai-direct`, `openai-responses`, `openrouter`, `vercel-gateway`, `anthropic`, `google`, `openai-compatible`) and **4 sandboxes** (`boat`, `vercel`, `e2b`, `docker`), with **portable compute tiers** (`micro`, `small`, `medium`, `large`, `xlarge`), **external MCP & GitHub tools** ([`tools/`](tools/README.md)), and a turnkey **agent-facing SDK + stdio MCP server** (`oneg-mcp`, [`agent/`](agent/README.md)) so coding agents can spin up cloud agents directly. Live end-to-end runs have passed on both **Vercel Sandbox** and **Boat Sandbox** with `tencent/hy4.1-flash` on OpenRouter ([live evidence](CLOUD.md#live-evidence)). [OpenCode and Codex](external/README.md) can replace the Blood loop via `createSandboxConnector`. The [product plan](../docs/cloud-agent-sdk/README.md) tracks remaining work.
+## 5-line quickstart (`v0.2.0`)
+
+```js
+import { oneg } from 'oneg-sdk'
+
+const res = await oneg('Fix the off-by-one bug in paginate.mjs', {
+  dir: './src',                            // or git: '.' or files: { ... }
+  model: 'openrouter/tencent/hy4.1-flash', // 16 providers: openrouter, anthropic, openai-*, google, groq, deepseek, together, xai, fireworks, mistral, cerebras, ollama, lmstudio, vercel-gateway, openai-compatible
+  sandbox: 'boat:small',                   // 7 sandboxes: boat, vercel, e2b, daytona, fly, modal, docker (+ :micro|:small|:medium|:large|:xlarge)
+  test: 'node --test',                     // runs in dev VM + fresh-VM final verification
+  budget: 0.05,                            // hard USD ceiling
+  prewarm: true                            // boots dev sandbox in parallel with Turn 1 inference
+})
+console.log(res.ok, res.verified, res.costUSD, res.patch)
+```
+
+Reusable agent profiles (`oneg.agent(defaults)`) and bounded fan-out (`oneg.parallel(tasks, { concurrency })`) are built in; full low-level control stays on [`launch()`](host/launch.mjs) (with `await using job = await launch(...)` support) and `createCloudHost()`.
+
+## Open ecosystem coverage
+
+Two demos work without credentials. The original fixture reopens a database after an edit and verifies the recovered patch. The cloud demo exercises all five tools over HTTP with a simulated provider and simulated guests.
+
+- **16 model providers ([`providers/`](providers/README.md)):** `openrouter`, `openai-direct`, `openai-responses`, `anthropic`, `google`, `vercel-gateway`, `openai-compatible`, plus 9 built-in presets (`groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, `lmstudio`) and `parseModelSpec()`.
+- **7 sandbox drivers ([`sandboxes/`](sandboxes/README.md)):** `boat`, `vercel`, `e2b`, `daytona`, `fly`, `modal`, and local `docker`, with **portable compute tiers** (`micro`, `small`, `medium`, `large`, `xlarge`) and `parseSandboxShorthand()`.
+- **7+ coding harnesses ([`external/`](external/README.md)):** native **AgentRed** (`blood`), plus external CLI adapters for `opencode`, `codex`, `claude-code`, `aider`, `goose`, `amp`, and `createCustomHarness()` via `createSandboxConnector()`.
+- **External tools & agent-facing MCP ([`tools/`](tools/README.md), [`agent/`](agent/README.md)):** stdio & HTTP/SSE MCP client, host-side scoped GitHub read/write tools, and the turnkey stdio MCP server (`oneg-mcp` / `turnkeep-mcp`) so coding agents can spin up verified cloud agents directly.
+
+**Verification status:** Live end-to-end runs have passed on **Boat Sandbox** and **Vercel Sandbox** with `tencent/hy4.1-flash` on OpenRouter ([live evidence](CLOUD.md#live-evidence)). The 9 new provider presets, Daytona/Fly/Modal drivers, and Claude Code/Aider/Goose/Amp CLI adapters are verified with mocked HTTP, local shells (`sh` and `dash`), and scripted CLI processes — run a live smoke test with your own credentials before production use. The [product plan](../docs/cloud-agent-sdk/README.md) tracks remaining work.
 
 ## Run locally
 
@@ -70,9 +97,11 @@ Blood is now **1.8× faster than `libfx agent`** on 5-call runs and matches `lib
 
 ## New subsystems
 
-- **Boat Sandbox & Portable Tiers ([`sandboxes/boat.mjs`](sandboxes/boat.mjs), [`sandboxes/tiers.mjs`](sandboxes/tiers.mjs)):** Zero-dependency Boat REST API v1 driver (`networkPolicy: { mode: 'deny', inbound: 'boat-only' }`, confirmed `DELETE` header, orphan sweeper) plus portable tier resolution (`micro` | `small` | `medium` | `large` | `xlarge`) and multi-provider ranking (`resolveSandboxSpec`, `selectSandboxProvider`, `getSandboxCatalog`) across `boat`, `vercel`, `e2b`, and `docker`.
-- **MCP Client, GitHub Access & External Tools ([`tools/`](tools/README.md)):** Connect stdio or Streamable HTTP/SSE MCP servers (`connectMcpServer`), scoped host-side GitHub read/write tools (`createGitHubTools`), and custom tools (`createExternalToolRegistry`) directly into Blood runs via `launch({ mcpServers, github, tools })`.
-- **Agent-Facing SDK & MCP Server ([`agent/`](agent/README.md)):** `getCapabilities()`, `createAgentToolset()`, and executable `oneg-mcp` stdio MCP server (alias `turnkeep-mcp`) so Claude Code, Codex, OpenCode, Gemini, or another Blood agent can inspect configured providers/sandboxes/tiers and spawn verified cloud agents in one call.
+- **Ergonomic 5-line API (`oneg.mjs`):** `oneg(task, opts)`, `oneg.agent(defaults)`, `oneg.parallel(tasks, { concurrency })`, `dir:` directory loader, `provider/model` & `sandbox:tier` shorthands, plain USD `budget`, and `prewarm: true` parallel dev-VM boot during Turn 1 inference.
+- **7 Sandbox Drivers & Portable Tiers ([`sandboxes/README.md`](sandboxes/README.md), [`sandboxes/tiers.mjs`](sandboxes/tiers.mjs)):** Zero-dependency REST/CLI drivers for `boat`, `daytona`, `fly`, `modal`, and `docker` (plus optional-SDK `vercel` and `e2b`), portable tier resolution (`micro` | `small` | `medium` | `large` | `xlarge`), and multi-provider ranking (`resolveSandboxSpec`, `selectSandboxProvider`, `getSandboxCatalog`).
+- **16 Model Providers & 7+ Harnesses ([`providers/presets.mjs`](providers/presets.mjs), [`external/README.md`](external/README.md)):** First-class presets for `groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, and `lmstudio`, plus CLI adapters for `opencode`, `codex`, `claude-code`, `aider`, `goose`, `amp`, and `createCustomHarness()`.
+- **MCP Client, GitHub Access & External Tools ([`tools/`](tools/README.md)):** Connect stdio or Streamable HTTP/SSE MCP servers (`connectMcpServer`), scoped host-side GitHub read/write tools (`createGitHubTools`), and custom tools (`createExternalToolRegistry`) directly into Blood runs via `oneg({ mcp, github, tools })` or `launch({ mcpServers, github, tools })`.
+- **Agent-Facing SDK & MCP Server ([`agent/`](agent/README.md)):** `getCapabilities()`, `createAgentToolset()`, and executable `oneg-mcp` stdio MCP server (alias `turnkeep-mcp`) so Claude Code, Codex, OpenCode, Gemini, or another AgentRed agent can inspect all 16 providers / 7 sandboxes and spawn verified cloud agents in one call.
 
 ## Boundaries
 

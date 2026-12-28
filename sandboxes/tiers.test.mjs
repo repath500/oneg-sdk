@@ -3,14 +3,18 @@ import { describe, test } from "node:test";
 
 import { createBoatSandboxDriver } from "./boat.mjs";
 import { SandboxDriverError } from "./common.mjs";
+import { createDaytonaSandboxDriver } from "./daytona.mjs";
 import { createDockerSandboxDriver } from "./docker.mjs";
 import { createE2BSandboxDriver } from "./e2b.mjs";
+import { createFlySandboxDriver } from "./fly.mjs";
+import { createModalSandboxDriver } from "./modal.mjs";
 import { createVercelSandboxDriver } from "./vercel.mjs";
 import {
   DEFAULT_SANDBOX_TIER,
   SANDBOX_TIERS,
   SANDBOX_TIER_PROVIDERS,
   getSandboxCatalog,
+  parseSandboxShorthand,
   resolveSandboxSpec,
   selectSandboxProvider,
 } from "./tiers.mjs";
@@ -33,30 +37,45 @@ const EXPECTED = {
     e2b: { cpuCount: 1, memoryMB: 512 },
     docker: { cpus: "1", memory: "512m" },
     boat: { size: "small" },
+    daytona: { cpu: 1, memoryGB: 1 },
+    fly: { cpuKind: "shared", cpus: 1, memoryMB: 512 },
+    modal: { cpu: 1, memoryMB: 512 },
   },
   small: {
     vercel: { resources: { vcpus: 1 } },
     e2b: { cpuCount: 1, memoryMB: 2048 },
     docker: { cpus: "1", memory: "2048m" },
     boat: { size: "small" },
+    daytona: { cpu: 1, memoryGB: 2 },
+    fly: { cpuKind: "shared", cpus: 1, memoryMB: 2048 },
+    modal: { cpu: 1, memoryMB: 2048 },
   },
   medium: {
     vercel: { resources: { vcpus: 2 } },
     e2b: { cpuCount: 2, memoryMB: 4096 },
     docker: { cpus: "2", memory: "4096m" },
     boat: { size: "default" },
+    daytona: { cpu: 2, memoryGB: 4 },
+    fly: { cpuKind: "shared", cpus: 2, memoryMB: 4096 },
+    modal: { cpu: 2, memoryMB: 4096 },
   },
   large: {
     vercel: { resources: { vcpus: 4 } },
     e2b: { cpuCount: 4, memoryMB: 8192 },
     docker: { cpus: "4", memory: "8192m" },
     boat: { size: "large" },
+    daytona: { cpu: 4, memoryGB: 8 },
+    fly: { cpuKind: "shared", cpus: 4, memoryMB: 8192 },
+    modal: { cpu: 4, memoryMB: 8192 },
   },
   xlarge: {
     vercel: { resources: { vcpus: 8 } },
     e2b: { cpuCount: 8, memoryMB: 16384 },
     docker: { cpus: "8", memory: "16384m" },
     boat: { size: "xlarge" },
+    daytona: { cpu: 8, memoryGB: 16 },
+    fly: { cpuKind: "shared", cpus: 8, memoryMB: 16384 },
+    modal: { cpu: 8, memoryMB: 16384 },
   },
 };
 
@@ -66,6 +85,10 @@ const DRIVERS = {
   e2b: (o) => createE2BSandboxDriver({ ...o, credentials: { apiKey: "k" } }),
   docker: (o) => createDockerSandboxDriver({ ...o }),
   boat: (o) => createBoatSandboxDriver({ ...o, credentials: { apiKey: "k" } }),
+  daytona: (o) => createDaytonaSandboxDriver({ ...o, credentials: { apiKey: "k" } }),
+  fly: (o) => createFlySandboxDriver({ ...o, credentials: { apiToken: "t", appName: "app" } }),
+  modal: (o) =>
+    createModalSandboxDriver({ ...o, credentials: { tokenId: "i", tokenSecret: "s", baseUrl: "https://gw.test" } }),
 };
 
 describe("tiers", () => {
@@ -90,15 +113,15 @@ describe("tiers", () => {
         assert.equal(result.tier, tier);
         assert.deepEqual(structuredClone(result.requested), { tier });
         assert.equal(result.effective.diskGB, null);
-        const roundsUp = tier === "micro" && (provider === "vercel" || provider === "boat");
+        const roundsUp = tier === "micro" && ["vercel", "boat", "daytona"].includes(provider);
         assert.equal(result.warnings.length > 0, roundsUp);
         if (roundsUp) {
-          assert.equal(result.effective.memoryMB, 2048);
+          assert.equal(result.effective.memoryMB, provider === "daytona" ? 1024 : 2048);
           rejects(() => resolveSandboxSpec(provider, tier, { strict: true }), { field: "memoryMB" });
         } else {
           resolveSandboxSpec(provider, tier, { strict: true });
         }
-        DRIVERS[provider]?.(result.driverOptions);
+        DRIVERS[provider](result.driverOptions);
       });
     }
   }
@@ -189,8 +212,59 @@ describe("custom specs", () => {
     rejects(() => resolveSandboxSpec("e2b", { template: "a", image: "b" }), { field: "image" });
   });
 
-  test("diskGB warns when explicit and fails under strict", () => {
-    for (const provider of SANDBOX_TIER_PROVIDERS) {
+  test("daytona sizes RAM and disk in whole GB and maps region to target", () => {
+    const result = resolveSandboxSpec("daytona", { vcpus: 2, memoryMB: 5000, diskGB: 20, region: "eu", image: "node:22" });
+    assert.deepEqual(structuredClone(result.driverOptions), {
+      cpu: 2,
+      memoryGB: 5,
+      diskGB: 20,
+      image: "node:22",
+      target: "eu",
+    });
+    assert.deepEqual([result.effective.memoryMB, result.effective.diskGB], [5120, 20]);
+    assert.match(result.warnings.join(), /memoryMB 5000 becomes 5120/);
+    DRIVERS.daytona(result.driverOptions);
+
+    resolveSandboxSpec("daytona", { tier: "medium", diskGB: 50 }, { strict: true });
+    assert.match(resolveSandboxSpec("daytona", { diskGB: 9.5 }).warnings.join(), /diskGB 9.5 becomes 10/);
+    rejects(() => resolveSandboxSpec("daytona", { diskGB: 9.5 }, { strict: true }), { field: "diskGB", nearest: 10 });
+  });
+
+  test("fly picks the smallest valid guest, on shared CPUs when they fit", () => {
+    const guest = (spec) => {
+      const { driverOptions } = resolveSandboxSpec("fly", spec);
+      DRIVERS.fly(driverOptions);
+      return [driverOptions.cpuKind, driverOptions.cpus, driverOptions.memoryMB];
+    };
+    assert.deepEqual(guest({ vcpus: 1, memoryMB: 300 }), ["shared", 1, 512]);
+    assert.deepEqual(guest({ vcpus: 1, memoryMB: 4096 }), ["shared", 2, 4096]);
+    assert.deepEqual(guest({ vcpus: 3 }), ["shared", 4, 8192]);
+    assert.deepEqual(guest({ vcpus: 8, memoryMB: 512 }), ["shared", 8, 2048]);
+    assert.deepEqual(guest({ vcpus: 2, memoryMB: 20_000 }), ["performance", 4, 20_480]);
+    assert.deepEqual(guest({ vcpus: 10 }), ["performance", 10, 20_480]);
+    assert.deepEqual(guest({ vcpus: 16, memoryMB: 131_072 }), ["performance", 16, 131_072]);
+
+    const placed = resolveSandboxSpec("fly", { tier: "small", region: "iad", image: "node:22" }, { strict: true });
+    assert.deepEqual(structuredClone(placed.driverOptions), {
+      cpuKind: "shared",
+      cpus: 1,
+      memoryMB: 2048,
+      region: "iad",
+      image: "node:22",
+    });
+    rejects(() => resolveSandboxSpec("fly", { vcpus: 3 }, { strict: true }), { field: "vcpus", nearest: 4 });
+    rejects(() => resolveSandboxSpec("fly", { vcpus: 32 }), { nearest: 16 });
+  });
+
+  test("modal takes fractional CPUs", () => {
+    const result = resolveSandboxSpec("modal", { vcpus: 0.25, memoryMB: 777, image: "node:22" }, { strict: true });
+    assert.deepEqual(structuredClone(result.driverOptions), { cpu: 0.25, memoryMB: 777, image: "node:22" });
+    DRIVERS.modal(result.driverOptions);
+    rejects(() => resolveSandboxSpec("modal", { vcpus: 0.1 }), { nearest: 0.125 });
+  });
+
+  test("diskGB warns when explicit and fails under strict, except on daytona", () => {
+    for (const provider of SANDBOX_TIER_PROVIDERS.filter((id) => id !== "daytona")) {
       const result = resolveSandboxSpec(provider, { tier: "medium", diskGB: 50 });
       assert.match(result.warnings.join(), /diskGB=50 is not applied/);
       assert.equal(result.tier, "custom");
@@ -199,7 +273,7 @@ describe("custom specs", () => {
   });
 
   test("timeoutMs becomes driver limits, raising the 1h cap when needed", () => {
-    for (const provider of ["vercel", "e2b", "docker"]) {
+    for (const provider of ["vercel", "e2b", "docker", "daytona", "fly", "modal"]) {
       const short = resolveSandboxSpec(provider, { timeoutMs: 60_000 });
       assert.deepEqual(structuredClone(short.driverOptions.limits), { defaultTimeoutMs: 60_000 });
       assert.equal(short.effective.timeoutMs, 60_000);
@@ -252,8 +326,8 @@ describe("rejections", () => {
 
   test("provider-specific keys are refused elsewhere", () => {
     const owners = {
-      region: ["vercel"],
-      image: ["vercel", "e2b", "docker"],
+      region: ["vercel", "daytona", "fly"],
+      image: ["vercel", "e2b", "docker", "daytona", "fly", "modal"],
       template: ["e2b"],
       environment: ["boat"],
       ci: ["boat"],
@@ -355,8 +429,25 @@ describe("selectSandboxProvider", () => {
   });
 });
 
+describe("parseSandboxShorthand", () => {
+  test("parses provider and provider:tier", () => {
+    assert.deepEqual(parseSandboxShorthand("boat:small"), { id: "boat", tier: "small" });
+    assert.deepEqual(parseSandboxShorthand(" fly:xlarge "), { id: "fly", tier: "xlarge" });
+    assert.deepEqual(parseSandboxShorthand("docker"), { id: "docker" });
+    for (const id of SANDBOX_TIER_PROVIDERS) assert.equal(parseSandboxShorthand(`${id}:micro`).id, id);
+  });
+
+  test("rejects malformed and unknown names with a suggestion", () => {
+    for (const bad of ["", ":", ":small", "boat:", "boat:small:x", undefined, null, 4, {}]) {
+      rejects(() => parseSandboxShorthand(bad), { field: "shorthand" });
+    }
+    rejects(() => parseSandboxShorthand("daytna:small"), { nearest: "daytona" });
+    rejects(() => parseSandboxShorthand("boat:smal"), { nearest: "small" });
+  });
+});
+
 describe("getSandboxCatalog", () => {
-  test("describes all four providers, frozen and JSON round-trippable", () => {
+  test("describes every provider, frozen and JSON round-trippable", () => {
     const catalog = getSandboxCatalog();
     assert.equal(getSandboxCatalog(), catalog);
     assert.deepEqual(Object.keys(catalog.providers), [...SANDBOX_TIER_PROVIDERS]);
@@ -364,7 +455,7 @@ describe("getSandboxCatalog", () => {
     assert.ok(Object.isFrozen(catalog.providers.boat.tiers.small.driverOptions));
     assert.deepEqual(
       Object.values(catalog.providers).map((p) => p.isolation),
-      ["firecracker", "firecracker", "container", "ubuntu-vm"]
+      ["firecracker", "firecracker", "container", "ubuntu-vm", "container", "firecracker", "gvisor"]
     );
     for (const provider of Object.values(catalog.providers)) {
       assert.deepEqual(provider.supportedTiers, Object.keys(SANDBOX_TIERS));

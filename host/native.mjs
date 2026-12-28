@@ -26,13 +26,14 @@ function getBridge() {
   if (bridge) return bridge
   const sab = new SharedArrayBuffer(RES_OFFSET + MAX_RES_BYTES)
   const ctrl = new Int32Array(sab, 0, 8)
-  const bytes = new Uint8Array(sab)
+  const reqBuf = Buffer.from(sab, REQ_OFFSET, MAX_REQ_BYTES)
+  const resBuf = Buffer.from(sab, RES_OFFSET, MAX_RES_BYTES)
   const worker = new Worker(workerPath, {
     execArgv: [],
     workerData: { bin, sab, reqOffset: REQ_OFFSET, reqMax: MAX_REQ_BYTES, resOffset: RES_OFFSET, resMax: MAX_RES_BYTES }
   })
   worker.unref()
-  const current = { worker, ctrl, bytes, seq: 0 }
+  const current = { worker, ctrl, reqBuf, resBuf, seq: 0 }
   worker.on('exit', () => {
     if (bridge === current) bridge = null
   })
@@ -69,33 +70,33 @@ function invokeOneShot(binary, request) {
 
 function invoke(binary, input) {
   const request = JSON.stringify(input)
-  const reqBytes = encoder.encode(request)
-  if (reqBytes.byteLength > MAX_REQ_BYTES) throw new Error('Offline input exceeds 8 MiB')
+  const byteLen = Buffer.byteLength(request, 'utf8')
+  if (byteLen > MAX_REQ_BYTES) throw new Error('Offline input exceeds 8 MiB')
   if (process.env.BLOOD_NATIVE_MODE === 'oneshot') return invokeOneShot(binary, request)
   const index = BIN_INDEX[binary]
   if (index === undefined) throw new Error('Unknown native binary')
-  let status = exchange(binary, index, reqBytes)
+  let status = exchange(binary, index, request, byteLen)
   // Every call is a pure function of its input, so a child that died, most often
   // while idle, is safe to replace and ask once more.
-  if (status === STATUS_EXITED) status = exchange(binary, index, reqBytes)
+  if (status === STATUS_EXITED) status = exchange(binary, index, request, byteLen)
   if (status !== STATUS_OK) {
     resetBridge()
     throw new Error(`Native ${binary} failed`)
   }
-  const { ctrl, bytes } = bridge
-  return JSON.parse(decoder.decode(bytes.subarray(RES_OFFSET, RES_OFFSET + ctrl[2])))
+  const { ctrl, resBuf } = bridge
+  return JSON.parse(resBuf.toString('utf8', 0, ctrl[2]))
 }
 
 // One request and its response through shared memory. Returns the status.
-function exchange(binary, index, reqBytes) {
+function exchange(binary, index, request, byteLen) {
   if (bridge?.seq >= 0x7fffffff) resetBridge()
   const state = getBridge()
-  const { ctrl, bytes } = state
+  const { ctrl, reqBuf } = state
   const prev = state.seq
   const next = ++state.seq
-  bytes.set(reqBytes, REQ_OFFSET)
+  reqBuf.utf8Write(request, 0, byteLen)
   ctrl[1] = index
-  ctrl[2] = reqBytes.byteLength
+  ctrl[2] = byteLen
   Atomics.store(ctrl, 0, next)
   Atomics.notify(ctrl, 0)
   const waited = Atomics.wait(ctrl, 3, prev, TIMEOUT_MS)

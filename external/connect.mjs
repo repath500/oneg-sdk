@@ -5,7 +5,8 @@
 // provider key and calls the provider. The key and the ledger never enter the guest.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { posix } from 'node:path'
-import { validateBaseUrl } from '../providers/index.mjs'
+import { resolveCli } from './adapters.mjs'
+import { PROVIDER_PRESETS, validateBaseUrl } from '../providers/index.mjs'
 import { guestConfig, TESTED_VERSIONS } from './guest.mjs'
 import { ExternalHarnessError, fail } from './rpc.mjs'
 
@@ -18,6 +19,7 @@ const MAX_RESPONSE_BYTES = 8 << 20
 const MAX_FRAME_BYTES = 24 << 20
 const STDIN_CHUNK = 256 << 10
 const BASE_URLS = {
+  anthropic: 'https://api.anthropic.com/v1',
   'openai-direct': 'https://api.openai.com/v1', 'openai-responses': 'https://api.openai.com/v1',
   openrouter: 'https://openrouter.ai/api/v1', 'vercel-gateway': 'https://ai-gateway.vercel.sh/v1'
 }
@@ -64,7 +66,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
-const { command, args, cwd, env, port } = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+const { command, args, cwd, env, port, deferred } = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\\n')
 const waiting = new Map()
 let next = 0
@@ -89,18 +91,24 @@ const server = createServer((request, response) => {
 })
 server.requestTimeout = 0
 server.on('error', error => { emit({ type: 'exit', reason: error.code }); process.exit(1) })
-server.listen(port, '127.0.0.1', () => {
-  child = spawn(command, args, {
-    cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: process.env.PATH, LANG: 'C.UTF-8', ...env }
+function launch(argv, extra, stdin) {
+  child = spawn(command, argv, {
+    cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: process.env.PATH, LANG: 'C.UTF-8', ...extra, ...env }
   })
   child.stdin.on('error', () => {})
   child.stdout.on('data', chunk => emit({ type: 'output', data: chunk.toString('base64') }))
   child.on('error', error => emit({ type: 'exit', reason: error.code }))
-  child.on('close', () => emit({ type: 'exit' }))
+  child.on('close', code => emit({ type: 'exit', code }))
   child.on('spawn', () => emit({ type: 'ready', pids: [child.pid, process.pid] }))
+  if (deferred) child.stdin.end(stdin)
+}
+server.listen(port, '127.0.0.1', () => {
+  if (deferred) emit({ type: 'ready', pids: [process.pid] })
+  else launch(args)
 })
 createInterface({ input: process.stdin }).on('line', line => {
   const frame = JSON.parse(line)
+  if (frame.type === 'launch' && deferred && !child) return launch(frame.args, frame.env, frame.stdin)
   if (frame.type === 'input') return child?.stdin.write(Buffer.from(frame.data, 'base64'))
   const response = waiting.get(frame.id)
   response?.writeHead(frame.status, { 'content-type': frame.contentType })
@@ -274,7 +282,7 @@ function e2bDriver({ credentials, Sandbox, template }) {
 
 // ---- Host side of the relay ----
 
-function parseUsage(body, contentType, responses) {
+function parseUsage(body, contentType, responses, messages) {
   const events = contentType.includes('text/event-stream')
     ? body.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim())
       .filter(data => data && data !== '[DONE]').map(data => JSON.parse(data))
@@ -282,12 +290,21 @@ function parseUsage(body, contentType, responses) {
   let usage
   let model
   for (const event of events) {
+    if (messages && event.type === 'message_start') {
+      model = event.message?.model
+      usage = event.message?.usage
+      continue
+    }
     const source = responses && event.response ? event.response : event
     if (text(source.model)) model = source.model
-    if (source.usage) usage = source.usage
+    if (source.usage) usage = messages ? { ...usage, ...source.usage } : source.usage
   }
-  const inputTokens = responses ? usage?.input_tokens : usage?.prompt_tokens
-  const outputTokens = responses ? usage?.output_tokens : usage?.completion_tokens
+  if (messages && contentType.includes('text/event-stream') && events.at(-1)?.type !== 'message_stop') {
+    throw new Error('Incomplete Anthropic stream')
+  }
+  let inputTokens = responses || messages ? usage?.input_tokens : usage?.prompt_tokens
+  if (messages) inputTokens += (usage?.cache_creation_input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0)
+  const outputTokens = responses || messages ? usage?.output_tokens : usage?.completion_tokens
   return { model, inputTokens, outputTokens, known: count(inputTokens) && count(outputTokens) }
 }
 
@@ -296,7 +313,8 @@ const hostedTools = tools => Array.isArray(tools) && tools.some(tool =>
 
 function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOutputTokens, fetchImpl, token }) {
   const responses = harness === 'codex'
-  const path = responses ? '/responses' : '/chat/completions'
+  const messages = harness === 'claude-code'
+  const path = messages ? '/messages' : responses ? '/responses' : '/chat/completions'
   const ledger = { modelCalls: 0, deniedCalls: 0, inputTokens: 0, outputTokens: 0 }
   const models = new Set()
   const controller = new AbortController()
@@ -312,7 +330,11 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
 
   function prepare(raw) {
     const body = JSON.parse(raw)
-    if (body?.model !== model || hostedTools(body.tools) || body.background) return
+    if (body?.model !== model || body.background || body.mcp_servers || body.container) return
+    if (messages) {
+      if (body.tools !== undefined && (!Array.isArray(body.tools) ||
+          body.tools.some(tool => !text(tool?.name) || (tool.type !== undefined && tool.type !== 'custom')))) return
+    } else if (hostedTools(body.tools)) return
     // Newer Codex models list their tools as an input item.
     if (Array.isArray(body.input) && body.input.some(item => item?.type === 'additional_tools' && hostedTools(item.tools))) return
     const field = responses ? 'max_output_tokens'
@@ -322,7 +344,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
       delete body[name]
     }
     body[field] = Math.min(maxOutputTokens, ...asked)
-    if (!responses && body.stream) body.stream_options = { include_usage: true }
+    if (!messages && !responses && body.stream) body.stream_options = { include_usage: true }
     if (route.id === 'openrouter') body.provider = { only: [upstream], allow_fallbacks: false }
     return body
   }
@@ -333,7 +355,9 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
     try {
       response = await fetchImpl(route.baseUrl + path, {
         method: 'POST', redirect: 'error', signal: controller.signal, body: JSON.stringify(body),
-        headers: { 'content-type': 'application/json', ...(apiKey && { authorization: `Bearer ${apiKey}` }) }
+        headers: { 'content-type': 'application/json', ...(messages
+          ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
+          : apiKey && { authorization: `Bearer ${apiKey}` }) }
       })
       if (response.status !== 200) {
         await response.body?.cancel()
@@ -350,7 +374,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
       }
       received = Buffer.concat(chunks)
       const contentType = response.headers.get('content-type') ?? 'application/json'
-      const usage = parseUsage(received.toString(), contentType, responses)
+      const usage = parseUsage(received.toString(), contentType, responses, messages)
       if (!usage.known) throw new Error('Missing usage')
       ledger.inputTokens += usage.inputTokens
       ledger.outputTokens += usage.outputTokens
@@ -364,7 +388,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
 
   async function handle({ method, path: requested, authorization, body: raw }) {
     if (revoked || typeof authorization !== 'string' || !timingSafeEqual(digest(authorization), expected) ||
-        method !== 'POST' || requested !== `/v1${path}`) return refuse(403, 'Not allowed')
+        method !== 'POST' || (requested !== `/v1${path}` && !(messages && requested === '/v1/messages?beta=true'))) return refuse(403, 'Not allowed')
     let body
     try { body = prepare(Buffer.from(raw, 'base64').toString()) } catch {}
     if (!body) return refuse(403, 'Request not allowed')
@@ -397,26 +421,33 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
 
 /** Builds the `connect` option of createExternalHarness. See README.md. */
 export function createSandboxConnector({
-  sandbox, harness, provider, apiKey, model, upstream, shell = 'disabled', allowCreateDelete = false, resources,
+  sandbox, harness: selection, provider, apiKey, model, upstream, shell = 'disabled', allowCreateDelete = false, resources,
   maxOutputTokens = 8192, contextTokens = 128_000, fetch: fetchImpl = globalThis.fetch, onAllocated
 } = {}) {
+  const adapter = resolveCli(selection)
+  const harness = adapter?.id ?? selection
   const drivers = { vercel: vercelDriver, e2b: e2bDriver }
   const { id: providerId, baseUrl } = typeof provider === 'string' ? { id: provider } : provider ?? {}
-  if (!Object.hasOwn(PACKAGES, harness ?? '') || !text(model) || !['enabled', 'disabled'].includes(shell) ||
+  if ((!adapter && !Object.hasOwn(PACKAGES, harness ?? '')) || !text(model) || !['enabled', 'disabled'].includes(shell) ||
       typeof allowCreateDelete !== 'boolean' || typeof fetchImpl !== 'function' ||
       ![maxOutputTokens, contextTokens].every(value => Number.isSafeInteger(value) && value > 0) ||
       (onAllocated !== undefined && typeof onAllocated !== 'function')) {
     fail('invalid_input', 'Invalid sandbox connector options')
   }
-  const compatible = providerId === 'openai-compatible'
+  if (harness === 'goose' && shell !== 'enabled') fail('unsupported', 'Goose developer tools require shell access')
+  if (harness === 'amp') fail('unsupported', 'Amp requires a custom Amp service broker')
+  if (adapter && !sandbox?.binary) fail('invalid_input', 'CLI harnesses require a preinstalled sandbox.binary')
+  if ((providerId === 'anthropic') !== (harness === 'claude-code')) fail('invalid_input', 'Claude Code requires Anthropic Messages')
+  const preset = Object.hasOwn(PROVIDER_PRESETS, providerId ?? '') ? PROVIDER_PRESETS[providerId] : undefined
+  const compatible = providerId === 'openai-compatible' || !!preset
   if (!compatible && !Object.hasOwn(BASE_URLS, providerId ?? '')) {
     fail('invalid_input', 'This provider has no endpoint the agent CLIs can use')
   }
   if (providerId === 'openai-responses' && harness !== 'codex') fail('invalid_input', 'OpenCode needs Chat Completions')
-  if (compatible ? apiKey !== undefined && !text(apiKey) : !text(apiKey)) fail('invalid_input', 'Missing provider API key')
+  if (compatible && !preset?.requiresApiKey ? apiKey !== undefined && !text(apiKey) : !text(apiKey)) fail('invalid_input', 'Missing provider API key')
   if ((providerId === 'openrouter') !== text(upstream)) fail('invalid_input', 'OpenRouter, and only OpenRouter, needs an upstream')
   const route = { id: providerId }
-  try { route.baseUrl = compatible ? validateBaseUrl(baseUrl) : BASE_URLS[providerId] } catch (error) {
+  try { route.baseUrl = compatible ? validateBaseUrl(baseUrl === undefined ? preset?.baseUrl : baseUrl) : BASE_URLS[providerId] } catch (error) {
     fail('invalid_input', error.message)
   }
   const custom = typeof sandbox?.create === 'function'
@@ -483,15 +514,16 @@ export function createSandboxConnector({
       if (!binary) await output(script(PROBE))
 
       step = 'start'
-      const config = guestConfig({
-        id: harness, model, writable: request.writable, baseUrl: `http://127.0.0.1:${RELAY_PORT}/v1`, home, cwd,
+      const baseUrl = `http://127.0.0.1:${RELAY_PORT}/v1`
+      const config = adapter ? { env: { HOME: home }, files: {} } : guestConfig({
+        id: harness, model, writable: request.writable, baseUrl, home, cwd,
         contextTokens, maxOutputTokens, shell, allowCreateDelete
       })
       await guest.writeFiles({
         ...config.files,
         [`${bridge}/bridge.mjs`]: BRIDGE,
         [`${bridge}/config.json`]: JSON.stringify({
-          command, args: config.args, cwd, port: RELAY_PORT,
+          command, args: config.args, deferred: !!adapter, cwd, port: RELAY_PORT,
           env: { TMPDIR: temporary, ...config.env, MODEL_RELAY_TOKEN: token, CLOUD_AGENT_RUN: marker }
         })
       })
@@ -512,6 +544,9 @@ export function createSandboxConnector({
         return sent
       }
       let pids
+      const exit = Promise.withResolvers()
+      let launched = false
+      let outputBytes = 0
       const ready = Promise.withResolvers()
       ready.promise.catch(() => {})
 
@@ -519,12 +554,22 @@ export function createSandboxConnector({
         if (frame.type === 'ready') {
           pids = frame.pids
           ready.resolve()
-        } else if (frame.type === 'output') agentOutput.push(Buffer.from(frame.data, 'base64'))
-        else if (frame.type === 'request') {
+        } else if (frame.type === 'output') {
+          const chunk = Buffer.from(frame.data, 'base64')
+          outputBytes += chunk.length
+          if (adapter && (!launched || outputBytes > request.maxTotalBytes)) {
+            throw new Error('Unexpected or oversized CLI output')
+          }
+          if (chunk.length) agentOutput.push(chunk)
+        } else if (frame.type === 'request') {
           relay.handle(frame).then(({ status, contentType, body }) => send({
             type: 'response', id: frame.id, status, contentType, body: body.toString('base64')
           })).catch(() => {})
-        } else if (frame.type === 'exit') throw new Error('Agent exited')
+        } else if (frame.type === 'exit') {
+          if (!adapter || !launched) throw new Error('Agent exited')
+          exit.resolve(frame.code)
+          agentOutput.end()
+        }
       }
       async function pump() {
         const decoder = new TextDecoder()
@@ -534,11 +579,15 @@ export function createSandboxConnector({
           const lines = buffer.split('\n')
           buffer = lines.pop()
           if (buffer.length > MAX_FRAME_BYTES) throw new Error('Guest frame too large')
-          for (const line of lines) if (line) receive(JSON.parse(line))
+          for (const line of lines) {
+            if (line.length > MAX_FRAME_BYTES) throw new Error('Guest frame too large')
+            if (line) receive(JSON.parse(line))
+          }
         }
         throw new Error('Bridge exited')
       }
       pump().catch(error => {
+        exit.resolve(null)
         ready.reject(error)
         agentOutput.end()
       })
@@ -557,6 +606,15 @@ export function createSandboxConnector({
         },
         transport: {
           output: agentOutput,
+          ...(adapter && {
+            relay: { baseUrl, token },
+            async launch({ args, env, stdin }) {
+              if (launched || stopping || closing) fail('policy_unavailable', 'CLI session already used')
+              launched = true
+              await send({ type: 'launch', args, env, stdin })
+              return exit.promise
+            }
+          }),
           write: data => send({ type: 'input', data: Buffer.from(data).toString('base64') }),
           stop() {
             relay.revoke()

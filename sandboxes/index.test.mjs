@@ -7,12 +7,13 @@ import {
   SandboxDriverError,
   createSandboxDriver,
   isSandboxDriverError,
+  parseSandboxShorthand,
 } from "./index.mjs";
 import { MAX_WORKSPACE_FILES } from "../host/workspace.mjs";
 import { createBoundedCollector, truncateUtf8, truncateUtf8Tail } from "./common.mjs";
 
 test("createSandboxDriver validates driver id, options, and rejects insecure overrides", () => {
-  assert.deepEqual(SUPPORTED_SANDBOX_DRIVERS, ["e2b", "vercel", "docker", "boat"]);
+  assert.deepEqual(SUPPORTED_SANDBOX_DRIVERS, ["e2b", "vercel", "docker", "boat", "daytona", "fly", "modal"]);
   assert.equal(SDK_VERSIONS.e2b.package, "e2b");
   assert.equal(SDK_VERSIONS.e2b.version, "2.68.0");
   assert.equal(SDK_VERSIONS.vercel.package, "@vercel/sandbox");
@@ -70,6 +71,55 @@ test("createSandboxDriver validates driver id, options, and rejects insecure ove
         }),
       (err) => isSandboxDriverError(err) && err.code === "POLICY_VIOLATION"
     );
+  }
+});
+
+test("createSandboxDriver wires tiers, specs and overrides into daytona, fly and modal", async () => {
+  const cases = {
+    daytona: {
+      credentials: { apiKey: "dtn_test_key_12345678" },
+      pick: ({ cpu, memory }) => [cpu, memory],
+      medium: [2, 4],
+      custom: [4, 6],
+      override: [{ cpu: 1 }, [1, 4]],
+    },
+    fly: {
+      credentials: { apiToken: "fly_test_token_12345678", appName: "oneg-test" },
+      enforceNetworkPolicy: false,
+      pick: ({ config }) => [config.guest.cpus, config.guest.memory_mb],
+      medium: [2, 4096],
+      custom: [4, 6144],
+      override: [{ cpus: 4 }, [4, 4096]],
+    },
+    modal: {
+      credentials: { tokenId: "id_12345678", tokenSecret: "secret_12345678", baseUrl: "https://gateway.test" },
+      pick: ({ cpu, memory }) => [cpu, memory],
+      medium: [2, 4096],
+      custom: [4, 6144],
+      override: [{ cpu: 1 }, [1, 4096]],
+    },
+  };
+  for (const [id, { pick, medium, custom, override, ...base }] of Object.entries(cases)) {
+    const sizes = async (options) => {
+      let body;
+      const driver = createSandboxDriver({
+        ...base,
+        ...options,
+        // Stop at the create request: its body is all this test needs.
+        fetch: async (_url, init) => {
+          body = JSON.parse(init.body);
+          return Response.json({ error: "stop" }, { status: 400 });
+        },
+      });
+      assert.equal(driver.id, id);
+      await assert.rejects(() => driver.create({ runId: "run_1" }), { code: "CREATE_FAILED" });
+      return pick(body);
+    };
+    assert.deepEqual(await sizes(parseSandboxShorthand(`${id}:medium`)), medium);
+    assert.deepEqual(await sizes({ id, tier: "medium", spec: { vcpus: 4, memoryMB: 6144 } }), custom);
+    assert.deepEqual(await sizes({ id, tier: "medium", ...override[0] }), override[1]);
+    assert.throws(() => createSandboxDriver({ ...base, id, spec: { gpu: true } }), { code: "UNSUPPORTED_TIER_SPEC" });
+    assert.throws(() => createSandboxDriver({ id }), { code: "INVALID_CREDENTIALS" });
   }
 });
 
