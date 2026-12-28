@@ -1,0 +1,674 @@
+namespace cloud_agent.core
+
+priv fn make_req_json(harness: str, sandbox: str, model: str, provider: str, max_calls: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("harness", harness)
+    w.field_str("sandbox", sandbox)
+    w.field_str("model", model)
+    w.field_str("provider", provider)
+    w.field_i64("maxCalls", max_calls)
+    w.end_object()
+    w.finish()
+}
+
+priv fn assert_valid_encoded_json(res: Resolution) fails { std.json.Bad } {
+    let encoded = encode_resolution(res)
+    let doc = std.json.Doc.parse(encoded)?
+    let root = doc.root()
+    assert root.is_object()
+
+    let .Some(ready_node) = root.get("ready") else { assert false; return }
+    assert ready_node.as_bool() == .Some(res.ready)
+
+    let .Some(row_node) = root.get("row") else { assert false; return }
+    assert row_node.as_str() == .Some(res.row.clone())
+
+    let .Some(code_node) = root.get("code") else { assert false; return }
+    assert code_node.as_str() == .Some(res.code.clone())
+
+    let .Some(path_node) = root.get("path") else { assert false; return }
+    assert path_node.as_str() == .Some(res.path.clone())
+
+    let .Some(msg_node) = root.get("message") else { assert false; return }
+    assert msg_node.as_str() == .Some(res.message.clone())
+
+    let .Some(alts_node) = root.get("alternatives") else { assert false; return }
+    assert alts_node.is_array()
+    assert alts_node.len() == res.alternatives.len()
+}
+
+test "native cloud registration requires a supported row and a valid budget" {
+    for row in all_matrix_rows() {
+        let c = row.choice()
+        let res = resolve_choice(c, 8)
+        let expected = c.harness == .Blood && c.sandbox != .Memory
+        assert res.native_candidate() == expected
+        assert row.is_native() == expected
+        assert !resolve_choice(c, 201).native_candidate()
+        assert resolve_choice(c, 200).native_candidate() == expected
+        let doc = std.json.Doc.parse(encode_resolution(res))?
+        assert doc.root().get("nativeCandidate") is .Some(n) && n.as_bool() == .Some(expected)
+    }
+}
+
+test "local offline tuple is ready across maxCalls 1..24" {
+    let r1 = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", 1))
+    assert r1.ready
+    assert r1.row == "LOCAL"
+    assert r1.code == ""
+    assert r1.path == ""
+    assert !r1.message.is_empty()
+    assert r1.alternatives.is_empty()
+    assert_valid_encoded_json(r1)?
+
+    let r8 = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8}"#)
+    assert r8.ready
+    assert r8.row == "LOCAL"
+    assert r8.code == ""
+    assert r8.path == ""
+    assert r8.alternatives.is_empty()
+    assert_valid_encoded_json(r8)?
+
+    let r24 = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", 24))
+    assert r24.ready
+    assert r24.row == "LOCAL"
+    assert r24.code == ""
+    assert r24.path == ""
+    assert r24.alternatives.is_empty()
+    assert_valid_encoded_json(r24)?
+}
+
+test "all design-only candidate rows A-F and N1-N6 are rejected offline with row IDs" {
+    let expected: Vec<(str, str, str, str, str)> = [
+        ("A", "opencode", "e2b", "M1", "openai-direct"),
+        ("B", "codex", "e2b", "M1", "openai-direct"),
+        ("C", "opencode", "vercel", "M1", "openai-direct"),
+        ("D", "opencode", "e2b", "M2", "openai-direct"),
+        ("E", "opencode", "e2b", "M1", "openrouter"),
+        ("F", "codex", "vercel", "M1", "openai-direct"),
+        ("N1", "blood", "e2b", "M1", "openai-direct"),
+        ("N2", "blood", "vercel", "M1", "openai-direct"),
+        ("N3", "blood", "e2b", "M2", "openai-direct"),
+        ("N6", "blood", "vercel", "M1", "openrouter"),
+        ("N5", "blood", "vercel", "M1", "vercel-gateway"),
+        ("N4", "blood", "e2b", "M1", "openrouter"),
+    ]
+
+    for entry in expected {
+        let json = make_req_json(entry.1, entry.2, entry.3, entry.4, 8)
+        let res = resolve_json(json)
+        assert !res.ready
+        assert res.row == entry.0
+        assert res.code == "DESIGN_ONLY_CANDIDATE"
+        assert res.path == ""
+        assert !res.message.is_empty()
+        assert res.alternatives.len() == 1
+        assert res.alternatives[0].row == "LOCAL"
+        assert res.alternatives[0].harness == "blood"
+        assert res.alternatives[0].sandbox == "memory"
+        assert res.alternatives[0].model == "scripted"
+        assert res.alternatives[0].provider == "fixture"
+        assert res.alternatives[0].max_calls == 8
+        assert res.alternatives[0].launchable_offline
+        assert_valid_encoded_json(res)?
+    }
+}
+
+test "exhaustive 108-tuple four-axis sweep has exact partition and no fake cloud successes" {
+    let harnesses: Vec<Harness> = [.Blood, .OpenCode, .Codex]
+    let sandboxes: Vec<Sandbox> = [.Memory, .E2b, .Vercel]
+    let models: Vec<Model> = [.Scripted, .M1, .M2]
+    let providers: Vec<Provider> = [.Fixture, .OpenAiDirect, .OpenRouter, .Gateway]
+
+    let ready_count: u64 = 0
+    let design_only_count: u64 = 0
+    let unlisted_count: u64 = 0
+    let mismatch_count: u64 = 0
+    let total_count: u64 = 0
+
+    for h in harnesses {
+        for s in sandboxes {
+            for m in models {
+                for p in providers {
+                    total_count += 1
+                    let c = Choice { harness: h, sandbox: s, model: m, provider: p }
+                    let res = resolve_choice(c, 12)
+                    assert_valid_encoded_json(res)?
+
+                    if res.ready {
+                        ready_count += 1
+                        assert c == Choice.local()
+                        assert res.row == "LOCAL"
+                        assert res.code == ""
+                        assert res.path == ""
+                        assert res.alternatives.is_empty()
+                    } else {
+                        assert !res.alternatives.is_empty()
+                        assert res.alternatives.len() <= 3
+                        assert res.alternatives[0].row == "LOCAL"
+                        assert res.alternatives[0].launchable_offline
+                        assert res.alternatives[0].max_calls == 12
+                        for i in 1u64..res.alternatives.len() {
+                            assert !res.alternatives[i].launchable_offline
+                        }
+
+                        if res.code == "DESIGN_ONLY_CANDIDATE" {
+                            design_only_count += 1
+                            assert !res.row.is_empty()
+                            assert res.row != "LOCAL"
+                        } else if res.code == "TUPLE_UNLISTED" {
+                            unlisted_count += 1
+                            assert res.row == ""
+                        } else if res.code == "OFFLINE_AXIS_MISMATCH" {
+                            mismatch_count += 1
+                            assert res.row == ""
+                        } else {
+                            assert false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert total_count == 108
+    assert ready_count == 1
+    assert design_only_count == 12
+    assert unlisted_count == 24
+    assert mismatch_count == 71
+}
+
+test "unlisted cloud tuples suggest closest design-only candidates plus LOCAL" {
+    let r1 = resolve_json(make_req_json("opencode", "vercel", "M2", "openai-direct", 10))
+    assert !r1.ready
+    assert r1.row == ""
+    assert r1.code == "TUPLE_UNLISTED"
+    assert r1.path == ""
+    assert r1.alternatives.len() == 3
+    assert r1.alternatives[0].row == "LOCAL"
+    assert r1.alternatives[0].launchable_offline
+    assert r1.alternatives[1].row == "C"
+    assert !r1.alternatives[1].launchable_offline
+    assert r1.alternatives[2].row == "D"
+    assert !r1.alternatives[2].launchable_offline
+
+    let r2 = resolve_json(make_req_json("codex", "e2b", "M2", "openai-direct", 6))
+    assert !r2.ready
+    assert r2.code == "TUPLE_UNLISTED"
+    assert r2.alternatives.len() == 3
+    assert r2.alternatives[0].row == "LOCAL"
+    assert r2.alternatives[1].row == "B"
+    assert r2.alternatives[2].row == "D"
+
+    let r3 = resolve_json(make_req_json("blood", "vercel", "M2", "openai-direct", 6))
+    assert !r3.ready
+    assert r3.code == "TUPLE_UNLISTED"
+    assert r3.alternatives.len() == 3
+    assert r3.alternatives[0].row == "LOCAL"
+    assert r3.alternatives[1].row == "N2"
+    assert r3.alternatives[2].row == "N3"
+
+    let r4 = resolve_json(make_req_json("blood", "e2b", "M2", "openrouter", 6))
+    assert !r4.ready
+    assert r4.code == "TUPLE_UNLISTED"
+    assert r4.alternatives.len() == 3
+    assert r4.alternatives[0].row == "LOCAL"
+    assert r4.alternatives[1].row == "N3"
+    assert r4.alternatives[2].row == "N4"
+}
+
+test "offline axis mismatch pinpoints single offending axis and offers LOCAL" {
+    let h_bad = resolve_json(make_req_json("opencode", "memory", "scripted", "fixture", 8))
+    assert !h_bad.ready
+    assert h_bad.code == "OFFLINE_AXIS_MISMATCH"
+    assert h_bad.path == "/harness"
+    assert h_bad.alternatives[0].row == "LOCAL"
+
+    let s_bad = resolve_json(make_req_json("blood", "e2b", "scripted", "fixture", 8))
+    assert !s_bad.ready
+    assert s_bad.code == "OFFLINE_AXIS_MISMATCH"
+    assert s_bad.path == "/sandbox"
+
+    let m_bad = resolve_json(make_req_json("blood", "memory", "M1", "fixture", 8))
+    assert !m_bad.ready
+    assert m_bad.code == "OFFLINE_AXIS_MISMATCH"
+    assert m_bad.path == "/model"
+
+    let p_bad = resolve_json(make_req_json("blood", "memory", "scripted", "openai-direct", 8))
+    assert !p_bad.ready
+    assert p_bad.code == "OFFLINE_AXIS_MISMATCH"
+    assert p_bad.path == "/provider"
+
+    let cloud_with_mem = resolve_json(make_req_json("opencode", "memory", "M1", "openai-direct", 8))
+    assert !cloud_with_mem.ready
+    assert cloud_with_mem.code == "OFFLINE_AXIS_MISMATCH"
+    assert cloud_with_mem.path == "/sandbox"
+    assert cloud_with_mem.alternatives.len() == 3
+    assert cloud_with_mem.alternatives[0].row == "LOCAL"
+    assert cloud_with_mem.alternatives[1].row == "A"
+    assert cloud_with_mem.alternatives[2].row == "C"
+
+    let multi = resolve_json(make_req_json("opencode", "memory", "scripted", "openai-direct", 8))
+    assert !multi.ready
+    assert multi.code == "OFFLINE_AXIS_MISMATCH"
+    assert multi.path == ""
+}
+
+test "maxCalls bounds validation preserves known row and clamps alternative" {
+    let low_local = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", 0))
+    assert !low_local.ready
+    assert low_local.row == "LOCAL"
+    assert low_local.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert low_local.path == "/maxCalls"
+    assert low_local.alternatives[0].row == "LOCAL"
+    assert low_local.alternatives[0].max_calls == 1
+
+    let neg_local = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", -5))
+    assert !neg_local.ready
+    assert neg_local.row == "LOCAL"
+    assert neg_local.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert neg_local.path == "/maxCalls"
+    assert neg_local.alternatives[0].max_calls == 1
+
+    let high_local = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", 25))
+    assert !high_local.ready
+    assert high_local.row == "LOCAL"
+    assert high_local.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert high_local.path == "/maxCalls"
+    assert high_local.alternatives[0].max_calls == 24
+
+    let high_a = resolve_json(make_req_json("opencode", "e2b", "M1", "openai-direct", 201))
+    assert !high_a.ready
+    assert high_a.row == "A"
+    assert high_a.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert high_a.path == "/maxCalls"
+    assert high_a.alternatives[0].max_calls == 24
+
+    let low_n1 = resolve_json(make_req_json("blood", "e2b", "M1", "openai-direct", 0))
+    assert !low_n1.ready
+    assert low_n1.row == "N1"
+    assert low_n1.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert low_n1.path == "/maxCalls"
+
+    let high_unlisted = resolve_json(make_req_json("codex", "vercel", "M2", "openrouter", 201))
+    assert !high_unlisted.ready
+    assert high_unlisted.row == ""
+    assert high_unlisted.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert high_unlisted.path == "/maxCalls"
+
+    let big_pos = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":99999999999999999999999}"#)
+    assert !big_pos.ready
+    assert big_pos.row == "LOCAL"
+    assert big_pos.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert big_pos.path == "/maxCalls"
+    assert big_pos.alternatives[0].max_calls == 24
+
+    let big_neg = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":-99999999999999999999999}"#)
+    assert !big_neg.ready
+    assert big_neg.row == "LOCAL"
+    assert big_neg.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert big_neg.path == "/maxCalls"
+    assert big_neg.alternatives[0].max_calls == 1
+}
+
+test "unknown axis values are rejected with exact paths and case sensitivity" {
+    let bad_h = resolve_json(make_req_json("claude", "e2b", "M1", "openai-direct", 8))
+    assert !bad_h.ready
+    assert bad_h.row == ""
+    assert bad_h.code == "UNKNOWN_HARNESS"
+    assert bad_h.path == "/harness"
+    assert bad_h.alternatives.len() == 3
+    assert bad_h.alternatives[0].row == "LOCAL"
+    assert bad_h.alternatives[1].row == "A"
+    assert bad_h.alternatives[2].row == "B"
+
+    let case_h = resolve_json(make_req_json("Blood", "memory", "scripted", "fixture", 8))
+    assert !case_h.ready
+    assert case_h.code == "UNKNOWN_HARNESS"
+    assert case_h.path == "/harness"
+
+    let bad_s = resolve_json(make_req_json("blood", "daytona", "scripted", "fixture", 8))
+    assert !bad_s.ready
+    assert bad_s.code == "UNKNOWN_SANDBOX"
+    assert bad_s.path == "/sandbox"
+
+    let case_s = resolve_json(make_req_json("opencode", "E2B", "M1", "openai-direct", 8))
+    assert !case_s.ready
+    assert case_s.code == "UNKNOWN_SANDBOX"
+    assert case_s.path == "/sandbox"
+
+    let bad_m = resolve_json(make_req_json("opencode", "e2b", "m1", "openai-direct", 8))
+    assert !bad_m.ready
+    assert bad_m.code == "UNKNOWN_MODEL"
+    assert bad_m.path == "/model"
+
+    let bad_p = resolve_json(make_req_json("opencode", "e2b", "M1", "mistral", 8))
+    assert !bad_p.ready
+    assert bad_p.code == "UNKNOWN_PROVIDER"
+    assert bad_p.path == "/provider"
+
+    let empty_h = resolve_json(make_req_json("", "memory", "scripted", "fixture", 8))
+    assert !empty_h.ready
+    assert empty_h.code == "UNKNOWN_HARNESS"
+    assert empty_h.path == "/harness"
+
+    let ws_p = resolve_json(make_req_json("blood", "memory", "scripted", " fixture ", 8))
+    assert !ws_p.ready
+    assert ws_p.code == "UNKNOWN_PROVIDER"
+    assert ws_p.path == "/provider"
+}
+
+test "malformed JSON and non-object roots are rejected safely" {
+    let empty = resolve_json("")
+    assert !empty.ready
+    assert empty.code == "MALFORMED_JSON"
+    assert empty.path == ""
+    assert_valid_encoded_json(empty)?
+
+    let ws = resolve_json("   \n\t  ")
+    assert !ws.ready
+    assert ws.code == "MALFORMED_JSON"
+
+    let truncated = resolve_json(r#"{"harness":"blood""#)
+    assert !truncated.ready
+    assert truncated.code == "MALFORMED_JSON"
+
+    let trailing = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8} extra"#)
+    assert !trailing.ready
+    assert trailing.code == "MALFORMED_JSON"
+
+    let bad_utf8: Vec<u8> = [123u8, 255u8, 125u8]
+    let utf8_res = resolve_json_bytes(bad_utf8.view_of())
+    assert !utf8_res.ready
+    assert utf8_res.code == "MALFORMED_JSON"
+
+    let non_objects: Vec<str> = ["[]", r#""blood""#, "42", "true", "null"]
+    for sample in non_objects {
+        let res = resolve_json(sample)
+        assert !res.ready
+        assert res.row == ""
+        assert res.code == "INVALID_REQUEST"
+        assert res.path == ""
+        assert_valid_encoded_json(res)?
+    }
+}
+
+test "missing, unknown, duplicate, and mistyped fields are rejected with accurate paths" {
+    let miss_h = resolve_json(r#"{"sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8}"#)
+    assert !miss_h.ready
+    assert miss_h.code == "MISSING_FIELD"
+    assert miss_h.path == "/harness"
+
+    let miss_s = resolve_json(r#"{"harness":"blood","model":"scripted","provider":"fixture","maxCalls":8}"#)
+    assert !miss_s.ready
+    assert miss_s.code == "MISSING_FIELD"
+    assert miss_s.path == "/sandbox"
+
+    let miss_m = resolve_json(r#"{"harness":"blood","sandbox":"memory","provider":"fixture","maxCalls":8}"#)
+    assert !miss_m.ready
+    assert miss_m.code == "MISSING_FIELD"
+    assert miss_m.path == "/model"
+
+    let miss_p = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","maxCalls":8}"#)
+    assert !miss_p.ready
+    assert miss_p.code == "MISSING_FIELD"
+    assert miss_p.path == "/provider"
+
+    let miss_c = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture"}"#)
+    assert !miss_c.ready
+    assert miss_c.code == "MISSING_FIELD"
+    assert miss_c.path == "/maxCalls"
+
+    let empty_obj = resolve_json("{}")
+    assert !empty_obj.ready
+    assert empty_obj.code == "MISSING_FIELD"
+    assert empty_obj.path == "/harness"
+
+    let extra = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8,"region":"us-east-1"}"#)
+    assert !extra.ready
+    assert extra.code == "UNKNOWN_FIELD"
+    assert extra.path == "/region"
+    assert_valid_encoded_json(extra)?
+
+    let extra_escaped = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8,"a/b~c":1}"#)
+    assert !extra_escaped.ready
+    assert extra_escaped.code == "UNKNOWN_FIELD"
+    assert extra_escaped.path == "/a~1b~0c"
+    assert_valid_encoded_json(extra_escaped)?
+
+    let dup_h = resolve_json(r#"{"harness":"blood","harness":"opencode","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8}"#)
+    assert !dup_h.ready
+    assert dup_h.code == "DUPLICATE_FIELD"
+    assert dup_h.path == "/harness"
+
+    let dup_c = resolve_json(r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8,"maxCalls":4}"#)
+    assert !dup_c.ready
+    assert dup_c.code == "DUPLICATE_FIELD"
+    assert dup_c.path == "/maxCalls"
+
+    let bad_types: Vec<(str, str)> = [
+        (r#"{"harness":123,"sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8}"#, "/harness"),
+        (r#"{"harness":"blood","sandbox":null,"model":"scripted","provider":"fixture","maxCalls":8}"#, "/sandbox"),
+        (r#"{"harness":"blood","sandbox":"memory","model":true,"provider":"fixture","maxCalls":8}"#, "/model"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":[],"maxCalls":8}"#, "/provider"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":"8"}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8.5}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8.0}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":1e1}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":true}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":null}"#, "/maxCalls"),
+        (r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":{}}"#, "/maxCalls"),
+    ]
+    for item in bad_types {
+        let res = resolve_json(item.0)
+        assert !res.ready
+        assert res.row == ""
+        assert res.code == "INVALID_FIELD_TYPE"
+        assert res.path == item.1
+        assert_valid_encoded_json(res)?
+    }
+}
+
+test "oversized request payload is rejected cleanly" {
+    let big = std.bytes.Bytes.with_capacity(MAX_INPUT_BYTES + 1)
+    for _ in 0u64..(MAX_INPUT_BYTES + 1) {
+        big.push_byte(32u8)
+    }
+    let res = resolve_json_bytes(big.view_of())
+    assert !res.ready
+    assert res.row == ""
+    assert res.code == "INPUT_TOO_LARGE"
+    assert res.path == ""
+    assert_valid_encoded_json(res)?
+}
+
+test "pure resolve_raw helper works directly without JSON" {
+    let ok = resolve_raw(RawPlanRequest {
+        harness: "blood",
+        sandbox: "memory",
+        model: "scripted",
+        provider: "fixture",
+        max_calls: 8,
+    })
+    assert ok.ready
+    assert ok.row == "LOCAL"
+
+    let n2 = resolve_raw(RawPlanRequest {
+        harness: "blood",
+        sandbox: "vercel",
+        model: "M1",
+        provider: "openai-direct",
+        max_calls: 8,
+    })
+    assert !n2.ready
+    assert n2.row == "N2"
+    assert n2.code == "DESIGN_ONLY_CANDIDATE"
+}
+
+test "all_matrix_rows contains LOCAL, A-O, and N1-N28" {
+    let rows = all_matrix_rows()
+    assert rows.len() == 44
+    for r in rows {
+        assert lookup_row(r.choice()) == .Some(r)
+    }
+}
+
+test "added providers, docker, boat and claude-code are candidates that never launch offline" {
+    let expected: Vec<(str, str, str, str)> = [
+        ("G", "claude-code", "e2b", "anthropic"),
+        ("H", "claude-code", "vercel", "anthropic"),
+        ("I", "claude-code", "docker", "anthropic"),
+        ("J", "opencode", "docker", "openai-direct"),
+        ("K", "codex", "docker", "openai-direct"),
+        ("L", "opencode", "e2b", "anthropic"),
+        ("M", "opencode", "boat", "openai-direct"),
+        ("N", "codex", "boat", "openai-direct"),
+        ("O", "claude-code", "boat", "anthropic"),
+        ("N7", "blood", "e2b", "anthropic"),
+        ("N8", "blood", "vercel", "anthropic"),
+        ("N9", "blood", "docker", "anthropic"),
+        ("N10", "blood", "e2b", "google"),
+        ("N11", "blood", "vercel", "google"),
+        ("N12", "blood", "docker", "google"),
+        ("N13", "blood", "e2b", "openai-responses"),
+        ("N14", "blood", "vercel", "openai-responses"),
+        ("N15", "blood", "docker", "openai-responses"),
+        ("N16", "blood", "e2b", "openai-compatible"),
+        ("N17", "blood", "vercel", "openai-compatible"),
+        ("N18", "blood", "docker", "openai-compatible"),
+        ("N19", "blood", "docker", "openai-direct"),
+        ("N20", "blood", "docker", "openrouter"),
+        ("N21", "blood", "docker", "vercel-gateway"),
+        ("N22", "blood", "boat", "openai-direct"),
+        ("N23", "blood", "boat", "openrouter"),
+        ("N24", "blood", "boat", "vercel-gateway"),
+        ("N25", "blood", "boat", "anthropic"),
+        ("N26", "blood", "boat", "google"),
+        ("N27", "blood", "boat", "openai-responses"),
+        ("N28", "blood", "boat", "openai-compatible"),
+    ]
+    for entry in expected {
+        let res = resolve_json(make_req_json(entry.1, entry.2, "M1", entry.3, 200))
+        assert !res.ready
+        assert res.row == entry.0
+        assert res.code == "DESIGN_ONLY_CANDIDATE"
+        assert res.alternatives[0].row == "LOCAL"
+        let native = entry.1 == "blood"
+        let root_doc = std.json.Doc.parse(encode_resolution(res))?
+        let root = root_doc.root()
+        assert root.get("nativeCandidate") is .Some(n) && n.as_bool() == .Some(native)
+        assert root.get("externalCandidate") is .Some(n) && n.as_bool() == .Some(!native)
+    }
+}
+
+test "the full axis sweep accepts only listed rows" {
+    let rows = all_matrix_rows()
+    let listed: u64 = 0
+    let ready: u64 = 0
+    for h in ["blood", "opencode", "codex", "claude-code"] {
+        for s in ["memory", "e2b", "vercel", "docker", "boat"] {
+            for m in ["scripted", "M1", "M2"] {
+                for p in ["fixture", "openai-direct", "openrouter", "vercel-gateway", "anthropic", "google", "openai-responses", "openai-compatible"] {
+                    let res = resolve_json(make_req_json(h, s, m, p, 12))
+                    if res.ready { ready += 1 }
+                    if !res.row.is_empty() { listed += 1 }
+                    if !res.ready { assert res.alternatives[0].row == "LOCAL" }
+                }
+            }
+        }
+    }
+    assert ready == 1
+    assert listed == rows.len()
+}
+
+test "new axes report mismatches and unlisted combinations" {
+    let offline = resolve_json(make_req_json("claude-code", "memory", "M1", "anthropic", 8))
+    assert offline.code == "OFFLINE_AXIS_MISMATCH"
+    assert offline.path == "/sandbox"
+    let unlisted = resolve_json(make_req_json("claude-code", "docker", "M1", "google", 8))
+    assert unlisted.code == "TUPLE_UNLISTED"
+    assert !unlisted.native_candidate()
+    assert unlisted.alternatives[1].row == "I"
+    for id in ["Docker", "Anthropic", "claude_code"] {
+        assert Sandbox.from_id(id) is .None
+        assert Provider.from_id(id) is .None
+        assert Harness.from_id(id) is .None
+    }
+}
+
+test "cloud routes allow 200 calls while LOCAL stays at 24" {
+    let cloud = resolve_json(make_req_json("blood", "e2b", "M1", "openai-direct", 200))
+    assert cloud.native_candidate()
+    // The LOCAL suggestion must itself be launchable.
+    assert cloud.alternatives[0].max_calls == 24
+    let over = resolve_json(make_req_json("blood", "e2b", "M1", "openai-direct", 201))
+    assert over.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert over.message.contains("between 1 and 200")
+    assert !over.native_candidate()
+    assert over.alternatives[0].max_calls == 24
+    let local = resolve_json(make_req_json("blood", "memory", "scripted", "fixture", 25))
+    assert local.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert local.message.contains("between 1 and 24")
+    let huge = resolve_json(r#"{"harness":"blood","sandbox":"docker","model":"M1","provider":"google","maxCalls":99999999999999999999999}"#)
+    assert huge.code == "MAX_CALLS_OUT_OF_RANGE"
+    assert huge.alternatives[0].max_calls == 24
+}
+
+test "CLI reads stdin JSON and writes single JSON line on stdout" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"harness":"blood","sandbox":"memory","model":"scripted","provider":"fixture","maxCalls":8}"#,
+        )
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("\n")
+        let doc = std.json.Doc.parse(out.trim())?
+        let root = doc.root()
+        assert root.get("ready") is .Some(n) && n.as_bool() == .Some(true)
+        assert root.get("row") is .Some(n) && n.as_str() == .Some("LOCAL")
+        assert root.get("code") is .Some(n) && n.as_str() == .Some("")
+        assert root.get("path") is .Some(n) && n.as_str() == .Some("")
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(
+            r#"{"harness":"blood","sandbox":"e2b","model":"M1","provider":"openai-direct","maxCalls":8}"#,
+        )
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Doc.parse(out.trim())?
+        let root = doc.root()
+        assert root.get("ready") is .Some(n) && n.as_bool() == .Some(false)
+        assert root.get("row") is .Some(n) && n.as_str() == .Some("N1")
+        assert root.get("code") is .Some(n) && n.as_str() == .Some("DESIGN_ONLY_CANDIDATE")
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{not json")
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Doc.parse(out.trim())?
+        let root = doc.root()
+        assert root.get("ready") is .Some(n) && n.as_bool() == .Some(false)
+        assert root.get("code") is .Some(n) && n.as_str() == .Some("MALFORMED_JSON")
+    }
+
+    provide { std.sys.Stdio.Capture } {
+        let big = std.bytes.Bytes.with_capacity(MAX_INPUT_BYTES + 1)
+        for _ in 0u64..(MAX_INPUT_BYTES + 1) {
+            big.push_byte(32u8)
+        }
+        std.sys.Stdio.Capture.feed(big.view_of())
+        let code = run_cli()
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let doc = std.json.Doc.parse(out.trim())?
+        let root = doc.root()
+        assert root.get("ready") is .Some(n) && n.as_bool() == .Some(false)
+        assert root.get("code") is .Some(n) && n.as_str() == .Some("INPUT_TOO_LARGE")
+    }
+}

@@ -1,0 +1,382 @@
+/// The turn reducer. It has no `needs`, so the compiler refuses any clock, file, process or
+/// network access here. Same facts in, same command out.
+namespace harness
+
+/// The largest `max_calls` a caller may ask for. Project policy sets the real limit.
+pub const MAX_CALLS_CEILING: u64 = 1000
+pub const MAX_CALL_ID_BYTES: u64 = 256
+pub const MAX_ARGS_BYTES: u64 = 1048576
+pub const MAX_RESULT_BYTES: u64 = 4194304
+pub const MAX_ARGS_DEPTH: u64 = 32
+pub const MAX_ARGS_KEYS: u64 = 64
+
+/// The same call with the same result may complete this many times before the next one stops the run.
+pub const MAX_IDENTICAL_CALLS: u64 = 2
+/// This many unusable model responses in a row stop the run.
+pub const MAX_MODEL_ERRORS: u64 = 3
+/// This many refused edits with no accepted edit between them stop the run.
+pub const MAX_REJECTED_EDITS: u64 = 5
+/// Tool calls one model response may hold.
+pub const MAX_BATCH_CALLS: u64 = 32
+/// Maximum external/MCP tool names allowed on one request.
+pub const MAX_EXTERNAL_TOOLS: u64 = 128
+pub const MAX_TOOL_NAME_BYTES: u64 = 64
+
+/// How a host result says that a tool call was refused.
+const REJECTION_PREFIX: str = "{\"error\":"
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Read, ReadMany, List, Search, Glob, ApplyPatch, WriteFile, DeleteFile, RunRecipe, Exec }
+
+pub fn Tool.from_name(name: str) -> Option<Tool> {
+    match name {
+        "read" => .Some(.Read),
+        "read_many" => .Some(.ReadMany),
+        "list" => .Some(.List),
+        "search" => .Some(.Search),
+        "glob" => .Some(.Glob),
+        "apply_patch" => .Some(.ApplyPatch),
+        "write_file" => .Some(.WriteFile),
+        "delete_file" => .Some(.DeleteFile),
+        "run_recipe" => .Some(.RunRecipe),
+        "exec" => .Some(.Exec),
+        _ => .None,
+    }
+}
+
+/// Whether an accepted call of this tool changes workspace files.
+pub fn Tool.is_edit(tool: Tool) -> bool {
+    tool is .ApplyPatch | .WriteFile | .DeleteFile
+}
+
+/// One committed observation. `Call`, `ModelError` and `Done` are completed model responses.
+@derive(Eq)
+pub enum Fact {
+    Call { call: Call }
+    /// Another call from the same model response as the call before it. It uses no budget.
+    NextCall { call: Call }
+    /// A response the host could not use. The model gets another turn.
+    ModelError { reason: str }
+    Result { result: ToolResult }
+    Done { summary: str }
+    Cancel
+}
+
+@derive(Eq)
+pub struct Call { pub id: str, pub name: str, pub args: str }
+
+@derive(Eq)
+pub struct ToolResult { pub id: str, pub name: str, pub content: str }
+
+@derive(Copy, Eq, Show)
+pub enum StopCode {
+    Cancelled
+    BudgetExhausted
+    RepeatedCall
+    InvalidInput
+    MalformedHistory
+    UnknownTool
+    InvalidArguments
+    LimitExceeded
+}
+
+@derive(Eq)
+pub struct Stop { pub code: StopCode, pub reason: str }
+
+/// What the host must do next.
+@derive(Eq)
+pub enum Command {
+    Model
+    Tool { call: Call }
+    Finish { summary: str }
+    Stop { stop: Stop }
+}
+
+enum Phase {
+    Open
+    Finished { summary: str }
+    Stopped { stop: Stop }
+}
+
+struct Completed { name: str, args: str, content: str }
+
+pub struct Engine {
+    priv max_calls: u64
+    priv model_calls: u64
+    priv phase: Phase
+    /// The proposed call that has no committed result yet.
+    priv pending: Option<Call>
+    priv seen: Vec<str>
+    /// Tool calls completed since the last new accepted edit.
+    priv recent: Vec<Completed>
+    priv model_errors: u64
+    priv rejected_edits: u64
+    /// Calls so far from the latest model response. Zero when it held none.
+    priv batch: u64
+    /// Optional host-approved external tool names (MCP, GitHub, custom tools).
+    priv external_tools: Vec<str>
+}
+
+pub fn Engine.new(max_calls: u64) -> Engine {
+    let phase: Phase = .Open
+    if max_calls > MAX_CALLS_CEILING {
+        phase = .Stopped { stop: Stop { code: .InvalidInput, reason: "maxCalls is above $MAX_CALLS_CEILING" } }
+    }
+    Engine {
+        max_calls,
+        model_calls: 0,
+        phase: move phase,
+        pending: .None,
+        seen: [],
+        recent: [],
+        model_errors: 0,
+        rejected_edits: 0,
+        batch: 0,
+        external_tools: [],
+    }
+}
+
+pub fn Engine.allow_external_tools(mut e: Engine, move external_tools: Vec<str>) {
+    if e.phase is .Stopped { .. } { return }
+    if external_tools.len() > MAX_EXTERNAL_TOOLS {
+        e.halt(.InvalidInput, "externalTools is above $MAX_EXTERNAL_TOOLS")
+        return
+    }
+    for name in external_tools {
+        if !valid_tool_name(name) {
+            e.halt(.InvalidInput, "externalTools contains an invalid tool name")
+            return
+        }
+    }
+    e.external_tools = move external_tools
+}
+
+/// Completed model responses so far, including the final `Done`.
+pub fn Engine.model_calls(e: Engine) -> u64 { e.model_calls }
+
+/// The id of the call without a committed result. It survives a stop, because the call's
+/// effects are unknown until the host reconciles them.
+pub fn Engine.unresolved_call(e: Engine) -> Option<str> {
+    if e.pending is .Some(call) { return .Some(call.id.clone()) }
+    .None
+}
+
+/// Ends the turn. An earlier stop keeps its reason.
+pub fn Engine.halt(mut e: Engine, code: StopCode, move reason: str) {
+    if e.phase is .Stopped { .. } { return }
+    e.phase = .Stopped { stop: Stop { code, reason: move reason } }
+}
+
+/// Takes in one fact. The first bad fact stops the engine for good, so nothing after it counts.
+pub fn Engine.apply(mut e: Engine, move fact: Fact) {
+    if e.phase is .Stopped { .. } {
+        e.halt(.MalformedHistory, "fact after the turn stopped")
+        return
+    }
+    if e.phase is .Finished { .. } {
+        e.halt(.MalformedHistory, "fact after done")
+        return
+    }
+    match move fact {
+        .Cancel => e.halt(.Cancelled, "cancelled"),
+        .Call { call } => {
+            if e.admit_response() { e.open_call(move call) }
+        }
+        .NextCall { call } => {
+            if e.admit_next_call() { e.open_call(move call) }
+        }
+        .ModelError { reason } => e.apply_model_error(reason),
+        .Result { result } => e.apply_result(move result),
+        .Done { summary } => e.apply_done(move summary),
+    }
+}
+
+priv fn Engine.admit_response(mut e: Engine) -> bool {
+    if e.pending is .Some(_) {
+        e.halt(.MalformedHistory, "model response while a tool result is outstanding")
+        return false
+    }
+    if e.model_calls >= e.max_calls {
+        e.halt(.BudgetExhausted, "history has more model responses than maxCalls")
+        return false
+    }
+    e.model_calls += 1
+    e.batch = 0
+    true
+}
+
+priv fn Engine.admit_next_call(mut e: Engine) -> bool {
+    if e.pending is .Some(_) {
+        e.halt(.MalformedHistory, "next call while a tool result is outstanding")
+        return false
+    }
+    if e.batch == 0 {
+        e.halt(.MalformedHistory, "next call without an earlier call in the same model response")
+        return false
+    }
+    if e.batch >= MAX_BATCH_CALLS {
+        e.halt(.LimitExceeded, "one model response has more than $MAX_BATCH_CALLS calls")
+        return false
+    }
+    true
+}
+
+priv fn Engine.apply_model_error(mut e: Engine, reason: str) {
+    if !e.admit_response() { return }
+    if reason.len() > MAX_ARGS_BYTES {
+        e.halt(.LimitExceeded, "model error reason is above $MAX_ARGS_BYTES bytes")
+        return
+    }
+    e.model_errors += 1
+    if e.model_errors >= MAX_MODEL_ERRORS {
+        e.halt(.RepeatedCall, "$MAX_MODEL_ERRORS unusable model responses in a row")
+    }
+}
+
+priv fn Engine.open_call(mut e: Engine, move call: Call) {
+    if !valid_call_id(call.id) {
+        e.halt(.MalformedHistory, "callId must be 1 to $MAX_CALL_ID_BYTES visible ASCII bytes")
+        return
+    }
+    if e.seen.contains(call.id) {
+        e.halt(.MalformedHistory, "callId was already used")
+        return
+    }
+    if Tool.from_name(call.name) is .None && !e.external_tools.contains(call.name) {
+        e.halt(.UnknownTool, "tool is not in the allowed set")
+        return
+    }
+    if call.args.len() > MAX_ARGS_BYTES {
+        e.halt(.LimitExceeded, "tool args are above $MAX_ARGS_BYTES bytes")
+        return
+    }
+    if !valid_args(call.args) {
+        e.halt(.InvalidArguments, "tool args must be one JSON object with at most $MAX_ARGS_KEYS unique keys")
+        return
+    }
+    if e.is_stuck(call) {
+        e.halt(.RepeatedCall, "the same call already gave the same result $MAX_IDENTICAL_CALLS times")
+        return
+    }
+    e.model_errors = 0
+    e.batch += 1
+    e.seen.push(call.id.clone())
+    e.pending = .Some(move call)
+}
+
+priv fn Engine.apply_result(mut e: Engine, move result: ToolResult) {
+    let .Some(open) = std.mem.replace(mut e.pending, .None) else {
+        e.halt(.MalformedHistory, "result without an outstanding call")
+        return
+    }
+    let matches = open.id == result.id && open.name == result.name
+    if !matches || result.content.len() > MAX_RESULT_BYTES {
+        e.pending = .Some(move open)
+        if matches {
+            e.halt(.LimitExceeded, "tool result is above $MAX_RESULT_BYTES bytes")
+        } else {
+            e.halt(.MalformedHistory, "result does not match the outstanding call")
+        }
+        return
+    }
+    let done = Completed { name: open.name.clone(), args: open.args.clone(), content: result.content.clone() }
+    let is_edit = if Tool.from_name(open.name) is .Some(tool) { tool.is_edit() } else { false }
+    let rejected = result.content.starts_with(REJECTION_PREFIX)
+    // An accepted edit changed the workspace, so earlier reads and tests are worth repeating.
+    // The same edit again is not new, which keeps an edit loop detectable.
+    if is_edit && !rejected && !already_tried(e.recent, done) {
+        e.recent.clear()
+    }
+    e.recent.push(move done)
+    if !is_edit { return }
+    // Reads between refused edits do not reset the count. Only an accepted edit is progress.
+    e.rejected_edits = if rejected { e.rejected_edits + 1 } else { 0 }
+    if e.rejected_edits >= MAX_REJECTED_EDITS {
+        e.halt(.RepeatedCall, "$MAX_REJECTED_EDITS edits in a row were refused")
+    }
+}
+
+priv fn Engine.apply_done(mut e: Engine, move summary: str) {
+    if !e.admit_response() { return }
+    if summary.len() > MAX_ARGS_BYTES {
+        e.halt(.LimitExceeded, "summary is above $MAX_ARGS_BYTES bytes")
+        return
+    }
+    e.phase = .Finished { summary: move summary }
+}
+
+priv fn already_tried(recent: [Completed], call: Completed) -> bool {
+    for c in recent {
+        if c.name == call.name && c.args == call.args { return true }
+    }
+    false
+}
+
+/// Whether the last `MAX_IDENTICAL_CALLS` runs of this call in the window all gave one result.
+priv fn Engine.is_stuck(e: Engine, call: Call) -> bool {
+    let same: u64 = 0
+    let last: Option<u64> = .None
+    for i in 0..e.recent.len() {
+        if e.recent[i].name == call.name && e.recent[i].args == call.args {
+            let repeats = if last is .Some(p) { e.recent[p].content == e.recent[i].content } else { false }
+            same = if repeats { same + 1 } else { 1 }
+            last = .Some(i)
+        }
+    }
+    same >= MAX_IDENTICAL_CALLS
+}
+
+/// The next command. Reading it changes nothing, so asking twice is safe.
+pub fn Engine.next(e: Engine) -> Command {
+    match e.phase {
+        .Stopped { stop } => .Stop { stop: stop.clone() },
+        .Finished { summary } => .Finish { summary: summary.clone() },
+        .Open => {
+            if e.pending is .Some(call) { return .Tool { call: call.clone() } }
+            if e.model_calls >= e.max_calls {
+                return .Stop { stop: Stop { code: .BudgetExhausted, reason: "maxCalls model responses used" } }
+            }
+            .Model
+        }
+    }
+}
+
+priv fn valid_call_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > MAX_CALL_ID_BYTES { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b < 0x21 || b > 0x7e { return false }
+    }
+    true
+}
+
+priv fn valid_tool_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_TOOL_NAME_BYTES { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 0x30 && b <= 0x39)
+            || (b >= 0x41 && b <= 0x5a)
+            || (b >= 0x61 && b <= 0x7a)
+            || b == 0x5f
+            || b == 0x2d
+        if !ok { return false }
+    }
+    true
+}
+
+/// One complete JSON object of bounded depth. Duplicate top-level keys are refused, because
+/// two parsers could disagree on which one the policy checked.
+priv fn valid_args(args: str) -> bool {
+    let options = std.json.ParseOptions { max_depth: MAX_ARGS_DEPTH, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(args, options) else { return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let keys: Vec<str> = []
+    let fields = root.fields()
+    while fields.next(root) is .Some(field) {
+        let key = field.key_str()
+        if keys.len() >= MAX_ARGS_KEYS || keys.contains(key) { return false }
+        keys.push(move key)
+    }
+    true
+}

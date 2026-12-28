@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-28T18:52:16.390Z",
+  "node": "v22.23.2",
+  "summary": {
+    "vercel": {
+      "samples": 3,
+      "bootMedianMs": 880,
+      "syncMedianMs": 1082,
+      "execMedianMs": 234,
+      "closeMedianMs": 751,
+      "totalMedianMs": 3471,
+      "allExecOk": false,
+      "allOutboundBlocked": true
+    },
+    "boat": {
+      "samples": 3,
+      "bootMedianMs": 1127,
+      "syncMedianMs": 308,
+      "execMedianMs": 113,
+      "closeMedianMs": 119,
+      "totalMedianMs": 1963,
+      "allExecOk": false,
+      "allOutboundBlocked": false
+    }
+  },
+  "trials": [
+    {
+      "provider": "vercel",
+      "tier": "small",
+      "repetition": 1,
+      "bootMs": 1128,
+      "syncMs": 1097,
+      "execMs": 234,
+      "egressCheckMs": 261,
+      "closeMs": 751,
+      "totalMs": 3471,
+      "execOk": false,
+      "outboundBlocked": true
+    },
+    {
+      "provider": "boat",
+      "tier": "small",
+      "repetition": 1,
+      "bootMs": 2628,
+      "syncMs": 1512,
+      "execMs": 389,
+      "egressCheckMs": 554,
+      "closeMs": 119,
+      "totalMs": 5202,
+      "execOk": false,
+      "outboundBlocked": false
+    },
+    {
+      "provider": "vercel",
+      "tier": "small",
+      "repetition": 2,
+      "bootMs": 857,
+      "syncMs": 1082,
+      "execMs": 233,
+      "egressCheckMs": 315,
+      "closeMs": 724,
+      "totalMs": 3211,
+      "execOk": false,
+      "outboundBlocked": true
+    },
+    {
+      "provider": "boat",
+      "tier": "small",
+      "repetition": 2,
+      "bootMs": 1061,
+      "syncMs": 231,
+      "execMs": 103,
+      "egressCheckMs": 205,
+      "closeMs": 132,
+      "totalMs": 1731,
+      "execOk": false,
+      "outboundBlocked": false
+    },
+    {
+      "provider": "vercel",
+      "tier": "small",
+      "repetition": 3,
+      "bootMs": 880,
+      "syncMs": 1011,
+      "execMs": 258,
+      "egressCheckMs": 252,
+      "closeMs": 1258,
+      "totalMs": 3659,
+      "execOk": false,
+      "outboundBlocked": true
+    },
+    {
+      "provider": "boat",
+      "tier": "small",
+      "repetition": 3,
+      "bootMs": 1127,
+      "syncMs": 308,
+      "execMs": 113,
+      "egressCheckMs": 302,
+      "closeMs": 112,
+      "totalMs": 1963,
+      "execOk": false,
+      "outboundBlocked": false
+    }
+  ]
+}

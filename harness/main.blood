@@ -1,0 +1,70 @@
+namespace harness
+
+const FRAME_MAGIC: u8 = 0x1eu8
+
+fn read_exact(mut buf: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let target = buf.len() + count
+    while buf.len() < target {
+        let n = std.sys.Stdio.read_in_max(mut buf, target - buf.len())?
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+fn decode_u32_le(b: [u8]) -> u64 {
+    b[0].to_u64() | (b[1].to_u64() << 8u64) | (b[2].to_u64() << 16u64) | (b[3].to_u64() << 24u64)
+}
+
+fn write_frame(output: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(output.len() + 4u64)
+    frame.push_u32_le(output.len().to_u32())
+    frame.push_str(output)
+    std.sys.Stdio.write_out(frame.view_of())?
+}
+
+fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    let payload = std.bytes.Bytes.with_capacity(4096u64)
+    let tag = std.bytes.Bytes.with_capacity(1u64)
+    loop {
+        hdr.clear()
+        if !read_exact(mut hdr, 4u64)? { break }
+        let len = decode_u32_le(hdr.view_of())
+        if len > MAX_INPUT_BYTES {
+            write_frame(refuse("stdin could not be read or is above $MAX_INPUT_BYTES bytes"))?
+            break
+        }
+        payload.clear()
+        if !read_exact(mut payload, len)? { break }
+        write_frame(replay_json(payload.view_of()))?
+        tag.clear()
+        let n = std.sys.Stdio.read_in_max(mut tag, 1u64)?
+        if n == 0u64 || tag.view_of()[0] != FRAME_MAGIC { break }
+    }
+}
+
+/// Reads one request from stdin and writes one command line to stdout.
+/// If stdin starts with 0x1e, serves length-prefixed frames until EOF.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let first = std.bytes.Bytes.with_capacity(1u64)
+    let got = std.sys.Stdio.read_in_max(mut first, 1u64)?
+    if got > 0u64 && first.view_of()[0] == FRAME_MAGIC {
+        serve()?
+        return
+    }
+    let output = if got == 0u64 {
+        replay_json(first.view_of())
+    } else {
+        match try std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES - 1u64) {
+            .Ok(rest) => {
+                let all = std.bytes.Bytes.with_capacity(rest.len() + 1u64)
+                all.push_bytes(first.view_of())
+                all.push_bytes(rest.view_of())
+                replay_json(all.view_of())
+            }
+            .Err(_) => refuse("stdin could not be read or is above $MAX_INPUT_BYTES bytes"),
+        }
+    }
+    output.push("\n")
+    std.sys.Stdio.write_out(output)?
+}

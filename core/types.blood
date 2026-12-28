@@ -1,0 +1,418 @@
+namespace cloud_agent.core
+
+pub const MIN_MAX_CALLS: u64 = 1
+/// Ceiling for a cloud route.
+pub const MAX_MAX_CALLS: u64 = 200
+/// Ceiling for the scripted LOCAL fixture.
+pub const MAX_LOCAL_CALLS: u64 = 24
+pub const DEFAULT_MAX_CALLS: u64 = 8
+pub const MAX_INPUT_BYTES: u64 = 65536
+
+@derive(Copy, Eq, Show)
+pub enum Harness {
+    Blood,
+    OpenCode,
+    Codex,
+    ClaudeCode,
+}
+
+pub fn Harness.from_id(id: str) -> Option<Harness> {
+    if id == "blood" {
+        .Some(.Blood)
+    } else if id == "opencode" {
+        .Some(.OpenCode)
+    } else if id == "codex" {
+        .Some(.Codex)
+    } else if id == "claude-code" {
+        .Some(.ClaudeCode)
+    } else {
+        .None
+    }
+}
+
+pub fn Harness.as_id(h: Harness) -> str {
+    match h {
+        .Blood => "blood",
+        .OpenCode => "opencode",
+        .Codex => "codex",
+        .ClaudeCode => "claude-code",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sandbox {
+    Memory,
+    E2b,
+    Vercel,
+    Docker,
+    Boat,
+}
+
+pub fn Sandbox.from_id(id: str) -> Option<Sandbox> {
+    if id == "memory" {
+        .Some(.Memory)
+    } else if id == "e2b" {
+        .Some(.E2b)
+    } else if id == "vercel" {
+        .Some(.Vercel)
+    } else if id == "docker" {
+        .Some(.Docker)
+    } else if id == "boat" {
+        .Some(.Boat)
+    } else {
+        .None
+    }
+}
+
+pub fn Sandbox.as_id(s: Sandbox) -> str {
+    match s {
+        .Memory => "memory",
+        .E2b => "e2b",
+        .Vercel => "vercel",
+        .Docker => "docker",
+        .Boat => "boat",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Model {
+    Scripted,
+    M1,
+    M2,
+}
+
+pub fn Model.from_id(id: str) -> Option<Model> {
+    if id == "scripted" {
+        .Some(.Scripted)
+    } else if id == "M1" {
+        .Some(.M1)
+    } else if id == "M2" {
+        .Some(.M2)
+    } else {
+        .None
+    }
+}
+
+pub fn Model.as_id(m: Model) -> str {
+    match m {
+        .Scripted => "scripted",
+        .M1 => "M1",
+        .M2 => "M2",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    Fixture,
+    OpenAiDirect,
+    OpenRouter,
+    Gateway,
+    Anthropic,
+    Google,
+    OpenAiResponses,
+    OpenAiCompatible,
+}
+
+pub fn Provider.from_id(id: str) -> Option<Provider> {
+    if id == "fixture" {
+        .Some(.Fixture)
+    } else if id == "openai-direct" {
+        .Some(.OpenAiDirect)
+    } else if id == "openrouter" {
+        .Some(.OpenRouter)
+    } else if id == "vercel-gateway" {
+        .Some(.Gateway)
+    } else if id == "anthropic" {
+        .Some(.Anthropic)
+    } else if id == "google" {
+        .Some(.Google)
+    } else if id == "openai-responses" {
+        .Some(.OpenAiResponses)
+    } else if id == "openai-compatible" {
+        .Some(.OpenAiCompatible)
+    } else {
+        .None
+    }
+}
+
+pub fn Provider.as_id(p: Provider) -> str {
+    match p {
+        .Fixture => "fixture",
+        .OpenAiDirect => "openai-direct",
+        .OpenRouter => "openrouter",
+        .Gateway => "vercel-gateway",
+        .Anthropic => "anthropic",
+        .Google => "google",
+        .OpenAiResponses => "openai-responses",
+        .OpenAiCompatible => "openai-compatible",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Choice {
+    pub harness: Harness,
+    pub sandbox: Sandbox,
+    pub model: Model,
+    pub provider: Provider,
+}
+
+pub fn Choice.local() -> Choice {
+    Choice {
+        harness: .Blood,
+        sandbox: .Memory,
+        model: .Scripted,
+        provider: .Fixture,
+    }
+}
+
+pub fn Choice.label(c: Choice) -> str {
+    "${c.harness.as_id()}/${c.sandbox.as_id()}/${c.model.as_id()}/${c.provider.as_id()}"
+}
+
+@derive(Copy, Eq, Show)
+pub enum MatrixRow {
+    Local,
+    A,
+    B,
+    C,
+    D,
+    E,
+    F,
+    N1,
+    N2,
+    N3,
+    N4,
+    N5,
+    N6,
+    G,
+    H,
+    I,
+    J,
+    K,
+    L,
+    N7,
+    N8,
+    N9,
+    N10,
+    N11,
+    N12,
+    N13,
+    N14,
+    N15,
+    N16,
+    N17,
+    N18,
+    N19,
+    N20,
+    N21,
+    M,
+    N,
+    O,
+    N22,
+    N23,
+    N24,
+    N25,
+    N26,
+    N27,
+    N28,
+}
+
+pub fn MatrixRow.as_id(r: MatrixRow) -> str {
+    match r {
+        .Local => "LOCAL",
+        .A => "A",
+        .B => "B",
+        .C => "C",
+        .D => "D",
+        .E => "E",
+        .F => "F",
+        .N1 => "N1",
+        .N2 => "N2",
+        .N3 => "N3",
+        .N4 => "N4",
+        .N5 => "N5",
+        .N6 => "N6",
+        .G => "G",
+        .H => "H",
+        .I => "I",
+        .J => "J",
+        .K => "K",
+        .L => "L",
+        .N7 => "N7",
+        .N8 => "N8",
+        .N9 => "N9",
+        .N10 => "N10",
+        .N11 => "N11",
+        .N12 => "N12",
+        .N13 => "N13",
+        .N14 => "N14",
+        .N15 => "N15",
+        .N16 => "N16",
+        .N17 => "N17",
+        .N18 => "N18",
+        .N19 => "N19",
+        .N20 => "N20",
+        .N21 => "N21",
+        .M => "M",
+        .N => "N",
+        .O => "O",
+        .N22 => "N22",
+        .N23 => "N23",
+        .N24 => "N24",
+        .N25 => "N25",
+        .N26 => "N26",
+        .N27 => "N27",
+        .N28 => "N28",
+    }
+}
+
+pub fn MatrixRow.is_launchable_offline(r: MatrixRow) -> bool {
+    r == .Local
+}
+
+/// Whether the first-party Blood harness runs this row on a cloud sandbox.
+pub fn MatrixRow.is_native(r: MatrixRow) -> bool {
+    r != .Local && r.choice().harness == .Blood
+}
+
+/// The largest `maxCalls` this choice may use. Only LOCAL has the smaller limit.
+pub fn Choice.max_calls(c: Choice) -> u64 {
+    if c == Choice.local() { MAX_LOCAL_CALLS } else { MAX_MAX_CALLS }
+}
+
+pub fn MatrixRow.choice(r: MatrixRow) -> Choice {
+    match r {
+        .Local => Choice { harness: .Blood, sandbox: .Memory, model: .Scripted, provider: .Fixture },
+        .A => Choice { harness: .OpenCode, sandbox: .E2b, model: .M1, provider: .OpenAiDirect },
+        .B => Choice { harness: .Codex, sandbox: .E2b, model: .M1, provider: .OpenAiDirect },
+        .C => Choice { harness: .OpenCode, sandbox: .Vercel, model: .M1, provider: .OpenAiDirect },
+        .D => Choice { harness: .OpenCode, sandbox: .E2b, model: .M2, provider: .OpenAiDirect },
+        .E => Choice { harness: .OpenCode, sandbox: .E2b, model: .M1, provider: .OpenRouter },
+        .F => Choice { harness: .Codex, sandbox: .Vercel, model: .M1, provider: .OpenAiDirect },
+        .N1 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .OpenAiDirect },
+        .N2 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .OpenAiDirect },
+        .N3 => Choice { harness: .Blood, sandbox: .E2b, model: .M2, provider: .OpenAiDirect },
+        .N6 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .OpenRouter },
+        .N5 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .Gateway },
+        .N4 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .OpenRouter },
+        .G => Choice { harness: .ClaudeCode, sandbox: .E2b, model: .M1, provider: .Anthropic },
+        .H => Choice { harness: .ClaudeCode, sandbox: .Vercel, model: .M1, provider: .Anthropic },
+        .I => Choice { harness: .ClaudeCode, sandbox: .Docker, model: .M1, provider: .Anthropic },
+        .J => Choice { harness: .OpenCode, sandbox: .Docker, model: .M1, provider: .OpenAiDirect },
+        .K => Choice { harness: .Codex, sandbox: .Docker, model: .M1, provider: .OpenAiDirect },
+        .L => Choice { harness: .OpenCode, sandbox: .E2b, model: .M1, provider: .Anthropic },
+        .N7 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .Anthropic },
+        .N8 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .Anthropic },
+        .N9 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .Anthropic },
+        .N10 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .Google },
+        .N11 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .Google },
+        .N12 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .Google },
+        .N13 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .OpenAiResponses },
+        .N14 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .OpenAiResponses },
+        .N15 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .OpenAiResponses },
+        .N16 => Choice { harness: .Blood, sandbox: .E2b, model: .M1, provider: .OpenAiCompatible },
+        .N17 => Choice { harness: .Blood, sandbox: .Vercel, model: .M1, provider: .OpenAiCompatible },
+        .N18 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .OpenAiCompatible },
+        .N19 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .OpenAiDirect },
+        .N20 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .OpenRouter },
+        .N21 => Choice { harness: .Blood, sandbox: .Docker, model: .M1, provider: .Gateway },
+        .M => Choice { harness: .OpenCode, sandbox: .Boat, model: .M1, provider: .OpenAiDirect },
+        .N => Choice { harness: .Codex, sandbox: .Boat, model: .M1, provider: .OpenAiDirect },
+        .O => Choice { harness: .ClaudeCode, sandbox: .Boat, model: .M1, provider: .Anthropic },
+        .N22 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .OpenAiDirect },
+        .N23 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .OpenRouter },
+        .N24 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .Gateway },
+        .N25 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .Anthropic },
+        .N26 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .Google },
+        .N27 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .OpenAiResponses },
+        .N28 => Choice { harness: .Blood, sandbox: .Boat, model: .M1, provider: .OpenAiCompatible },
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorCode {
+    None,
+    MalformedJson,
+    InputTooLarge,
+    InvalidRequest,
+    DuplicateField,
+    UnknownField,
+    MissingField,
+    InvalidFieldType,
+    UnknownHarness,
+    UnknownSandbox,
+    UnknownModel,
+    UnknownProvider,
+    MaxCallsOutOfRange,
+    OfflineAxisMismatch,
+    TupleUnlisted,
+    DesignOnlyCandidate,
+}
+
+pub fn ErrorCode.as_id(c: ErrorCode) -> str {
+    match c {
+        .None => "",
+        .MalformedJson => "MALFORMED_JSON",
+        .InputTooLarge => "INPUT_TOO_LARGE",
+        .InvalidRequest => "INVALID_REQUEST",
+        .DuplicateField => "DUPLICATE_FIELD",
+        .UnknownField => "UNKNOWN_FIELD",
+        .MissingField => "MISSING_FIELD",
+        .InvalidFieldType => "INVALID_FIELD_TYPE",
+        .UnknownHarness => "UNKNOWN_HARNESS",
+        .UnknownSandbox => "UNKNOWN_SANDBOX",
+        .UnknownModel => "UNKNOWN_MODEL",
+        .UnknownProvider => "UNKNOWN_PROVIDER",
+        .MaxCallsOutOfRange => "MAX_CALLS_OUT_OF_RANGE",
+        .OfflineAxisMismatch => "OFFLINE_AXIS_MISMATCH",
+        .TupleUnlisted => "TUPLE_UNLISTED",
+        .DesignOnlyCandidate => "DESIGN_ONLY_CANDIDATE",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum MaxCallsInput {
+    Exact(i64),
+    OverflowPositive,
+    OverflowNegative,
+}
+
+@derive(Eq, Show)
+pub struct RawPlanInput {
+    pub harness: str,
+    pub sandbox: str,
+    pub model: str,
+    pub provider: str,
+    pub max_calls: MaxCallsInput,
+}
+
+@derive(Eq, Show)
+pub struct RawPlanRequest {
+    pub harness: str,
+    pub sandbox: str,
+    pub model: str,
+    pub provider: str,
+    pub max_calls: i64,
+}
+
+@derive(Eq, Show)
+pub struct Alternative {
+    pub row: str,
+    pub harness: str,
+    pub sandbox: str,
+    pub model: str,
+    pub provider: str,
+    pub max_calls: u64,
+    pub launchable_offline: bool,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct Resolution {
+    pub ready: bool,
+    pub row: str,
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub alternatives: Vec<Alternative>,
+}

@@ -1,0 +1,18 @@
+# Blood compiler store & build products
+.blood/
+/bin/
+/target/
+/cloud-agent-core
+/core
+*.exe
+*.dll
+*.dylib
+*.so
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+*.ll
+*.bc
+*.dSYM/

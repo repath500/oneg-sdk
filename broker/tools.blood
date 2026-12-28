@@ -1,0 +1,489 @@
+/// The tool rules. Nothing here has a `needs`, so the compiler refuses any file, process,
+/// clock or network access. Same request in, same reply out.
+namespace broker
+
+pub const MAX_INPUT_BYTES: u64 = 67108864
+pub const MAX_FILES: u64 = 2000
+pub const MAX_PATH_BYTES: u64 = 512
+pub const MAX_FILE_BYTES: u64 = 1048576
+pub const MAX_TOTAL_BYTES: u64 = 16777216
+pub const MAX_ARGS_BYTES: u64 = 1048576
+/// Matches the harness limit on one tool result.
+pub const MAX_OUTPUT_BYTES: u64 = 4194304
+pub const MAX_QUERY_BYTES: u64 = 256
+pub const MAX_MATCHES: u64 = 200
+pub const MAX_EXCERPT_BYTES: u64 = 512
+pub const MAX_EXEC_CMD_BYTES: u64 = 64
+pub const MAX_EXEC_ARGS: u64 = 32
+pub const MAX_EXEC_ARG_BYTES: u64 = 16384
+
+/// Bytes kept before a match that sits too far along its line.
+const EXCERPT_LEAD_BYTES: u64 = 64
+/// Lines shown when a patch does not match.
+const HINT_LINES: u64 = 5
+const HINT_LINE_BYTES: u64 = 200
+/// Bounds the work spent looking for the closest lines.
+const HINT_WORDS: u64 = 16
+
+pub enum Reply {
+    Result { output: str }
+    /// The complete new text. `path` may name a file that is not in the snapshot yet.
+    Edit { path: str, text: str }
+    Delete { path: str }
+    Recipe
+    Exec { cmd: str, args: Vec<str> }
+}
+
+pub struct Refusal { pub code: str, pub message: str }
+
+fn refusal(code: str, message: str) -> Refusal {
+    Refusal { code: code.clone(), message: message.clone() }
+}
+
+pub fn handle(request: Request) -> Reply fails { Refusal } {
+    let order = check_files(request.files)?
+    if request.args.len() > MAX_ARGS_BYTES {
+        fail refusal("limit_exceeded", "args is above $MAX_ARGS_BYTES bytes")
+    }
+    match request.name {
+        "list" => list(request.files, order, request.args)?,
+        "search" => search(request.files, order, request.args)?,
+        "glob" => glob(request.files, order, request.args)?,
+        "read" => read(request.files, request.args)?,
+        "apply_patch" => apply_patch(request.files, request.args)?,
+        "write_file" => write_file(request.files, request.args)?,
+        "delete_file" => delete_file(request.files, request.args)?,
+        "run_recipe" => run_recipe(request.args)?,
+        "exec" => exec(request.args)?,
+        _ => fail refusal("unknown_tool", "tool must be list, search, glob, read, apply_patch, write_file, delete_file, run_recipe or exec"),
+    }
+}
+
+/// Checks the whole snapshot and returns file positions in path byte order.
+fn check_files(files: Vec<File>) -> Vec<u64> fails { Refusal } {
+    if files.len() > MAX_FILES { fail refusal("limit_exceeded", "more than $MAX_FILES files") }
+    let total: u64 = 0
+    let order: Vec<u64> = []
+    for i in 0..files.len() {
+        if !is_safe_path(files[i].path) { fail refusal("invalid_path", "files[$i] has an unsafe path") }
+        if !is_digest(files[i].digest) {
+            fail refusal("invalid_digest", "files[$i] digest is not 64 lowercase hex characters")
+        }
+        if files[i].text.len() > MAX_FILE_BYTES {
+            fail refusal("limit_exceeded", "files[$i] is above $MAX_FILE_BYTES bytes")
+        }
+        total += files[i].text.len()
+        if total > MAX_TOTAL_BYTES { fail refusal("limit_exceeded", "files total more than $MAX_TOTAL_BYTES bytes") }
+        order.push(i)
+    }
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => files[a].path.cmp(files[b].path) }
+    for i in 1..order.len() {
+        if files[order[i - 1]].path == files[order[i]].path {
+            fail refusal("duplicate_path", "two files have the same path")
+        }
+    }
+    order
+}
+
+/// A relative path with `/` separators and no empty, `.` or `..` part.
+pub fn is_safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_PATH_BYTES { return false }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        // Control characters, DEL, backslash and colon (drive letters and streams).
+        if b < 32 || b == 127 || b == 92 || b == 58 { return false }
+    }
+    for part in path.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+pub fn is_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..digest.len() {
+        let b = digest.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    true
+}
+
+fn parse_args<T: std.Json>(args: str, shape: str) -> T fails { Refusal } {
+    let .Ok(parsed) = try std.json.decode<T>(args) else {
+        fail refusal("invalid_arguments", "args must be exactly $shape")
+    }
+    parsed
+}
+
+fn find_file(files: Vec<File>, path: str) -> u64 fails { Refusal } {
+    if !is_safe_path(path) { fail refusal("invalid_path", "path is not a safe relative path") }
+    for i in 0..files.len() {
+        if files[i].path == path { return i }
+    }
+    fail refusal("not_found", "no such file in the workspace snapshot")
+}
+
+fn result(move output: str) -> Reply fails { Refusal } {
+    if output.len() > MAX_OUTPUT_BYTES {
+        fail refusal("limit_exceeded", "output is above $MAX_OUTPUT_BYTES bytes")
+    }
+    Reply.Result { output: move output }
+}
+
+/// Refuses a stale `expected`. An empty one skips the check.
+fn check_expected(file: File, expected: str) fails { Refusal } {
+    if expected.is_empty() { return }
+    if !is_digest(expected) {
+        fail refusal("invalid_arguments", "expected is not 64 lowercase hex characters")
+    }
+    if file.digest != expected {
+        fail refusal("digest_mismatch", "file changed since it was read; current digest is ${file.digest}")
+    }
+}
+
+fn list_entry(file: File) -> ListEntry {
+    ListEntry {
+        path: file.path.clone(),
+        digest: file.digest.clone(),
+        bytes: file.text.len(),
+        writable: file.writable,
+    }
+}
+
+fn list(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal } {
+    parse_args<ListArgs>(args, "{}")?
+    let entries: Vec<ListEntry> = []
+    for i in order { entries.push(list_entry(files[i])) }
+    result(std.json.encode(ListOutput { files: move entries }))?
+}
+
+fn glob(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal } {
+    let pattern = parse_args<GlobArgs>(args, "{pattern}")?.pattern
+    if pattern.len() > MAX_QUERY_BYTES || !is_safe_path(pattern) {
+        fail refusal("invalid_arguments", "pattern must be a relative path of 1 to $MAX_QUERY_BYTES bytes using *, ** or ?")
+    }
+    let parts = pattern.split("/")
+    let entries: Vec<ListEntry> = []
+    for i in order {
+        if glob_path(parts, files[i].path.split("/")) { entries.push(list_entry(files[i])) }
+    }
+    result(std.json.encode(ListOutput { files: move entries }))?
+}
+
+fn read(files: Vec<File>, args: str) -> Reply fails { Refusal } {
+    let wanted = parse_args<ReadArgs>(args, "{path, startLine?, endLine?}")?
+    let i = find_file(files, wanted.path)?
+    if wanted.start_line is .Some(_) || wanted.end_line is .Some(_) {
+        return read_range(files[i], wanted.start_line ?? 1, wanted.end_line)?
+    }
+    result(std.json.encode(ReadOutput { text: files[i].text.clone(), digest: files[i].digest.clone() }))?
+}
+
+fn read_range(file: File, start: u64, end: Option<u64>) -> Reply fails { Refusal } {
+    let last = end ?? std.u64.MAX
+    if start == 0 || last < start {
+        fail refusal("invalid_arguments", "startLine must be at least 1 and endLine at least startLine")
+    }
+    let text: view str = file.text
+    let line: u64 = 0
+    let from: u64 = 0
+    let slice_start: u64 = 0
+    let slice_end: u64 = 0
+    while from < text.len() {
+        line += 1
+        let next = if next_match(text, "\n", from) is .Some(at) { at + 1 } else { text.len() }
+        if line == start { slice_start = from }
+        if line >= start && line <= last { slice_end = next }
+        from = next
+    }
+    // An empty file has no lines, but reading it from the top is not a mistake.
+    if start > line && !(line == 0 && start == 1) {
+        fail refusal("invalid_arguments", "startLine is past the end; the file has $line lines")
+    }
+    result(std.json.encode(ReadRangeOutput {
+        text: text[slice_start..slice_end].clone(),
+        digest: file.digest.clone(),
+        start_line: start,
+        end_line: std.num.min(last, line),
+        total_lines: line,
+    }))?
+}
+
+/// Matches whole path parts. `**` as a part stands for any number of parts, including none.
+fn glob_path(pattern: Vec<str>, path: Vec<str>) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    // The last `**` seen, and where its match currently ends.
+    let star: Option<u64> = .None
+    let star_end: u64 = 0
+    while t < path.len() {
+        if p < pattern.len() && pattern[p] == "**" {
+            star = .Some(p)
+            star_end = t
+            p += 1
+        } else if p < pattern.len() && glob_part(pattern[p], path[t]) {
+            p += 1
+            t += 1
+        } else if star is .Some(at) {
+            star_end += 1
+            t = star_end
+            p = at + 1
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern[p] == "**" { p += 1 }
+    p == pattern.len()
+}
+
+/// Matches one path part. `*` is any run of characters and `?` is one character.
+fn glob_part(pattern: str, part: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star: Option<u64> = .None
+    let star_end: u64 = 0
+    while t < part.len() {
+        if p < pattern.len() && pattern.byte(p) == 42 {
+            star = .Some(p)
+            star_end = t
+            p += 1
+        } else if p < pattern.len() && pattern.byte(p) == 63 {
+            p += 1
+            t = next_char(part, t)
+        } else if p < pattern.len() && pattern.byte(p) == part.byte(t) {
+            p += 1
+            t += 1
+        } else if star is .Some(at) {
+            star_end = next_char(part, star_end)
+            t = star_end
+            p = at + 1
+        } else {
+            return false
+        }
+    }
+    while p < pattern.len() && pattern.byte(p) == 42 { p += 1 }
+    p == pattern.len()
+}
+
+fn next_char(text: str, from: u64) -> u64 {
+    let at = from + 1
+    while at < text.len() && !text.is_char_boundary(at) { at += 1 }
+    at
+}
+
+fn search(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal } {
+    let query = parse_args<SearchArgs>(args, "{query}")?.query
+    if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\n") {
+        fail refusal("invalid_arguments", "query must be one line of 1 to $MAX_QUERY_BYTES bytes")
+    }
+    let matches: Vec<SearchMatch> = []
+    for i in order {
+        if search_file(files[i], query, mut matches) {
+            return result(std.json.encode(SearchOutput { matches: move matches, truncated: true }))?
+        }
+    }
+    result(std.json.encode(SearchOutput { matches: move matches, truncated: false }))?
+}
+
+/// Adds the first match on each line. Returns true when a match did not fit.
+fn search_file(file: File, query: str, mut matches: Vec<SearchMatch>) -> bool {
+    let line: u64 = 1
+    let line_start: u64 = 0
+    let from: u64 = 0
+    while next_match(file.text, query, from) is .Some(at) {
+        if matches.len() == MAX_MATCHES { return true }
+        while next_match(file.text, "\n", line_start) is .Some(newline) {
+            if newline > at { break }
+            line += 1
+            line_start = newline + 1
+        }
+        let line_end = next_match(file.text, "\n", at) ?? file.text.len()
+        matches.push(SearchMatch {
+            path: file.path.clone(),
+            line,
+            column: at - line_start + 1,
+            text: excerpt(file.text, line_start, line_end, at, at + query.len()),
+        })
+        if line_end == file.text.len() { return false }
+        from = line_end + 1
+    }
+    false
+}
+
+/// At most `MAX_EXCERPT_BYTES` of the line, always including the match.
+fn excerpt(text: str, line_start: u64, line_end: u64, at: u64, match_end: u64) -> str {
+    let start = line_start
+    if match_end - line_start > MAX_EXCERPT_BYTES {
+        start = text.floor_char_boundary(at - EXCERPT_LEAD_BYTES)
+    }
+    let end = line_end
+    if end - start > MAX_EXCERPT_BYTES { end = text.floor_char_boundary(start + MAX_EXCERPT_BYTES) }
+    text[start..end].clone()
+}
+
+fn next_match(text: str, needle: str, from: u64) -> Option<u64> {
+    (try text.find_from(needle, from)).ok()
+}
+
+fn apply_patch(files: Vec<File>, args: str) -> Reply fails { Refusal } {
+    let patch = parse_args<PatchArgs>(args, "{path, expected?, before, after}")?
+    if patch.before.is_empty() { fail refusal("invalid_arguments", "before must not be empty") }
+    if patch.before == patch.after { fail refusal("invalid_arguments", "before and after are the same") }
+    let i = find_file(files, patch.path)?
+    if !files[i].writable { fail refusal("not_writable", "file is read only") }
+    check_expected(files[i], patch.expected)?
+    let text: view str = files[i].text
+    let .Some(at) = next_match(text, patch.before, 0) else {
+        fail refusal("no_match", no_match_message(files[i], patch.before))
+    }
+    // Starting one byte later also catches overlapping matches.
+    if next_match(text, patch.before, at + 1) is .Some(_) {
+        fail refusal("ambiguous_match", "before occurs more than once; include more context")
+    }
+    if text.len() - patch.before.len() + patch.after.len() > MAX_FILE_BYTES {
+        fail refusal("limit_exceeded", "edited file would be above $MAX_FILE_BYTES bytes")
+    }
+    let updated = text[0..at].clone()
+    updated.push(patch.after)
+    updated.push(text[at + patch.before.len()..text.len()])
+    Reply.Edit { path: files[i].path.clone(), text: move updated }
+}
+
+/// Tells the model what the file says now, so it can correct the patch without another read.
+fn no_match_message(file: File, before: str) -> str {
+    let message = "before does not occur in the file; current digest is ${file.digest}"
+    if file.text.is_empty() {
+        message.push("; the file is empty")
+        return message
+    }
+    let lines = file.text.split("\n")
+    if file.text.ends_with("\n") { lines.truncate(lines.len() - 1) }
+    let start = closest_line(lines, before)
+    message.push("; closest lines:")
+    for i in start..std.num.min(start + HINT_LINES, lines.len()) {
+        let end = lines[i].floor_char_boundary(std.num.min(HINT_LINE_BYTES, lines[i].len()))
+        let shown: view str = lines[i][0..end]
+        message.push("\n${i + 1}: $shown")
+    }
+    message
+}
+
+/// The index of the line where `before` fits best, or zero when nothing is similar.
+fn closest_line(lines: Vec<str>, before: str) -> u64 {
+    let wanted: Vec<Vec<str>> = []
+    for line in before.trim().split("\n") {
+        if wanted.len() == HINT_LINES { break }
+        wanted.push(line_words(line))
+    }
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for i in 0..lines.len() {
+        let score: u64 = 0
+        for k in 0..wanted.len() {
+            if i + k >= lines.len() { break }
+            for word in wanted[k] {
+                if lines[i + k].contains(word) { score += word.len() }
+            }
+        }
+        if score > best_score {
+            best = i
+            best_score = score
+        }
+    }
+    best
+}
+
+/// The first few words of a line: runs of letters, digits, `_` and anything outside ASCII.
+fn line_words(line: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=line.len() {
+        if i < line.len() && is_word_byte(line.byte(i)) { continue }
+        if i - start >= 2 { words.push(line[start..i].clone()) }
+        if words.len() == HINT_WORDS { break }
+        start = i + 1
+    }
+    words
+}
+
+fn is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+/// Replaces a writable file, or proposes a new one. The host decides whether the route allows it.
+fn write_file(files: Vec<File>, args: str) -> Reply fails { Refusal } {
+    let wanted = parse_args<WriteArgs>(args, "{path, text, expected?}")?
+    if !is_safe_path(wanted.path) { fail refusal("invalid_path", "path is not a safe relative path") }
+    if wanted.text.len() > MAX_FILE_BYTES {
+        fail refusal("limit_exceeded", "file would be above $MAX_FILE_BYTES bytes")
+    }
+    let total = wanted.text.len()
+    let exists = false
+    for file in files {
+        if file.path == wanted.path {
+            if !file.writable { fail refusal("not_writable", "file is read only") }
+            check_expected(file, wanted.expected)?
+            exists = true
+            continue
+        }
+        if file.path.starts_with("${wanted.path}/") || wanted.path.starts_with("${file.path}/") {
+            fail refusal("invalid_path", "path needs a file and a folder with the same name")
+        }
+        total += file.text.len()
+    }
+    if !exists {
+        if !wanted.expected.is_empty() {
+            fail refusal("not_found", "no such file in the workspace snapshot; omit expected to create it")
+        }
+        if files.len() >= MAX_FILES { fail refusal("limit_exceeded", "workspace already has $MAX_FILES files") }
+    }
+    if total > MAX_TOTAL_BYTES { fail refusal("limit_exceeded", "files would total more than $MAX_TOTAL_BYTES bytes") }
+    Reply.Edit { path: wanted.path.clone(), text: wanted.text.clone() }
+}
+
+fn delete_file(files: Vec<File>, args: str) -> Reply fails { Refusal } {
+    let wanted = parse_args<DeleteArgs>(args, "{path, expected?}")?
+    let i = find_file(files, wanted.path)?
+    if !files[i].writable { fail refusal("not_writable", "file is read only") }
+    check_expected(files[i], wanted.expected)?
+    Reply.Delete { path: files[i].path.clone() }
+}
+
+fn run_recipe(args: str) -> Reply fails { Refusal } {
+    let recipe = parse_args<RecipeArgs>(args, "{recipe}")?.recipe
+    if recipe != "verify" { fail refusal("unknown_recipe", "recipe must be verify") }
+    Reply.Recipe
+}
+
+fn is_safe_cmd(cmd: str) -> bool {
+    if cmd.is_empty() || cmd.len() > MAX_EXEC_CMD_BYTES || cmd == "." || cmd == ".." { return false }
+    for i in 0..cmd.len() {
+        let b = cmd.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+            b == 46 || b == 95 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+fn exec(args: str) -> Reply fails { Refusal } {
+    let parsed = parse_args<ExecArgs>(args, "{cmd, args}")?
+    if !is_safe_cmd(parsed.cmd) {
+        fail refusal("invalid_arguments", "cmd must be a safe executable basename")
+    }
+    if parsed.args.len() > MAX_EXEC_ARGS {
+        fail refusal("limit_exceeded", "exec args exceeds $MAX_EXEC_ARGS entries")
+    }
+    for i in 0..parsed.args.len() {
+        let arg = parsed.args[i]
+        if arg.len() > MAX_EXEC_ARG_BYTES {
+            fail refusal("limit_exceeded", "exec arg exceeds $MAX_EXEC_ARG_BYTES bytes")
+        }
+        for j in 0..arg.len() {
+            if arg.byte(j) == 0u8 {
+                fail refusal("invalid_arguments", "exec arg must not contain NUL")
+            }
+        }
+    }
+    Reply.Exec { cmd: parsed.cmd.clone(), args: parsed.args.clone() }
+}

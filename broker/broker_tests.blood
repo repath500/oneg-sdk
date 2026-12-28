@@ -1,0 +1,366 @@
+namespace broker
+
+@derive(std.Json)
+struct Seen {
+    kind: str
+    output: str = ""
+    path: str = ""
+    text: str = ""
+    code: str = ""
+    message: str = ""
+}
+
+fn digest(c: str) -> str {
+    let out = ""
+    for _ in 0..64 { out.push(c) }
+    out
+}
+
+fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+fn file(path: str, text: str, writable: bool) -> File {
+    File { path: path.clone(), text: text.clone(), digest: digest("a"), writable }
+}
+
+fn workspace() -> Vec<File> {
+    [file("src/b.ts", "one\ntwo\nthree two\n", true), file("README.md", "héllo two", false)]
+}
+
+fn call(move files: Vec<File>, name: str, args: str) -> Seen fails { std.json.Bad } {
+    let request = std.json.encode(Request { files: move files, name: name.clone(), args: args.clone() })
+    std.json.decode<Seen>(handle_json(std.bytes.of_str(request)))?
+}
+
+fn patch(text: str, before: str, after: str) -> Seen fails { std.json.Bad } {
+    let args = PatchArgs { path: "f", expected: digest("a"), before: before.clone(), after: after.clone() }
+    call([file("f", text, true)], "apply_patch", std.json.encode(args))?
+}
+
+fn raw(input: str) -> Seen fails { std.json.Bad } {
+    std.json.decode<Seen>(handle_json(std.bytes.of_str(input)))?
+}
+
+test "list is sorted by path and exact" {
+    let got = call(workspace(), "list", "{}")?
+    assert got.kind == "result"
+    let a = digest("a")
+    assert got.output == "{\"files\":[{\"path\":\"README.md\",\"digest\":\"$a\",\"bytes\":10,\"writable\":false},{\"path\":\"src/b.ts\",\"digest\":\"$a\",\"bytes\":18,\"writable\":true}]}"
+    assert call([], "list", "{}")?.output == "{\"files\":[]}"
+}
+
+test "read returns exact text and digest" {
+    let got = call(workspace(), "read", "{\"path\":\"README.md\"}")?
+    assert got.kind == "result"
+    assert got.output == "{\"text\":\"héllo two\",\"digest\":\"${digest("a")}\"}"
+    assert call(workspace(), "read", "{\"path\":\"nope\"}")?.code == "not_found"
+    assert call(workspace(), "read", "{\"path\":\"../etc/passwd\"}")?.code == "invalid_path"
+}
+
+test "search is literal, ordered and one match per line" {
+    let got = call(workspace(), "search", "{\"query\":\"two\"}")?
+    assert got.output == "{\"matches\":[{\"path\":\"README.md\",\"line\":1,\"column\":8,\"text\":\"héllo two\"},{\"path\":\"src/b.ts\",\"line\":2,\"column\":1,\"text\":\"two\"},{\"path\":\"src/b.ts\",\"line\":3,\"column\":7,\"text\":\"three two\"}],\"truncated\":false}"
+    let none = "{\"matches\":[],\"truncated\":false}"
+    assert call(workspace(), "search", "{\"query\":\"t.o\"}")?.output == none
+    let blank = call([file("f", "\n\nx x", true)], "search", "{\"query\":\"x\"}")?
+    assert blank.output == "{\"matches\":[{\"path\":\"f\",\"line\":3,\"column\":1,\"text\":\"x x\"}],\"truncated\":false}"
+    for query in ["", "a\\nb", repeat("q", MAX_QUERY_BYTES + 1)] {
+        assert call(workspace(), "search", "{\"query\":\"$query\"}")?.code == "invalid_arguments"
+    }
+}
+
+test "search stops at the match limit" {
+    let full = call([file("f", repeat("x\n", MAX_MATCHES), true)], "search", "{\"query\":\"x\"}")?
+    assert std.json.decode<SearchOutput>(full.output)?.truncated == false
+    let over = call([file("f", repeat("x\n", MAX_MATCHES + 1), true)], "search", "{\"query\":\"x\"}")?
+    let output = std.json.decode<SearchOutput>(over.output)?
+    assert output.truncated
+    assert output.matches.len() == MAX_MATCHES
+}
+
+test "long lines are cut on character boundaries and keep the match" {
+    let text = "a${repeat("é", 1000)}needle${repeat("é", 1000)}"
+    let got = call([file("f", text, true)], "search", "{\"query\":\"needle\"}")?
+    let output = std.json.decode<SearchOutput>(got.output)?
+    assert output.matches[0].column == 2002
+    assert output.matches[0].text.contains("needle")
+    assert output.matches[0].text.len() <= MAX_EXCERPT_BYTES
+}
+
+test "patches return the whole updated file" {
+    let got = patch("a\nb\nc\n", "b\nc", "x\ny\nz")?
+    assert got.kind == "edit"
+    assert got.path == "f"
+    assert got.text == "a\nx\ny\nz\n"
+    assert patch("héé!", "éé", "ü")?.text == "hü!"
+    let emptied = patch("abc", "abc", "")?
+    assert emptied.kind == "edit"
+    assert emptied.text == ""
+}
+
+test "patches need one distinct match" {
+    assert patch("abc", "z", "y")?.code == "no_match"
+    assert patch("ab ab", "ab", "y")?.code == "ambiguous_match"
+    assert patch("aaa", "aa", "y")?.code == "ambiguous_match"
+    assert patch("ééé", "éé", "y")?.code == "ambiguous_match"
+    assert patch("abc", "", "y")?.code == "invalid_arguments"
+    assert patch("abc", "b", "b")?.code == "invalid_arguments"
+}
+
+test "patches check the digest and write permission" {
+    let edit = "\"before\":\"two\",\"after\":\"2\""
+    assert call(workspace(), "apply_patch", "{\"path\":\"src/b.ts\",\"expected\":\"${digest("b")}\",$edit}")?.code == "digest_mismatch"
+    assert call(workspace(), "apply_patch", "{\"path\":\"src/b.ts\",\"expected\":\"${digest("A")}\",$edit}")?.code == "invalid_arguments"
+    assert call(workspace(), "apply_patch", "{\"path\":\"README.md\",\"expected\":\"${digest("a")}\",$edit}")?.code == "not_writable"
+    assert call(workspace(), "apply_patch", "{\"path\":\"new.ts\",\"expected\":\"${digest("a")}\",$edit}")?.code == "not_found"
+}
+
+test "only the verify recipe is requested" {
+    let input = std.json.encode(Request { files: [], name: "run_recipe", args: "{\"recipe\":\"verify\"}" })
+    assert handle_json(std.bytes.of_str(input)) == "{\"kind\":\"recipe\"}"
+    assert call([], "run_recipe", "{\"recipe\":\"deploy\"}")?.code == "unknown_recipe"
+    assert call([], "shell", "{}")?.code == "unknown_tool"
+}
+
+test "tool args are strict" {
+    let bad = [
+        ("list", ""), ("list", "[]"), ("list", "null"), ("list", "{\"x\":1}"), ("list", "{} {}"),
+        ("read", "{}"), ("read", "{\"path\":1}"), ("read", "{\"path\":null}"),
+        ("read", "{\"path\":\"README.md\",\"x\":1}"),
+        ("read", "{\"path\":\"README.md\",\"path\":\"README.md\"}"),
+        ("read", "{\"path\":\"README.md\",\"p\\u0061th\":\"src/b.ts\"}"),
+        ("search", "{\"query\":\"a\",\"path\":\"b\"}"),
+        ("apply_patch", "{\"path\":\"src/b.ts\",\"before\":\"a\"}"),
+        ("apply_patch", "{\"path\":\"src/b.ts\",\"expected\":\"abc\",\"before\":\"two\",\"after\":\"b\"}"),
+        ("write_file", "{\"path\":\"src/b.ts\"}"),
+        ("write_file", "{\"path\":\"src/b.ts\",\"text\":\"\",\"expected\":\"abc\"}"),
+        ("write_file", "{\"path\":\"src/b.ts\",\"text\":\"\",\"mode\":1}"),
+        ("delete_file", "{}"),
+        ("delete_file", "{\"path\":\"src/b.ts\",\"expected\":\"abc\"}"),
+        ("delete_file", "{\"path\":\"src/b.ts\",\"recursive\":true}"),
+        ("glob", "{}"), ("glob", "{\"pattern\":\"\"}"), ("glob", "{\"pattern\":\"/src\"}"),
+        ("glob", "{\"pattern\":\"../*\"}"), ("glob", "{\"pattern\":\"*\",\"path\":\"src\"}"),
+        ("read", "{\"path\":\"src/b.ts\",\"startLine\":\"1\"}"),
+        ("read", "{\"path\":\"src/b.ts\",\"startLine\":-1}"),
+        ("read", "{\"path\":\"src/b.ts\",\"startLine\":0}"),
+        ("read", "{\"path\":\"src/b.ts\",\"endLine\":0}"),
+        ("read", "{\"path\":\"src/b.ts\",\"startLine\":3,\"endLine\":2}"),
+        ("read", "{\"path\":\"src/b.ts\",\"startLine\":4}"),
+        ("run_recipe", "{\"recipe\":\"verify\",\"args\":[]}"),
+    ]
+    for case in bad {
+        let got = call(workspace(), case.0, case.1)?
+        assert got.kind == "reject"
+        assert got.code == "invalid_arguments"
+    }
+}
+
+test "the request envelope is strict" {
+    let bad = [
+        "", "null", "[]", "{", "{}", "{\"files\":[],\"name\":\"list\"}",
+        "{\"files\":[],\"name\":\"list\",\"args\":{}}",
+        "{\"files\":[],\"name\":\"list\",\"args\":\"{}\",\"x\":1}",
+        "{\"files\":[],\"name\":\"list\",\"name\":\"read\",\"args\":\"{}\"}",
+        "{\"files\":[],\"name\":\"list\",\"args\":\"{}\"} {}",
+        "{\"files\":[{\"path\":\"a\",\"text\":\"\",\"digest\":\"\"}],\"name\":\"list\",\"args\":\"{}\"}",
+        "{\"files\":[{\"path\":\"a\",\"text\":\"\",\"digest\":\"\",\"writable\":1}],\"name\":\"list\",\"args\":\"{}\"}",
+    ]
+    for input in bad {
+        assert raw(input)?.kind == "reject"
+        assert raw(input)?.code == "invalid_input"
+    }
+    let not_utf8: Vec<u8> = [0xff, 0xfe]
+    assert handle_json(not_utf8).contains("invalid_input")
+}
+
+test "unsafe paths are refused" {
+    for path in ["", "/a", "a/", "a//b", ".", "..", "a/../b", "./a", "a\\b", "C:/a", "a\nb", "a\0b", repeat("p", MAX_PATH_BYTES + 1)] {
+        assert !is_safe_path(path)
+        assert call([file(path, "", true)], "list", "{}")?.code == "invalid_path"
+    }
+    for path in ["a", ".env", "a/..b", "a b/ü.ts", "app/[id]/page.tsx", repeat("p", MAX_PATH_BYTES)] { assert is_safe_path(path) }
+}
+
+test "a bad snapshot is refused before any tool runs" {
+    let twice = call([file("a", "1", true), file("b", "", true), file("a", "2", true)], "run_recipe", "{\"recipe\":\"verify\"}")?
+    assert twice.code == "duplicate_path"
+    let short = File { path: "a", text: "", digest: "abc", writable: true }
+    assert call([move short], "list", "{}")?.code == "invalid_digest"
+}
+
+test "size limits" {
+    let many: Vec<File> = []
+    for i in 0..MAX_FILES { many.push(file("f$i", "", true)) }
+    assert call(many.clone(), "list", "{}")?.kind == "result"
+    many.push(file("last", "", true))
+    assert call(move many, "list", "{}")?.code == "limit_exceeded"
+
+    let full = repeat("x", MAX_FILE_BYTES)
+    assert call([file("a", full, true)], "read", "{\"path\":\"a\"}")?.kind == "result"
+    assert call([file("a", "${full}x", true)], "list", "{}")?.code == "limit_exceeded"
+    let whole: Vec<File> = []
+    for i in 0..16 { whole.push(file("f$i", full, true)) }
+    assert call(whole.clone(), "list", "{}")?.kind == "result"
+    whole.push(file("g", "x", true))
+    assert call(move whole, "list", "{}")?.code == "limit_exceeded"
+
+    let grown = "${repeat("x", MAX_FILE_BYTES - 1)}y"
+    assert patch(grown, "y", "zz")?.code == "limit_exceeded"
+    assert call([], "list", repeat(" ", MAX_ARGS_BYTES + 1))?.code == "limit_exceeded"
+    let escaped = repeat("\x01", MAX_FILE_BYTES)
+    assert call([file("a", escaped, true)], "read", "{\"path\":\"a\"}")?.code == "limit_exceeded"
+}
+
+test "exec validates command basename and arguments" {
+    let ok = call([file("a", "1", true)], "exec", "{\"cmd\":\"node\",\"args\":[\"-e\",\"1+1\"]}")?
+    assert ok.kind == "exec"
+    assert call([], "exec", "{\"cmd\":\"/bin/sh\",\"args\":[]}")?.code == "invalid_arguments"
+    assert call([], "exec", "{\"cmd\":\"..\",\"args\":[]}")?.code == "invalid_arguments"
+    assert call([], "exec", "{\"cmd\":\"node\",\"args\":[\"a\\u0000b\"]}")?.code == "invalid_arguments"
+}
+
+fn lines_of(text: str, range: str) -> ReadRangeOutput fails { std.json.Bad } {
+    let got = call([file("f", text, true)], "read", "{\"path\":\"f\",$range}")?
+    assert got.kind == "result"
+    std.json.decode<ReadRangeOutput>(got.output)?
+}
+
+test "read returns exact line ranges" {
+    let got = call(workspace(), "read", "{\"path\":\"src/b.ts\",\"startLine\":2,\"endLine\":2}")?
+    assert got.output == "{\"text\":\"two\\n\",\"digest\":\"${digest("a")}\",\"startLine\":2,\"endLine\":2,\"totalLines\":3}"
+    let tail = lines_of("a\nb\nc", "\"startLine\":2")?
+    assert tail.text == "b\nc"
+    assert tail.end_line == 3
+    let head = lines_of("a\nb\nc", "\"endLine\":2")?
+    assert head.text == "a\nb\n"
+    assert head.start_line == 1
+    let past = lines_of("a\r\n\né\n", "\"startLine\":1,\"endLine\":999")?
+    assert past.text == "a\r\n\né\n"
+    assert past.end_line == 3
+    assert past.total_lines == 3
+    let empty = lines_of("", "\"startLine\":1")?
+    assert empty.text == ""
+    assert empty.end_line == 0
+    assert empty.total_lines == 0
+    let missing = call(workspace(), "read", "{\"path\":\"src/b.ts\",\"startLine\":9}")?
+    assert missing.message.contains("the file has 3 lines")
+}
+
+fn globbed(pattern: str) -> str fails { std.json.Bad } {
+    let names = ["src/lib/c.ts", "b.ts", "a.ts", "src/a.ts", "src/a.tsx", "app/[id]/page.tsx", "é.md"]
+    let files: Vec<File> = []
+    for name in names { files.push(file(name, "", true)) }
+    let got = call(move files, "glob", std.json.encode(GlobArgs { pattern: pattern.clone() }))?
+    assert got.kind == "result"
+    let paths: Vec<str> = []
+    for entry in std.json.decode<ListOutput>(got.output)?.files { paths.push(entry.path.clone()) }
+    std.text.join(paths, " ")
+}
+
+test "glob matches whole paths in order" {
+    assert globbed("*.ts")? == "a.ts b.ts"
+    assert globbed("**/*.ts")? == "a.ts b.ts src/a.ts src/lib/c.ts"
+    assert globbed("src/**")? == "src/a.ts src/a.tsx src/lib/c.ts"
+    assert globbed("src/**/c.ts")? == "src/lib/c.ts"
+    assert globbed("**/lib/**/*.ts")? == "src/lib/c.ts"
+    assert globbed("src/*")? == "src/a.ts src/a.tsx"
+    assert globbed("?.md")? == "é.md"
+    assert globbed("??.md")? == ""
+    assert globbed("*?.md")? == "é.md"
+    assert globbed("*??.md")? == ""
+    assert globbed("src/a.ts?")? == "src/a.tsx"
+    assert globbed("app/[id]/*")? == "app/[id]/page.tsx"
+    assert globbed("**")? == "a.ts app/[id]/page.tsx b.ts src/a.ts src/a.tsx src/lib/c.ts é.md"
+    assert globbed("src")? == ""
+    let got = call(workspace(), "glob", "{\"pattern\":\"src/*.ts\"}")?
+    assert got.output == "{\"files\":[{\"path\":\"src/b.ts\",\"digest\":\"${digest("a")}\",\"bytes\":18,\"writable\":true}]}"
+    assert call(workspace(), "glob", "{\"pattern\":\"${repeat("a", MAX_QUERY_BYTES + 1)}\"}")?.code == "invalid_arguments"
+}
+
+test "a patch without expected skips the digest check" {
+    let edit = "\"before\":\"one\",\"after\":\"1\""
+    let omitted = call(workspace(), "apply_patch", "{\"path\":\"src/b.ts\",$edit}")?
+    assert omitted.kind == "edit"
+    assert omitted.text == "1\ntwo\nthree two\n"
+    assert call(workspace(), "apply_patch", "{\"path\":\"src/b.ts\",\"expected\":\"\",$edit}")?.kind == "edit"
+    assert call(workspace(), "apply_patch", "{\"path\":\"README.md\",$edit}")?.code == "not_writable"
+}
+
+test "a stale digest names the current one for every edit" {
+    let stale = "\"path\":\"src/b.ts\",\"expected\":\"${digest("b")}\""
+    let calls = [("apply_patch", "{$stale,\"before\":\"one\",\"after\":\"1\"}"), ("write_file", "{$stale,\"text\":\"\"}"), ("delete_file", "{$stale}")]
+    for case in calls {
+        let got = call(workspace(), case.0, case.1)?
+        assert got.code == "digest_mismatch"
+        assert got.message == "file changed since it was read; current digest is ${digest("a")}"
+    }
+}
+
+test "a patch that does not match shows the closest lines" {
+    let text = "import a\n\nfunction hour() {\n  return 360\n}\n\nfunction day() {\n  return 24\n}\n"
+    let got = patch(text, "function day() {\n    return 24\n}", "x")?
+    assert got.code == "no_match"
+    assert got.message == "before does not occur in the file; current digest is ${digest("a")}; closest lines:\n7: function day() {\n8:   return 24\n9: }"
+    let first = patch("a\nb\nc\nd\ne\nf\n", "zz", "x")?
+    assert first.message.ends_with("closest lines:\n1: a\n2: b\n3: c\n4: d\n5: e")
+    assert patch("", "zz", "x")?.message.ends_with("the file is empty")
+    let long = patch(repeat("é", 5000), "zz", "x")?
+    assert long.code == "no_match"
+    assert long.message.len() < 400
+}
+
+test "write_file replaces a writable file" {
+    let got = call(workspace(), "write_file", "{\"path\":\"src/b.ts\",\"text\":\"né\\n\"}")?
+    assert got.kind == "edit"
+    assert got.path == "src/b.ts"
+    assert got.text == "né\n"
+    assert call(workspace(), "write_file", "{\"path\":\"src/b.ts\",\"text\":\"\",\"expected\":\"${digest("a")}\"}")?.kind == "edit"
+    assert call(workspace(), "write_file", "{\"path\":\"README.md\",\"text\":\"\"}")?.code == "not_writable"
+}
+
+test "write_file proposes a new file at a safe path" {
+    let got = call(workspace(), "write_file", "{\"path\":\"src/new/c.ts\",\"text\":\"x\"}")?
+    assert got.kind == "edit"
+    assert got.path == "src/new/c.ts"
+    assert call([], "write_file", "{\"path\":\"a\",\"text\":\"\"}")?.kind == "edit"
+    assert call(workspace(), "write_file", "{\"path\":\"c\",\"text\":\"\",\"expected\":\"${digest("a")}\"}")?.code == "not_found"
+    for path in ["../c", "/c", "src/", "src", "README.md/c"] {
+        assert call(workspace(), "write_file", "{\"path\":\"$path\",\"text\":\"\"}")?.code == "invalid_path"
+    }
+}
+
+test "write_file keeps the workspace limits" {
+    let args = "{\"path\":\"new\",\"text\":\"x\"}"
+    let many: Vec<File> = []
+    for i in 0..MAX_FILES - 1 { many.push(file("f$i", "", true)) }
+    assert call(many.clone(), "write_file", args)?.kind == "edit"
+    many.push(file("last", "", true))
+    assert call(many.clone(), "write_file", args)?.code == "limit_exceeded"
+    assert call(move many, "write_file", "{\"path\":\"last\",\"text\":\"x\"}")?.kind == "edit"
+
+    let whole: Vec<File> = []
+    for i in 0..16 { whole.push(file("f$i", repeat("x", MAX_FILE_BYTES), true)) }
+    assert call(whole.clone(), "write_file", args)?.code == "limit_exceeded"
+    assert call(move whole, "write_file", "{\"path\":\"f1\",\"text\":\"x\"}")?.kind == "edit"
+}
+
+test "delete_file needs a writable file" {
+    let input = std.json.encode(Request { files: workspace(), name: "delete_file", args: "{\"path\":\"src/b.ts\"}" })
+    assert handle_json(std.bytes.of_str(input)) == "{\"kind\":\"delete\",\"path\":\"src/b.ts\"}"
+    assert call(workspace(), "delete_file", "{\"path\":\"src/b.ts\",\"expected\":\"${digest("a")}\"}")?.kind == "delete"
+    assert call(workspace(), "delete_file", "{\"path\":\"README.md\"}")?.code == "not_writable"
+    assert call(workspace(), "delete_file", "{\"path\":\"nope\"}")?.code == "not_found"
+    assert call(workspace(), "delete_file", "{\"path\":\"src\"}")?.code == "not_found"
+    assert call(workspace(), "delete_file", "{\"path\":\"../x\"}")?.code == "invalid_path"
+}
+
+test "the cli writes one json line" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"files\":[],\"name\":\"list\",\"args\":\"{}\"}")
+        main()?
+        assert std.sys.Stdio.Capture.stdout_text()? == "{\"kind\":\"result\",\"output\":\"{\\\"files\\\":[]}\"}\n"
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "cloud_agent.core"
+    version: "0.1.0"
+    entry: "cloud_agent.core.main"
+    toolchain: "0.0.25"
+    caps: [.Stdio]
+}

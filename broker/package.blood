@@ -1,0 +1,7 @@
+Package {
+    name: "broker"
+    version: "0.1.0"
+    entry: "broker.main"
+    toolchain: "0.0.25"
+    caps: [.Stdio]
+}

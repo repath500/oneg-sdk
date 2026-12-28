@@ -1,0 +1,119 @@
+/// The JSON the host sends and receives. See README.md for the field rules.
+namespace harness
+
+pub const PROTOCOL: u64 = 1
+/// Big enough for a full history of ordinary results, small enough to bound one replay.
+pub const MAX_INPUT_BYTES: u64 = 67108864
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct WireRequest {
+    @std.Json(rename: "maxCalls") pub max_calls: u64
+    pub facts: Vec<WireFact>
+    @std.Json(rename: "externalTools") pub external_tools: Vec<str> = []
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct WireFact {
+    pub kind: str
+    @std.Json(rename: "callId") pub call_id: str
+    pub name: str
+    pub args: str
+}
+
+@derive(std.Json, Eq)
+pub struct WireCommand {
+    pub kind: str
+    @std.Json(rename: "callId") pub call_id: str = ""
+    pub name: str = ""
+    pub args: str = ""
+    pub reason: str = ""
+    /// Machine-readable stop cause, empty unless `kind` is `stop`.
+    pub code: str = ""
+    @std.Json(rename: "unresolvedCallId") pub unresolved_call_id: str = ""
+    @std.Json(rename: "modelCalls") pub model_calls: u64 = 0
+    pub protocol: u64 = 1
+}
+
+pub fn StopCode.wire_name(code: StopCode) -> str {
+    match code {
+        .Cancelled => "cancelled",
+        .BudgetExhausted => "budget_exhausted",
+        .RepeatedCall => "repeated_call",
+        .InvalidInput => "invalid_input",
+        .MalformedHistory => "malformed_history",
+        .UnknownTool => "unknown_tool",
+        .InvalidArguments => "invalid_arguments",
+        .LimitExceeded => "limit_exceeded",
+    }
+}
+
+/// Replays one request and returns one command as JSON. Bad input becomes a `stop`.
+pub fn replay_json(input: [u8]) -> str {
+    let .Ok(request) = try std.json.decode_bytes<WireRequest>(input) else {
+        return refuse("input is not a valid {maxCalls, facts} object")
+    }
+    std.json.encode(to_wire(replay(move request)))
+}
+
+pub fn refuse(move reason: str) -> str {
+    let code = StopCode.InvalidInput
+    std.json.encode(WireCommand { kind: "stop", code: code.wire_name(), reason: move reason, protocol: PROTOCOL })
+}
+
+pub fn replay(move request: WireRequest) -> Engine {
+    let WireRequest { max_calls, facts, external_tools } = move request
+    let engine = Engine.new(max_calls)
+    if !external_tools.is_empty() { engine.allow_external_tools(move external_tools) }
+    for fact in move facts { apply_wire(mut engine, move fact) }
+    engine
+}
+
+pub fn apply_wire(mut e: Engine, move fact: WireFact) {
+    let WireFact { kind, call_id, name, args } = move fact
+    match kind {
+        "call" => e.apply(.Call { call: Call { id: move call_id, name: move name, args: move args } }),
+        "next_call" => e.apply(.NextCall { call: Call { id: move call_id, name: move name, args: move args } }),
+        "model_error" => {
+            if call_id.len() > 0 || name.len() > 0 {
+                e.halt(.MalformedHistory, "model_error must have empty callId and name")
+            } else {
+                e.apply(.ModelError { reason: move args })
+            }
+        }
+        "result" => e.apply(.Result { result: ToolResult { id: move call_id, name: move name, content: move args } }),
+        "done" => {
+            if call_id.len() > 0 || name.len() > 0 {
+                e.halt(.MalformedHistory, "done must have empty callId and name")
+            } else {
+                e.apply(.Done { summary: move args })
+            }
+        }
+        // A cancel is never refused over its other fields.
+        "cancel" => e.apply(.Cancel),
+        _ => e.halt(.MalformedHistory, "unknown fact kind"),
+    }
+}
+
+pub fn to_wire(e: Engine) -> WireCommand {
+    let base = WireCommand { kind: "model", model_calls: e.model_calls(), protocol: PROTOCOL }
+    match e.next() {
+        .Model => base,
+        .Tool { call } => WireCommand {
+            kind: "tool",
+            call_id: call.id.clone(),
+            name: call.name.clone(),
+            args: call.args.clone(),
+            ..base
+        },
+        .Finish { summary } => WireCommand { kind: "finish", args: summary.clone(), reason: "model reported done", ..base },
+        .Stop { stop } => WireCommand {
+            kind: "stop",
+            reason: stop.reason.clone(),
+            code: stop.code.wire_name(),
+            unresolved_call_id: e.unresolved_call() ?? "",
+            ..base
+        },
+    }
+}

@@ -1,0 +1,108 @@
+namespace cloud_agent.core
+
+const FRAME_MAGIC: u8 = 0x1eu8
+
+fn read_exact(mut buf: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let target = buf.len() + count
+    while buf.len() < target {
+        let n = std.sys.Stdio.read_in_max(mut buf, target - buf.len())?
+        if n == 0u64 { return false }
+    }
+    true
+}
+
+fn decode_u32_le(b: [u8]) -> u64 {
+    b[0].to_u64() | (b[1].to_u64() << 8u64) | (b[2].to_u64() << 16u64) | (b[3].to_u64() << 24u64)
+}
+
+fn write_frame(output: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let frame = std.bytes.Bytes.with_capacity(output.len() + 4u64)
+    frame.push_u32_le(output.len().to_u32())
+    frame.push_str(output)
+    std.sys.Stdio.write_out(frame.view_of())?
+}
+
+fn serve() -> u8 needs { std.sys.Stdio } {
+    let hdr = std.bytes.Bytes.with_capacity(4u64)
+    let payload = std.bytes.Bytes.with_capacity(4096u64)
+    let tag = std.bytes.Bytes.with_capacity(1u64)
+    let res = try {
+        loop {
+            hdr.clear()
+            if !read_exact(mut hdr, 4u64)? { break }
+            let len = decode_u32_le(hdr.view_of())
+            if len > MAX_INPUT_BYTES {
+                write_frame(encode_resolution(input_too_large_resolution()))?
+                break
+            }
+            payload.clear()
+            if !read_exact(mut payload, len)? { break }
+            write_frame(handle_json_bytes(payload.view_of()))?
+            tag.clear()
+            let n = std.sys.Stdio.read_in_max(mut tag, 1u64)?
+            if n == 0u64 || tag.view_of()[0] != FRAME_MAGIC { break }
+        }
+    }
+    match res {
+        .Ok(_) => 0u8,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cloud_agent.core: stdio error")
+            1u8
+        }
+    }
+}
+
+pub fn run_cli() -> u8 needs { std.sys.Stdio } {
+    let first = std.bytes.Bytes.with_capacity(1u64)
+    let first_res = try std.sys.Stdio.read_in_max(mut first, 1u64)
+    let got = match first_res {
+        .Ok(n) => n,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cloud_agent.core: failed to read stdin")
+            return 1u8
+        }
+    }
+    if got > 0u64 && first.view_of()[0] == FRAME_MAGIC {
+        return serve()
+    }
+    let out_json = if got == 0u64 {
+        handle_json_bytes(first.view_of())
+    } else {
+        let read_res = try std.sys.Stdio.read_all_bytes(MAX_INPUT_BYTES - 1u64)
+        match read_res {
+            .Ok(bytes) => {
+                let all = std.bytes.Bytes.with_capacity(bytes.len() + 1u64)
+                all.push_bytes(first.view_of())
+                all.push_bytes(bytes.view_of())
+                handle_json_bytes(all.view_of())
+            }
+            .Err(err) => {
+                if err.kind == .Invalid {
+                    encode_resolution(input_too_large_resolution())
+                } else {
+                    std.sys.Stdio.eprintln("cloud_agent.core: failed to read stdin")
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let line = std.bytes.Bytes.with_capacity(out_json.len() + 1)
+    line.push_str(out_json)
+    line.push_byte(10u8)
+
+    let write_res = try std.sys.Stdio.write_out(line.view_of())
+    match write_res {
+        .Ok(_) => 0u8,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("cloud_agent.core: failed to write stdout")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli()
+    }
+}

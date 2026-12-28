@@ -1,0 +1,495 @@
+{
+ "date": "2026-12-28T16:25:51.726Z",
+ "model": "tencent/hy4.1-flash",
+ "upstream": "tencent",
+ "price": {
+  "input": 0.07,
+  "output": 0.281
+ },
+ "node": "v22.23.2",
+ "trials": [
+  {
+   "engine": "rivet",
+   "fixture": "csv",
+   "repetition": 1,
+   "passed": true,
+   "setupMs": 1761,
+   "agentMs": 43146,
+   "totalMs": 53456,
+   "calls": 8,
+   "input": 82826,
+   "output": 5308,
+   "tools": [
+    "glob",
+    "bash",
+    "read",
+    "read",
+    "edit",
+    "bash",
+    "edit",
+    "bash",
+    "read"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.007289
+  },
+  {
+   "engine": "libfx",
+   "fixture": "csv",
+   "repetition": 1,
+   "passed": false,
+   "totalMs": 66287,
+   "agentMs": 63295,
+   "calls": 8,
+   "usage": {
+    "inputTokens": 36492,
+    "outputTokens": 8515,
+    "cacheReadTokens": 26112,
+    "reasoningTokens": 7579
+   },
+   "input": 36492,
+   "output": 8515,
+   "costUSD": 0.004947
+  },
+  {
+   "engine": "blood",
+   "fixture": "csv",
+   "repetition": 1,
+   "passed": true,
+   "totalMs": 122673,
+   "agentMs": 119264,
+   "calls": 15,
+   "input": 34081,
+   "output": 17196,
+   "costUSD": 0.007218
+  },
+  {
+   "engine": "libfx",
+   "fixture": "csv",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 24067,
+   "agentMs": 21669,
+   "calls": 7,
+   "usage": {
+    "inputTokens": 12213,
+    "outputTokens": 2190,
+    "cacheReadTokens": 9344,
+    "reasoningTokens": 1663
+   },
+   "input": 12213,
+   "output": 2190,
+   "costUSD": 0.00147
+  },
+  {
+   "engine": "rivet",
+   "fixture": "csv",
+   "repetition": 2,
+   "passed": true,
+   "setupMs": 2050,
+   "agentMs": 43284,
+   "totalMs": 46370,
+   "calls": 7,
+   "input": 72305,
+   "output": 5709,
+   "tools": [
+    "glob",
+    "bash",
+    "read",
+    "read",
+    "edit",
+    "bash",
+    "bash",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.006666
+  },
+  {
+   "engine": "blood",
+   "fixture": "csv",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 66497,
+   "agentMs": 63126,
+   "calls": 11,
+   "input": 23782,
+   "output": 9142,
+   "costUSD": 0.004234
+  },
+  {
+   "engine": "libfx",
+   "fixture": "csv",
+   "repetition": 3,
+   "passed": false,
+   "totalMs": 50801,
+   "agentMs": 48260,
+   "calls": 7,
+   "usage": {
+    "inputTokens": 25928,
+    "outputTokens": 6400,
+    "cacheReadTokens": 18816,
+    "reasoningTokens": 5740
+   },
+   "input": 25928,
+   "output": 6400,
+   "costUSD": 0.003613
+  },
+  {
+   "engine": "rivet",
+   "fixture": "csv",
+   "repetition": 3,
+   "passed": true,
+   "setupMs": 1599,
+   "agentMs": 44437,
+   "totalMs": 47576,
+   "calls": 8,
+   "input": 74673,
+   "output": 5196,
+   "tools": [
+    "glob",
+    "read",
+    "bash",
+    "read",
+    "edit",
+    "bash",
+    "read"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.006687
+  },
+  {
+   "engine": "blood",
+   "fixture": "csv",
+   "repetition": 3,
+   "passed": false,
+   "totalMs": 99002,
+   "agentMs": 95592,
+   "calls": 11,
+   "input": 23271,
+   "output": 13790,
+   "note": "verification_failed verified",
+   "costUSD": 0.005504
+  },
+  {
+   "engine": "libfx",
+   "fixture": "pages",
+   "repetition": 1,
+   "passed": true,
+   "totalMs": 34303,
+   "agentMs": 16455,
+   "calls": 6,
+   "usage": {
+    "inputTokens": 7778,
+    "outputTokens": 1352,
+    "cacheReadTokens": 5632,
+    "reasoningTokens": 754
+   },
+   "input": 7778,
+   "output": 1352,
+   "costUSD": 0.000924
+  },
+  {
+   "engine": "blood",
+   "fixture": "pages",
+   "repetition": 1,
+   "passed": true,
+   "totalMs": 35775,
+   "agentMs": 15299,
+   "calls": 6,
+   "input": 6479,
+   "output": 1291,
+   "costUSD": 0.000816
+  },
+  {
+   "engine": "rivet",
+   "fixture": "pages",
+   "repetition": 1,
+   "passed": true,
+   "setupMs": 1724,
+   "agentMs": 24213,
+   "totalMs": 40148,
+   "calls": 6,
+   "input": 48835,
+   "output": 1628,
+   "tools": [
+    "bash",
+    "read",
+    "read",
+    "edit",
+    "bash",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.003876
+  },
+  {
+   "engine": "blood",
+   "fixture": "pages",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 22341,
+   "agentMs": 18354,
+   "calls": 6,
+   "input": 6479,
+   "output": 1437,
+   "costUSD": 0.000857
+  },
+  {
+   "engine": "libfx",
+   "fixture": "pages",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 23939,
+   "agentMs": 21370,
+   "calls": 7,
+   "usage": {
+    "inputTokens": 10039,
+    "outputTokens": 1338,
+    "cacheReadTokens": 7168,
+    "reasoningTokens": 816
+   },
+   "input": 10039,
+   "output": 1338,
+   "costUSD": 0.001079
+  },
+  {
+   "engine": "rivet",
+   "fixture": "pages",
+   "repetition": 2,
+   "passed": true,
+   "setupMs": 1822,
+   "agentMs": 22729,
+   "totalMs": 26505,
+   "calls": 6,
+   "input": 49121,
+   "output": 1796,
+   "tools": [
+    "bash",
+    "read",
+    "read",
+    "edit",
+    "bash",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.003943
+  },
+  {
+   "engine": "blood",
+   "fixture": "pages",
+   "repetition": 3,
+   "passed": true,
+   "totalMs": 25749,
+   "agentMs": 22437,
+   "calls": 6,
+   "input": 6479,
+   "output": 1211,
+   "costUSD": 0.000794
+  },
+  {
+   "engine": "rivet",
+   "fixture": "pages",
+   "repetition": 3,
+   "passed": true,
+   "setupMs": 1995,
+   "agentMs": 20805,
+   "totalMs": 24255,
+   "calls": 5,
+   "input": 39318,
+   "output": 1336,
+   "tools": [
+    "bash",
+    "read",
+    "read",
+    "edit",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.003128
+  },
+  {
+   "engine": "libfx",
+   "fixture": "pages",
+   "repetition": 3,
+   "passed": true,
+   "totalMs": 31059,
+   "agentMs": 28681,
+   "calls": 7,
+   "usage": {
+    "inputTokens": 10137,
+    "outputTokens": 1440,
+    "cacheReadTokens": 7424,
+    "reasoningTokens": 891
+   },
+   "input": 10137,
+   "output": 1440,
+   "costUSD": 0.001114
+  },
+  {
+   "engine": "libfx",
+   "fixture": "index",
+   "repetition": 1,
+   "passed": true,
+   "totalMs": 42365,
+   "agentMs": 26522,
+   "calls": 8,
+   "usage": {
+    "inputTokens": 15336,
+    "outputTokens": 2313,
+    "cacheReadTokens": 11904,
+    "reasoningTokens": 1386
+   },
+   "input": 15336,
+   "output": 2313,
+   "costUSD": 0.001723
+  },
+  {
+   "engine": "blood",
+   "fixture": "index",
+   "repetition": 1,
+   "passed": true,
+   "totalMs": 44942,
+   "agentMs": 25915,
+   "calls": 7,
+   "input": 9017,
+   "output": 2492,
+   "costUSD": 0.001331
+  },
+  {
+   "engine": "rivet",
+   "fixture": "index",
+   "repetition": 1,
+   "passed": true,
+   "setupMs": 1790,
+   "agentMs": 22487,
+   "totalMs": 42150,
+   "calls": 5,
+   "input": 40294,
+   "output": 1564,
+   "tools": [
+    "bash",
+    "read",
+    "read",
+    "read",
+    "edit",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.00326
+  },
+  {
+   "engine": "blood",
+   "fixture": "index",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 27884,
+   "agentMs": 23486,
+   "calls": 8,
+   "input": 10824,
+   "output": 1787,
+   "costUSD": 0.00126
+  },
+  {
+   "engine": "libfx",
+   "fixture": "index",
+   "repetition": 2,
+   "passed": true,
+   "totalMs": 30337,
+   "agentMs": 27123,
+   "calls": 8,
+   "usage": {
+    "inputTokens": 15576,
+    "outputTokens": 2240,
+    "cacheReadTokens": 12096,
+    "reasoningTokens": 1417
+   },
+   "input": 15576,
+   "output": 2240,
+   "costUSD": 0.00172
+  },
+  {
+   "engine": "rivet",
+   "fixture": "index",
+   "repetition": 2,
+   "passed": true,
+   "setupMs": 1679,
+   "agentMs": 28469,
+   "totalMs": 31560,
+   "calls": 6,
+   "input": 51960,
+   "output": 2738,
+   "tools": [
+    "bash",
+    "read",
+    "read",
+    "read",
+    "edit",
+    "bash",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.004407
+  },
+  {
+   "engine": "libfx",
+   "fixture": "index",
+   "repetition": 3,
+   "passed": true,
+   "totalMs": 21040,
+   "agentMs": 18482,
+   "calls": 7,
+   "usage": {
+    "inputTokens": 11148,
+    "outputTokens": 1975,
+    "cacheReadTokens": 8832,
+    "reasoningTokens": 1239
+   },
+   "input": 11148,
+   "output": 1975,
+   "costUSD": 0.001335
+  },
+  {
+   "engine": "rivet",
+   "fixture": "index",
+   "repetition": 3,
+   "passed": true,
+   "setupMs": 1862,
+   "agentMs": 21977,
+   "totalMs": 25349,
+   "calls": 5,
+   "input": 40883,
+   "output": 1778,
+   "tools": [
+    "bash",
+    "glob",
+    "read",
+    "read",
+    "read",
+    "edit",
+    "bash"
+   ],
+   "reported": "tencent/hy4.1-flash",
+   "costUSD": 0.003361
+  },
+  {
+   "engine": "blood",
+   "fixture": "index",
+   "repetition": 3,
+   "passed": true,
+   "totalMs": 36820,
+   "agentMs": 32982,
+   "calls": 7,
+   "input": 8366,
+   "output": 3542,
+   "costUSD": 0.001581
+  }
+ ],
+ "note": "Three processes ran in parallel, one per fixture. A one-task pilot is excluded.",
+ "versions": {
+  "sandboxAgentClient": "0.5.9",
+  "sandboxAgentServer": "0.5.0-rc.2",
+  "libfx": "0.0.21",
+  "vercelSandbox": "5.4.1"
+ }
+}

@@ -1,0 +1,435 @@
+namespace harness
+
+fn call(id: str, name: str, args: str) -> Fact {
+    .Call { call: Call { id: id.clone(), name: name.clone(), args: args.clone() } }
+}
+
+fn result(id: str, name: str, content: str) -> Fact {
+    .Result { result: ToolResult { id: id.clone(), name: name.clone(), content: content.clone() } }
+}
+
+fn run(max_calls: u64, move facts: Vec<Fact>) -> Engine {
+    let e = Engine.new(max_calls)
+    for f in move facts { e.apply(move f) }
+    e
+}
+
+fn stop_code(e: Engine) -> Option<StopCode> {
+    if e.next() is .Stop { stop } { return .Some(stop.code) }
+    .None
+}
+
+fn completed(mut e: Engine, id: str, name: str, args: str, content: str) {
+    e.apply(call(id, name, args))
+    e.apply(result(id, name, content))
+}
+
+fn wire(input: str) -> WireCommand fails { std.json.Bad } {
+    std.json.decode<WireCommand>(replay_json(std.bytes.of_str(input)))?
+}
+
+fn one_call(args: str) -> Engine {
+    let e = Engine.new(24)
+    e.apply(call("c1", "read", args))
+    e
+}
+
+test "an empty history asks the model" {
+    assert Engine.new(24).next() == Command.Model
+}
+
+test "read, edit, test and finish, checking every step" {
+    let e = Engine.new(24)
+    let steps = [("read", "{\"path\":\"a\"}"), ("list", "{}"), ("search", "{\"q\":\"x\"}"), ("apply_patch", "{\"patch\":\"p\"}"), ("run_recipe", "{\"id\":\"test\"}")]
+    let n: u64 = 0
+    for step in steps {
+        n += 1
+        let id = "c$n"
+        e.apply(call(id, step.0, step.1))
+        assert e.next() == Command.Tool { call: Call { id: id.clone(), name: step.0.clone(), args: step.1.clone() } }
+        assert e.next() == e.next()
+        assert e.unresolved_call() == Option.Some(id.clone())
+        e.apply(result(id, step.0, "ok"))
+        assert e.next() == Command.Model
+        assert e.model_calls() == n
+    }
+    e.apply(.Done { summary: "fixed" })
+    assert e.next() == Command.Finish { summary: "fixed" }
+}
+
+test "cancel wins at every open point and keeps the unresolved call" {
+    assert stop_code(run(24, [.Cancel])) == Option.Some(StopCode.Cancelled)
+    let open = run(24, [call("c1", "apply_patch", "{}"), .Cancel])
+    assert stop_code(open) == Option.Some(StopCode.Cancelled)
+    assert open.unresolved_call() == Option.Some("c1")
+    assert stop_code(run(0, [.Cancel])) == Option.Some(StopCode.Cancelled)
+}
+
+test "malformed histories stop" {
+    let bad: Option<StopCode> = .Some(.MalformedHistory)
+    assert stop_code(run(24, [result("c1", "read", "x")])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), call("c2", "read", "{}")])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), .Done { summary: "" }])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), result("c2", "read", "x")])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), result("c1", "list", "x")])) == bad
+    assert stop_code(run(24, [.Done { summary: "" }, .Cancel])) == bad
+    assert stop_code(run(24, [.Done { summary: "" }, call("c1", "read", "{}")])) == bad
+}
+
+test "a call id or a result is never accepted twice" {
+    let bad: Option<StopCode> = .Some(.MalformedHistory)
+    let once = run(24, [call("c1", "read", "{}"), result("c1", "read", "x")])
+    once.apply(call("c1", "list", "{}"))
+    assert stop_code(once) == bad
+    let twice = run(24, [call("c1", "read", "{}"), result("c1", "read", "x"), result("c1", "read", "x")])
+    assert stop_code(twice) == bad
+}
+
+test "a mismatched result leaves the call unresolved" {
+    let e = run(24, [call("c1", "apply_patch", "{}"), result("c2", "apply_patch", "x")])
+    assert e.unresolved_call() == Option.Some("c1")
+}
+
+test "the first stop is final" {
+    let e = run(24, [call("c1", "shell", "{}"), .Cancel, call("c2", "read", "{}")])
+    assert stop_code(e) == Option.Some(StopCode.UnknownTool)
+}
+
+test "unknown tools stop" {
+    for name in ["", "shell", "Read", "read ", "finish"] {
+        assert stop_code(run(24, [call("c1", name, "{}")])) == Option.Some(StopCode.UnknownTool)
+    }
+}
+
+test "call ids are bounded visible ascii" {
+    for id in ["", "a b", "a\n", "é"] {
+        assert stop_code(run(24, [call(id, "read", "{}")])) == Option.Some(StopCode.MalformedHistory)
+    }
+    let id = ""
+    for _ in 0..MAX_CALL_ID_BYTES { id.push("x") }
+    assert stop_code(run(24, [call(id, "read", "{}")])) == Option.None
+    id.push("x")
+    assert stop_code(run(24, [call(id, "read", "{}")])) == Option.Some(StopCode.MalformedHistory)
+}
+
+test "args must be one whole object with unique keys" {
+    for args in ["", "{", "{\"path\":\"a", "[]", "null", "{} {}", "{\"a\":1,\"a\":2}", "{\"a\":1,\"\\u0061\":2}", "{\"a\":\"\\ud800\"}"] {
+        assert stop_code(one_call(args)) == Option.Some(StopCode.InvalidArguments)
+    }
+    assert stop_code(one_call(" {\"a\":{\"b\":[1]}} ")) == Option.None
+}
+
+test "args depth is bounded" {
+    let deep = "{\"a\":"
+    for _ in 0..MAX_ARGS_DEPTH { deep.push("[") }
+    for _ in 0..MAX_ARGS_DEPTH { deep.push("]") }
+    deep.push("}")
+    assert stop_code(one_call(deep)) == Option.Some(StopCode.InvalidArguments)
+}
+
+test "the number of args keys is bounded" {
+    let args = "{\"k0\":0"
+    for i in 1..MAX_ARGS_KEYS { args.push(",\"k$i\":0") }
+    assert stop_code(one_call("$args}")) == Option.None
+    assert stop_code(one_call("$args,\"more\":0}")) == Option.Some(StopCode.InvalidArguments)
+}
+
+test "oversized args and results stop" {
+    let big = std.bytes.Bytes.new()
+    for _ in 0..MAX_RESULT_BYTES + 1 { big.push_byte(0x20) }
+    let text = big.to_str()?
+    assert stop_code(one_call(text)) == Option.Some(StopCode.LimitExceeded)
+    let e = run(24, [call("c1", "read", "{}"), result("c1", "read", text)])
+    assert stop_code(e) == Option.Some(StopCode.LimitExceeded)
+    assert e.unresolved_call() == Option.Some("c1")
+}
+
+test "the budget counts model responses" {
+    let e = Engine.new(2)
+    completed(mut e, "c1", "read", "{\"n\":1}", "x")
+    assert e.next() == Command.Model
+    e.apply(call("c2", "read", "{\"n\":2}"))
+    assert e.next() is .Tool { .. }
+    e.apply(result("c2", "read", "x"))
+    assert stop_code(e) == Option.Some(StopCode.BudgetExhausted)
+    e.apply(.Done { summary: "late" })
+    assert stop_code(e) == Option.Some(StopCode.BudgetExhausted)
+}
+
+test "done may use the last allowed response" {
+    assert run(1, [.Done { summary: "s" }]).next() == Command.Finish { summary: "s" }
+    assert stop_code(Engine.new(0)) == Option.Some(StopCode.BudgetExhausted)
+    assert stop_code(Engine.new(MAX_CALLS_CEILING)) == Option.None
+    assert stop_code(Engine.new(MAX_CALLS_CEILING + 1)) == Option.Some(StopCode.InvalidInput)
+}
+
+test "a third identical call with identical results stops" {
+    let e = Engine.new(24)
+    completed(mut e, "c1", "run_recipe", "{}", "fail")
+    completed(mut e, "c2", "run_recipe", "{}", "fail")
+    assert e.next() == Command.Model
+    e.apply(call("c3", "run_recipe", "{}"))
+    assert stop_code(e) == Option.Some(StopCode.RepeatedCall)
+    assert e.unresolved_call() == Option.None
+}
+
+test "changed results or a new patch reset the repeat check" {
+    let changed = Engine.new(24)
+    completed(mut changed, "c1", "run_recipe", "{}", "a")
+    completed(mut changed, "c2", "run_recipe", "{}", "b")
+    changed.apply(call("c3", "run_recipe", "{}"))
+    assert changed.next() is .Tool { .. }
+
+    let patched = Engine.new(24)
+    completed(mut patched, "c1", "run_recipe", "{}", "fail")
+    completed(mut patched, "c2", "run_recipe", "{}", "fail")
+    completed(mut patched, "c3", "apply_patch", "{\"p\":1}", "ok")
+    patched.apply(call("c4", "run_recipe", "{}"))
+    assert patched.next() is .Tool { .. }
+}
+
+test "the same failing patch cannot loop" {
+    let e = Engine.new(24)
+    completed(mut e, "c1", "apply_patch", "{}", "conflict")
+    completed(mut e, "c2", "apply_patch", "{}", "conflict")
+    e.apply(call("c3", "apply_patch", "{}"))
+    assert stop_code(e) == Option.Some(StopCode.RepeatedCall)
+}
+
+test "wire: the documented exchange" {
+    let start = wire("{\"maxCalls\":24,\"facts\":[]}")?
+    assert start.kind == "model"
+    let args = "{\\\"path\\\":\\\"src/é.ts\\\"}"
+    let c = "{\"kind\":\"call\",\"callId\":\"c1\",\"name\":\"read\",\"args\":\"$args\"}"
+    let tool = wire("{\"maxCalls\":24,\"facts\":[$c]}")?
+    assert tool.kind == "tool"
+    assert tool.call_id == "c1"
+    assert tool.name == "read"
+    assert tool.args == "{\"path\":\"src/é.ts\"}"
+    let r = "{\"kind\":\"result\",\"callId\":\"c1\",\"name\":\"read\",\"args\":\"text\"}"
+    assert wire("{\"maxCalls\":24,\"facts\":[$c,$r]}")?.kind == "model"
+    let d = "{\"kind\":\"done\",\"callId\":\"\",\"name\":\"\",\"args\":\"summary\"}"
+    let finish = wire("{\"maxCalls\":24,\"facts\":[$c,$r,$d]}")?
+    assert finish.kind == "finish"
+    assert finish.args == "summary"
+    assert finish.model_calls == 2
+    let x = "{\"kind\":\"cancel\",\"callId\":\"\",\"name\":\"\",\"args\":\"\"}"
+    let stop = wire("{\"maxCalls\":24,\"facts\":[$c,$x]}")?
+    assert stop.kind == "stop"
+    assert stop.code == "cancelled"
+    assert stop.call_id == ""
+    assert stop.unresolved_call_id == "c1"
+}
+
+test "wire: bad requests become an invalid_input stop" {
+    let bad = [
+        "", "[]", "{}", "{\"facts\":[]}", "{\"maxCalls\":24}", "{\"maxCalls\":-1,\"facts\":[]}",
+        "{\"maxCalls\":\"24\",\"facts\":[]}", "{\"maxCalls\":1.5,\"facts\":[]}",
+        "{\"maxCalls\":24,\"maxCalls\":25,\"facts\":[]}", "{\"maxCalls\":24,\"facts\":[],\"x\":1}",
+        "{\"maxCalls\":24,\"facts\":[]} {}", "{\"maxCalls\":24,\"facts\":[{\"kind\":\"cancel\"}]}",
+        "{\"maxCalls\":24,\"facts\":[{\"kind\":\"done\",\"callId\":null,\"name\":\"\",\"args\":\"\"}]}",
+    ]
+    for input in bad {
+        let got = wire(input)?
+        assert got.kind == "stop"
+        assert got.code == "invalid_input"
+    }
+    let not_utf8: Vec<u8> = [0xff, 0xfe]
+    assert replay_json(not_utf8).contains("invalid_input")
+}
+
+test "wire: unknown kinds and a done with an id are malformed" {
+    for fact in ["{\"kind\":\"model\",\"callId\":\"\",\"name\":\"\",\"args\":\"\"}", "{\"kind\":\"done\",\"callId\":\"c1\",\"name\":\"\",\"args\":\"\"}"] {
+        assert wire("{\"maxCalls\":24,\"facts\":[$fact]}")?.code == "malformed_history"
+    }
+}
+
+test "wire: exec tool is accepted and loop-checked" {
+    let args = "{\\\"cmd\\\":\\\"node\\\",\\\"args\\\":[\\\"-e\\\",\\\"console.log(1)\\\"]}"
+    let c1 = "{\"kind\":\"call\",\"callId\":\"e1\",\"name\":\"exec\",\"args\":\"$args\"}"
+    let tool = wire("{\"maxCalls\":24,\"facts\":[$c1]}")?
+    assert tool.kind == "tool"
+    assert tool.name == "exec"
+    assert tool.call_id == "e1"
+}
+
+fn model_error() -> Fact { .ModelError { reason: "tool args were not JSON" } }
+
+fn wire_fact(kind: str, id: str, name: str, args: str) -> str {
+    std.json.encode(WireFact { kind: kind.clone(), call_id: id.clone(), name: name.clone(), args: args.clone() })
+}
+
+const REFUSED: str = "{\"error\":\"no_match\",\"message\":\"m\"}"
+
+test "every tool name is known and only file changes are edits" {
+    let names = ["read", "read_many", "list", "search", "glob", "apply_patch", "write_file", "delete_file", "run_recipe", "exec"]
+    for name in names {
+        assert run(24, [call("c1", name, "{}")]).next() is .Tool { .. }
+        let .Some(tool) = Tool.from_name(name) else { assert false; return }
+        assert tool.is_edit() == (name == "apply_patch" || name == "write_file" || name == "delete_file")
+    }
+}
+
+test "a model error costs one response and asks the model again" {
+    let e = run(24, [model_error()])
+    assert e.next() == Command.Model
+    assert e.model_calls() == 1
+    completed(mut e, "c1", "read", "{}", "x")
+    assert e.next() == Command.Model
+    assert e.model_calls() == 2
+    e.apply(.Done { summary: "s" })
+    assert e.next() == Command.Finish { summary: "s" }
+}
+
+test "model errors respect the budget" {
+    assert stop_code(run(1, [model_error()])) == Option.Some(StopCode.BudgetExhausted)
+    assert stop_code(run(0, [model_error()])) == Option.Some(StopCode.BudgetExhausted)
+    let over = run(1, [model_error(), model_error()])
+    assert stop_code(over) == Option.Some(StopCode.BudgetExhausted)
+    assert over.model_calls() == 1
+}
+
+test "three model errors in a row stop, and a usable call resets the count" {
+    let two = run(24, [model_error(), model_error()])
+    assert two.next() == Command.Model
+    let three = run(24, [model_error(), model_error(), model_error()])
+    assert stop_code(three) == Option.Some(StopCode.RepeatedCall)
+    assert three.model_calls() == 3
+    completed(mut two, "c1", "read", "{}", "x")
+    two.apply(model_error())
+    two.apply(model_error())
+    assert two.next() == Command.Model
+    two.apply(model_error())
+    assert stop_code(two) == Option.Some(StopCode.RepeatedCall)
+}
+
+test "a model error cannot replace an outstanding result" {
+    let e = run(24, [call("c1", "exec", "{}"), model_error()])
+    assert stop_code(e) == Option.Some(StopCode.MalformedHistory)
+    assert e.unresolved_call() == Option.Some("c1")
+}
+
+test "calls from one response run in order and use one response" {
+    let e = Engine.new(1)
+    completed(mut e, "c1", "read", "{\"path\":\"a\"}", "a")
+    for i in 2..5 {
+        let id = "c$i"
+        e.apply(.NextCall { call: Call { id: id.clone(), name: "read", args: "{\"path\":\"$i\"}" } })
+        assert e.next() is .Tool { call } && call.id == id
+        e.apply(result(id, "read", "x"))
+        assert e.model_calls() == 1
+    }
+    assert stop_code(e) == Option.Some(StopCode.BudgetExhausted)
+}
+
+test "a next call needs an earlier finished call in the same response" {
+    let bad: Option<StopCode> = .Some(.MalformedHistory)
+    let next = Fact.NextCall { call: Call { id: "n", name: "read", args: "{}" } }
+    assert stop_code(run(24, [next.clone()])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), next.clone()])) == bad
+    assert stop_code(run(24, [call("c1", "read", "{}"), result("c1", "read", "x"), model_error(), next.clone()])) == bad
+    let reused = Fact.NextCall { call: Call { id: "c1", name: "read", args: "{}" } }
+    assert stop_code(run(24, [call("c1", "read", "{}"), result("c1", "read", "x"), move reused])) == bad
+    let e = run(24, [call("c1", "read", "{}"), result("c1", "read", "x"), move next])
+    e.apply(.Cancel)
+    assert stop_code(e) == Option.Some(StopCode.Cancelled)
+    assert e.unresolved_call() == Option.Some("n")
+}
+
+test "one response holds a bounded number of calls" {
+    let e = Engine.new(2)
+    completed(mut e, "c1", "read", "{\"n\":1}", "x")
+    for i in 2..=MAX_BATCH_CALLS {
+        e.apply(.NextCall { call: Call { id: "c$i", name: "read", args: "{\"n\":$i}" } })
+        e.apply(result("c$i", "read", "x"))
+    }
+    assert e.next() == Command.Model
+    e.apply(.NextCall { call: Call { id: "over", name: "read", args: "{}" } })
+    assert stop_code(e) == Option.Some(StopCode.LimitExceeded)
+}
+
+test "repeats inside one response still stop" {
+    let e = Engine.new(24)
+    completed(mut e, "c1", "list", "{}", "x")
+    e.apply(.NextCall { call: Call { id: "c2", name: "list", args: "{}" } })
+    e.apply(result("c2", "list", "x"))
+    e.apply(.NextCall { call: Call { id: "c3", name: "list", args: "{}" } })
+    assert stop_code(e) == Option.Some(StopCode.RepeatedCall)
+}
+
+test "a refused edit does not reset the repeat check" {
+    for name in ["apply_patch", "write_file", "delete_file"] {
+        let refused = Engine.new(24)
+        completed(mut refused, "c1", "run_recipe", "{}", "fail")
+        completed(mut refused, "c2", "run_recipe", "{}", "fail")
+        completed(mut refused, "c3", name, "{\"p\":1}", REFUSED)
+        refused.apply(call("c4", "run_recipe", "{}"))
+        assert stop_code(refused) == Option.Some(StopCode.RepeatedCall)
+
+        let accepted = Engine.new(24)
+        completed(mut accepted, "c1", "run_recipe", "{}", "fail")
+        completed(mut accepted, "c2", "run_recipe", "{}", "fail")
+        completed(mut accepted, "c3", name, "{\"p\":1}", "{\"path\":\"a\"}")
+        accepted.apply(call("c4", "run_recipe", "{}"))
+        assert accepted.next() is .Tool { .. }
+    }
+}
+
+test "varied refused edits stop even with reads between them" {
+    let e = Engine.new(100)
+    for i in 1..=MAX_REJECTED_EDITS {
+        assert e.next() == Command.Model
+        completed(mut e, "r$i", "read", "{\"n\":$i}", "x")
+        let name = if i % 2 == 0 { "write_file" } else { "apply_patch" }
+        completed(mut e, "e$i", name, "{\"n\":$i}", REFUSED)
+    }
+    assert stop_code(e) == Option.Some(StopCode.RepeatedCall)
+    assert e.unresolved_call() == Option.None
+}
+
+test "an accepted edit resets the refused edit count" {
+    let e = Engine.new(100)
+    for i in 1..MAX_REJECTED_EDITS { completed(mut e, "a$i", "apply_patch", "{\"n\":$i}", REFUSED) }
+    completed(mut e, "ok", "write_file", "{}", "{\"path\":\"a\"}")
+    for i in 1..MAX_REJECTED_EDITS { completed(mut e, "b$i", "apply_patch", "{\"n\":$i}", REFUSED) }
+    assert e.next() == Command.Model
+    completed(mut e, "last", "delete_file", "{}", REFUSED)
+    assert stop_code(e) == Option.Some(StopCode.RepeatedCall)
+}
+
+test "refused calls that are not edits do not count as refused edits" {
+    let e = Engine.new(100)
+    for i in 0..10 { completed(mut e, "c$i", "exec", "{\"n\":$i}", REFUSED) }
+    assert e.next() == Command.Model
+}
+
+test "wire: model errors and calls from one response" {
+    let bad = wire_fact("model_error", "", "", "bad json")
+    let once = wire("{\"maxCalls\":24,\"facts\":[$bad]}")?
+    assert once.kind == "model"
+    assert once.model_calls == 1
+    let thrice = wire("{\"maxCalls\":24,\"facts\":[$bad,$bad,$bad]}")?
+    assert thrice.code == "repeated_call"
+    for fact in [wire_fact("model_error", "c1", "", "x"), wire_fact("model_error", "", "read", "x")] {
+        assert wire("{\"maxCalls\":24,\"facts\":[$fact]}")?.code == "malformed_history"
+    }
+    let c = wire_fact("call", "c1", "glob", "{}")
+    let r = wire_fact("result", "c1", "glob", "x")
+    let n = wire_fact("next_call", "c2", "write_file", "{}")
+    let got = wire("{\"maxCalls\":24,\"facts\":[$c,$r,$n]}")?
+    assert got.kind == "tool"
+    assert got.call_id == "c2"
+    assert got.name == "write_file"
+    assert got.model_calls == 1
+}
+
+test "the cli writes one json line" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("{\"maxCalls\":24,\"facts\":[]}")
+        main()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.ends_with("}\n")
+        assert out.lines().len() == 1
+        assert out.contains("\"kind\":\"model\"")
+    }
+}

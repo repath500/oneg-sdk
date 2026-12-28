@@ -1,0 +1,77 @@
+{
+  "name": "oneg-sdk",
+  "version": "0.1.0",
+  "description": "Universal cloud coding agent SDK with AgentRed (Blood) harness, 7 model providers, 4 sandboxes, portable compute tiers, SQLite crash recovery, and MCP/GitHub tools.",
+  "license": "MIT",
+  "author": "LeemerLabs <hello@leemerlabs.ie>",
+  "homepage": "https://www.leemerlabs.com/oneg",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/repath500/oneg-sdk.git"
+  },
+  "bugs": {
+    "url": "https://github.com/repath500/oneg-sdk/issues"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "coding-agent",
+    "cloud-agent",
+    "sandbox",
+    "mcp",
+    "blood",
+    "sdk",
+    "oneg",
+    "agentred"
+  ],
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "Makefile",
+    "LICENSE",
+    "README.md",
+    "CLOUD.md",
+    "agent/",
+    "broker/",
+    "client/",
+    "core/",
+    "examples/",
+    "external/",
+    "harness/",
+    "host/",
+    "providers/",
+    "sandboxes/",
+    "skills/",
+    "tools/",
+    "!**/*.test.mjs"
+  ],
+  "bin": {
+    "oneg": "./client/cli.mjs",
+    "oneg-mcp": "./agent/mcp-server.mjs",
+    "turnkeep": "./client/cli.mjs",
+    "turnkeep-mcp": "./agent/mcp-server.mjs",
+    "cloud-agent": "./client/cli.mjs"
+  },
+  "exports": {
+    ".": { "types": "./index.d.mts", "import": "./index.mjs" },
+    "./client": { "types": "./client/index.d.mts", "import": "./client/index.mjs" },
+    "./providers": { "types": "./providers/index.d.mts", "import": "./providers/index.mjs" },
+    "./sandboxes": { "types": "./sandboxes/index.d.mts", "import": "./sandboxes/index.mjs" },
+    "./external": { "types": "./external/index.d.mts", "import": "./external/index.mjs" },
+    "./tools": { "types": "./tools/index.d.mts", "import": "./tools/index.mjs" },
+    "./agent": { "types": "./agent/index.d.mts", "import": "./agent/index.mjs" }
+  },
+  "scripts": {
+    "build": "make build",
+    "test": "make test",
+    "demo": "make cloud-demo"
+  },
+  "optionalDependencies": {
+    "@vercel/sandbox": "5.4.1",
+    "e2b": "2.68.0"
+  }
+}

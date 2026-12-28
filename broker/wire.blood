@@ -1,0 +1,146 @@
+/// The JSON the host sends and receives. See README.md for the field rules.
+namespace broker
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct Request {
+    pub files: Vec<File>
+    pub name: str
+    /// JSON text for the tool's own argument object.
+    pub args: str
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct File {
+    pub path: str
+    pub text: str
+    pub digest: str
+    pub writable: bool
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json, Copy)
+pub struct ListArgs {}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct SearchArgs { pub query: str }
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct GlobArgs { pub pattern: str }
+
+/// Lines count from 1 and `end_line` is included.
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct ReadArgs {
+    pub path: str
+    @std.Json(rename: "startLine") pub start_line: Option<u64> = .None
+    @std.Json(rename: "endLine") pub end_line: Option<u64> = .None
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct PatchArgs {
+    pub path: str
+    /// Empty skips the digest check.
+    pub expected: str = ""
+    pub before: str
+    pub after: str
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct WriteArgs {
+    pub path: str
+    pub text: str
+    pub expected: str = ""
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct DeleteArgs {
+    pub path: str
+    pub expected: str = ""
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct RecipeArgs { pub recipe: str }
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct ExecArgs {
+    pub cmd: str
+    pub args: Vec<str>
+}
+
+@derive(std.Json)
+pub struct ListOutput { pub files: Vec<ListEntry> }
+
+@derive(std.Json)
+pub struct ListEntry { pub path: str, pub digest: str, pub bytes: u64, pub writable: bool }
+
+@derive(std.Json)
+pub struct SearchOutput { pub matches: Vec<SearchMatch>, pub truncated: bool }
+
+/// `line` and `column` start at 1. `column` counts bytes.
+@derive(std.Json)
+pub struct SearchMatch { pub path: str, pub line: u64, pub column: u64, pub text: str }
+
+@derive(std.Json)
+pub struct ReadOutput { pub text: str, pub digest: str }
+
+/// `text` keeps its line endings. `digest` is for the whole file.
+@derive(std.Json)
+pub struct ReadRangeOutput {
+    pub text: str
+    pub digest: str
+    @std.Json(rename: "startLine") pub start_line: u64
+    @std.Json(rename: "endLine") pub end_line: u64
+    @std.Json(rename: "totalLines") pub total_lines: u64
+}
+
+@derive(std.Json)
+struct WireResult { kind: str, output: str }
+
+@derive(std.Json)
+struct WireEdit { kind: str, path: str, text: str }
+
+@derive(std.Json)
+struct WireDelete { kind: str, path: str }
+
+@derive(std.Json)
+struct WireRecipe { kind: str }
+
+@derive(std.Json)
+struct WireExec { kind: str, cmd: str, args: Vec<str> }
+
+@derive(std.Json)
+struct WireReject { kind: str, code: str, message: str }
+
+/// Answers one request. Every failure becomes a `reject`.
+pub fn handle_json(input: [u8]) -> str {
+    let .Ok(request) = try std.json.decode_bytes<Request>(input) else {
+        return reject_json("invalid_input", "input is not a valid {files, name, args} object")
+    }
+    match try handle(request) {
+        .Ok(reply) => encode_reply(move reply),
+        .Err(refusal) => reject_json(refusal.code, refusal.message),
+    }
+}
+
+pub fn reject_json(code: str, message: str) -> str {
+    std.json.encode(WireReject { kind: "reject", code: code.clone(), message: message.clone() })
+}
+
+fn encode_reply(move reply: Reply) -> str {
+    match move reply {
+        .Result { output } => std.json.encode(WireResult { kind: "result", output: move output }),
+        .Edit { path, text } => std.json.encode(WireEdit { kind: "edit", path: move path, text: move text }),
+        .Delete { path } => std.json.encode(WireDelete { kind: "delete", path: move path }),
+        .Recipe => std.json.encode(WireRecipe { kind: "recipe" }),
+        .Exec { cmd, args } => std.json.encode(WireExec { kind: "exec", cmd: move cmd, args: move args }),
+    }
+}

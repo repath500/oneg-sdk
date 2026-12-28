@@ -1,0 +1,387 @@
+namespace cloud_agent.core
+
+pub fn all_matrix_rows() -> Vec<MatrixRow> {
+    [
+        .Local, .A, .B, .C, .D, .E, .F, .N1, .N2, .N3, .N4, .N5, .N6,
+        .G, .H, .I, .J, .K, .L, .M, .N, .O,
+        .N7, .N8, .N9, .N10, .N11, .N12, .N13, .N14, .N15, .N16, .N17, .N18,
+        .N19, .N20, .N21, .N22, .N23, .N24, .N25, .N26, .N27, .N28,
+    ]
+}
+
+/// Whether this combination can be registered by a trusted cloud host.
+/// The offline resolver never grants launch authority for these rows.
+pub fn Resolution.native_candidate(res: Resolution) -> bool {
+    if res.code != ErrorCode.DesignOnlyCandidate.as_id() { return false }
+    for row in all_matrix_rows() {
+        if row.as_id() == res.row { return row.is_native() }
+    }
+    false
+}
+
+pub fn design_only_rows() -> Vec<MatrixRow> {
+    let out: Vec<MatrixRow> = []
+    for row in all_matrix_rows() {
+        if !row.is_launchable_offline() {
+            out.push(row)
+        }
+    }
+    out
+}
+
+pub fn lookup_row(choice: Choice) -> Option<MatrixRow> {
+    for row in all_matrix_rows() {
+        if row.choice() == choice { return .Some(row) }
+    }
+    .None
+}
+
+pub fn clamp_max_calls(input: MaxCallsInput) -> u64 {
+    match input {
+        .OverflowNegative => MIN_MAX_CALLS,
+        .OverflowPositive => MAX_MAX_CALLS,
+        .Exact(n) => {
+            if n < 1 {
+                MIN_MAX_CALLS
+            } else if n > MAX_MAX_CALLS.to_i64() {
+                MAX_MAX_CALLS
+            } else {
+                n.to_u64()
+            }
+        }
+    }
+}
+
+pub fn local_alternative(max_calls: u64, reason: str) -> Alternative {
+    let local = Choice.local()
+    Alternative {
+        row: MatrixRow.Local.as_id(),
+        harness: local.harness.as_id(),
+        sandbox: local.sandbox.as_id(),
+        model: local.model.as_id(),
+        provider: local.provider.as_id(),
+        max_calls: std.num.min(max_calls, MAX_LOCAL_CALLS),
+        launchable_offline: true,
+        reason: reason.clone(),
+    }
+}
+
+priv fn row_alternative(row: MatrixRow, max_calls: u64, reason: str) -> Alternative {
+    let c = row.choice()
+    Alternative {
+        row: row.as_id(),
+        harness: c.harness.as_id(),
+        sandbox: c.sandbox.as_id(),
+        model: c.model.as_id(),
+        provider: c.provider.as_id(),
+        max_calls: max_calls,
+        launchable_offline: row.is_launchable_offline(),
+        reason: reason.clone(),
+    }
+}
+
+priv fn choice_distance(a: Choice, b: Choice) -> u64 {
+    let d: u64 = 0
+    if a.harness != b.harness { d += 1 }
+    if a.sandbox != b.sandbox { d += 1 }
+    if a.model != b.model { d += 1 }
+    if a.provider != b.provider { d += 1 }
+    d
+}
+
+priv fn describe_diff(from: Choice, to: Choice) -> str {
+    let parts: Vec<str> = []
+    if from.harness != to.harness {
+        parts.push("harness=${to.harness.as_id()}")
+    }
+    if from.sandbox != to.sandbox {
+        parts.push("sandbox=${to.sandbox.as_id()}")
+    }
+    if from.model != to.model {
+        parts.push("model=${to.model.as_id()}")
+    }
+    if from.provider != to.provider {
+        parts.push("provider=${to.provider.as_id()}")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn nearest_design_alternatives(choice: Choice, max_calls: u64, max_dist: u64, limit: u64) -> Vec<Alternative> {
+    let rows = design_only_rows()
+    let out: Vec<Alternative> = []
+    for dist in 1u64..=max_dist {
+        // First pass: same harness preferred among equal-distance candidates
+        for row in rows {
+            if out.len() >= limit { break }
+            let target = row.choice()
+            if target.harness == choice.harness && choice_distance(choice, target) == dist {
+                let diff = describe_diff(choice, target)
+                let plural = if dist == 1 { "change" } else { "changes" }
+                out.push(row_alternative(
+                    row,
+                    max_calls,
+                    "Design-only candidate (${dist} ${plural}: ${diff})",
+                ))
+            }
+        }
+        // Second pass: remaining equal-distance candidates
+        for row in rows {
+            if out.len() >= limit { break }
+            let target = row.choice()
+            if target.harness != choice.harness && choice_distance(choice, target) == dist {
+                let diff = describe_diff(choice, target)
+                let plural = if dist == 1 { "change" } else { "changes" }
+                out.push(row_alternative(
+                    row,
+                    max_calls,
+                    "Design-only candidate (${dist} ${plural}: ${diff})",
+                ))
+            }
+        }
+    }
+    out
+}
+
+priv fn partial_match_alternatives(
+    harness_opt: Option<Harness>,
+    sandbox_opt: Option<Sandbox>,
+    model_opt: Option<Model>,
+    provider_opt: Option<Provider>,
+    max_calls: u64,
+) -> Vec<Alternative> {
+    let alts: Vec<Alternative> = [
+        local_alternative(max_calls, "Only offline-launchable tuple"),
+    ]
+    let rows = design_only_rows()
+    for row in rows {
+        if alts.len() >= 3 { break }
+        let c = row.choice()
+        let h_ok = match harness_opt { .Some(h) => c.harness == h, .None => true }
+        let s_ok = match sandbox_opt { .Some(s) => c.sandbox == s, .None => true }
+        let m_ok = match model_opt { .Some(m) => c.model == m, .None => true }
+        let p_ok = match provider_opt { .Some(p) => c.provider == p, .None => true }
+        if h_ok && s_ok && m_ok && p_ok {
+            alts.push(row_alternative(
+                row,
+                max_calls,
+                "Design-only candidate matching the other axes",
+            ))
+        }
+    }
+    alts
+}
+
+priv fn has_offline_only_axis(choice: Choice) -> bool {
+    choice.sandbox == .Memory || choice.model == .Scripted || choice.provider == .Fixture
+}
+
+priv fn offline_mismatch_path(choice: Choice) -> str {
+    let local = Choice.local()
+    if choice_distance(choice, local) == 1 {
+        if choice.harness != local.harness { return "/harness" }
+        if choice.sandbox != local.sandbox { return "/sandbox" }
+        if choice.model != local.model { return "/model" }
+        if choice.provider != local.provider { return "/provider" }
+    }
+    // Check if exactly one axis is offline-only while the rest are cloud-capable
+    let offline_count: u64 = 0
+    if choice.sandbox == .Memory { offline_count += 1 }
+    if choice.model == .Scripted { offline_count += 1 }
+    if choice.provider == .Fixture { offline_count += 1 }
+    if offline_count == 1 {
+        if choice.sandbox == .Memory { return "/sandbox" }
+        if choice.model == .Scripted { return "/model" }
+        if choice.provider == .Fixture { return "/provider" }
+    }
+    ""
+}
+
+priv fn resolve_valid_choice(choice: Choice, calls: u64) -> Resolution {
+    match lookup_row(choice) {
+        .Some(.Local) => Resolution {
+            ready: true,
+            row: MatrixRow.Local.as_id(),
+            code: ErrorCode.None.as_id(),
+            path: "",
+            message: "Offline local Blood harness tuple (blood/memory/scripted/fixture, maxCalls=${calls}) is ready to launch.",
+            alternatives: [],
+        },
+        .Some(row) => Resolution {
+            ready: false,
+            row: row.as_id(),
+            code: ErrorCode.DesignOnlyCandidate.as_id(),
+            path: "",
+            message: "Candidate row ${row.as_id()} (${choice.label()}) is design-only and cannot launch offline; only LOCAL (blood/memory/scripted/fixture) can launch offline.",
+            alternatives: [
+                local_alternative(calls, "Only offline-launchable tuple"),
+            ],
+        },
+        .None => {
+            if has_offline_only_axis(choice) {
+                let path = offline_mismatch_path(choice)
+                let diff_local = describe_diff(choice, Choice.local())
+                let alts: Vec<Alternative> = [
+                    local_alternative(calls, "Offline-launchable LOCAL tuple (change: ${diff_local})"),
+                ]
+                let nearby = nearest_design_alternatives(choice, calls, 1, 2)
+                for alt in move nearby {
+                    alts.push(move alt)
+                }
+                Resolution {
+                    ready: false,
+                    row: "",
+                    code: ErrorCode.OfflineAxisMismatch.as_id(),
+                    path: path,
+                    message: "Tuple (${choice.label()}) mixes offline-only and cloud axes; offline axes (memory, scripted, fixture) are only supported together in LOCAL (blood/memory/scripted/fixture).",
+                    alternatives: alts,
+                }
+            } else {
+                let alts: Vec<Alternative> = [
+                    local_alternative(calls, "Only offline-launchable tuple"),
+                ]
+                let nearby = nearest_design_alternatives(choice, calls, 4, 2)
+                for alt in move nearby {
+                    alts.push(move alt)
+                }
+                Resolution {
+                    ready: false,
+                    row: "",
+                    code: ErrorCode.TupleUnlisted.as_id(),
+                    path: "",
+                    message: "Cloud tuple (${choice.label()}) is not in the candidate matrix (A-O, N1-N28) and cannot launch offline.",
+                    alternatives: alts,
+                }
+            }
+        }
+    }
+}
+
+priv fn max_calls_range_error(choice: Choice, max_calls_input: MaxCallsInput) -> Resolution {
+    let row_opt = lookup_row(choice)
+    let row_id = match row_opt {
+        .Some(r) => r.as_id(),
+        .None => "",
+    }
+    let limit = choice.max_calls()
+    let clamped = std.num.min(clamp_max_calls(max_calls_input), MAX_LOCAL_CALLS)
+    let got_text = match max_calls_input {
+        .Exact(n) => "${n}",
+        .OverflowPositive => "integer overflow (> ${limit})",
+        .OverflowNegative => "integer underflow (< 1)",
+    }
+    let extra = match row_opt {
+        .Some(.Local) => "",
+        .Some(r) => " Note: row ${r.as_id()} is also design-only and cannot launch offline.",
+        .None => "",
+    }
+    Resolution {
+        ready: false,
+        row: row_id,
+        code: ErrorCode.MaxCallsOutOfRange.as_id(),
+        path: "/maxCalls",
+        message: "maxCalls must be an integer between 1 and ${limit} (got ${got_text}).${extra}",
+        alternatives: [
+            local_alternative(clamped, "Offline-launchable LOCAL tuple with maxCalls clamped to ${clamped}"),
+        ],
+    }
+}
+
+pub fn resolve_choice(choice: Choice, max_calls: i64) -> Resolution {
+    if max_calls < 1 || max_calls > choice.max_calls().to_i64() {
+        return max_calls_range_error(choice, .Exact(max_calls))
+    }
+    resolve_valid_choice(choice, max_calls.to_u64())
+}
+
+pub fn resolve_choice_input(choice: Choice, max_calls_input: MaxCallsInput) -> Resolution {
+    match max_calls_input {
+        .Exact(n) => resolve_choice(choice, n),
+        .OverflowPositive => max_calls_range_error(choice, .OverflowPositive),
+        .OverflowNegative => max_calls_range_error(choice, .OverflowNegative),
+    }
+}
+
+pub fn resolve_raw_input(req: RawPlanInput) -> Resolution {
+    match req.max_calls {
+        .Exact(n) => resolve_raw(RawPlanRequest {
+            harness: req.harness.clone(),
+            sandbox: req.sandbox.clone(),
+            model: req.model.clone(),
+            provider: req.provider.clone(),
+            max_calls: n,
+        }),
+        _ => resolve_raw_with_input(req),
+    }
+}
+
+priv fn resolve_raw_with_input(req: RawPlanInput) -> Resolution {
+    let harness_opt = Harness.from_id(req.harness)
+    let sandbox_opt = Sandbox.from_id(req.sandbox)
+    let model_opt = Model.from_id(req.model)
+    let provider_opt = Provider.from_id(req.provider)
+    let safe_calls = clamp_max_calls(req.max_calls)
+
+    let .Some(harness) = harness_opt else {
+        return Resolution {
+            ready: false,
+            row: "",
+            code: ErrorCode.UnknownHarness.as_id(),
+            path: "/harness",
+            message: "Unknown harness '${req.harness}'; allowed values: blood, opencode, codex, claude-code.",
+            alternatives: partial_match_alternatives(.None, sandbox_opt, model_opt, provider_opt, safe_calls),
+        }
+    }
+
+    let .Some(sandbox) = sandbox_opt else {
+        return Resolution {
+            ready: false,
+            row: "",
+            code: ErrorCode.UnknownSandbox.as_id(),
+            path: "/sandbox",
+            message: "Unknown sandbox '${req.sandbox}'; allowed values: memory, e2b, vercel, docker, boat.",
+            alternatives: partial_match_alternatives(.Some(harness), .None, model_opt, provider_opt, safe_calls),
+        }
+    }
+
+    let .Some(model) = model_opt else {
+        return Resolution {
+            ready: false,
+            row: "",
+            code: ErrorCode.UnknownModel.as_id(),
+            path: "/model",
+            message: "Unknown model '${req.model}'; allowed values: scripted, M1, M2.",
+            alternatives: partial_match_alternatives(.Some(harness), .Some(sandbox), .None, provider_opt, safe_calls),
+        }
+    }
+
+    let .Some(provider) = provider_opt else {
+        return Resolution {
+            ready: false,
+            row: "",
+            code: ErrorCode.UnknownProvider.as_id(),
+            path: "/provider",
+            message: "Unknown provider '${req.provider}'; allowed values: fixture, openai-direct, openrouter, vercel-gateway, anthropic, google, openai-responses, openai-compatible.",
+            alternatives: partial_match_alternatives(.Some(harness), .Some(sandbox), .Some(model), .None, safe_calls),
+        }
+    }
+
+    resolve_choice_input(
+        Choice {
+            harness: harness,
+            sandbox: sandbox,
+            model: model,
+            provider: provider,
+        },
+        req.max_calls,
+    )
+}
+
+pub fn resolve_raw(req: RawPlanRequest) -> Resolution {
+    resolve_raw_with_input(RawPlanInput {
+        harness: req.harness.clone(),
+        sandbox: req.sandbox.clone(),
+        model: req.model.clone(),
+        provider: req.provider.clone(),
+        max_calls: .Exact(req.max_calls),
+    })
+}

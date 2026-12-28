@@ -1,0 +1,26 @@
+{
+  "name": "@leemerlabs/cloud-agent-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency server-side JavaScript/TypeScript client for the Cloud Agent SDK v1 HTTP contract.",
+  "bin": { "cloud-agent": "./cli.mjs" },
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "cli.mjs",
+    "index.d.mts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

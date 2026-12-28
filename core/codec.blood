@@ -1,0 +1,246 @@
+namespace cloud_agent.core
+
+priv fn schema_error(code: ErrorCode, path: str, message: str) -> Resolution {
+    Resolution {
+        ready: false,
+        row: "",
+        code: code.as_id(),
+        path: path.clone(),
+        message: message.clone(),
+        alternatives: [
+            local_alternative(DEFAULT_MAX_CALLS, "Example valid offline-launchable request"),
+        ],
+    }
+}
+
+priv fn json_pointer_field(name: str) -> str {
+    let escaped = name.replace("~", "~0").replace("/", "~1")
+    "/${escaped}"
+}
+
+priv fn is_integer_lexeme(raw: [u8]) -> bool {
+    if raw.len() == 0 {
+        return false
+    }
+    for b in raw {
+        if b == 46u8 || b == 101u8 || b == 69u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_max_calls_node(node: std.json.DocNode) -> Option<MaxCallsInput> {
+    if !node.is_number() {
+        return .None
+    }
+    let raw = node.raw_bytes()
+    if !is_integer_lexeme(raw) {
+        return .None
+    }
+    match node.as_i64() {
+        .Some(n) => .Some(.Exact(n)),
+        .None => {
+            if raw.len() > 0 && raw[0] == 45u8 {
+                .Some(.OverflowNegative)
+            } else {
+                .Some(.OverflowPositive)
+            }
+        }
+    }
+}
+
+pub fn input_too_large_resolution() -> Resolution {
+    schema_error(
+        .InputTooLarge,
+        "",
+        "Request payload exceeds maximum size of ${MAX_INPUT_BYTES} bytes.",
+    )
+}
+
+pub fn resolve_json_bytes(input: [u8]) -> Resolution {
+    if input.len() > MAX_INPUT_BYTES {
+        return input_too_large_resolution()
+    }
+    if input.len() == 0 {
+        return schema_error(
+            .MalformedJson,
+            "",
+            "Expected a flat JSON object on stdin, got empty input.",
+        )
+    }
+
+    let text_res = try std.text.from_utf8_slice(input)
+    let .Ok(text) = text_res else {
+        return schema_error(
+            .MalformedJson,
+            "",
+            "Malformed JSON request; input must be valid UTF-8.",
+        )
+    }
+
+    resolve_json(text)
+}
+
+pub fn resolve_json(input: str) -> Resolution {
+    if input.len() > MAX_INPUT_BYTES {
+        return input_too_large_resolution()
+    }
+    if input.len() == 0 {
+        return schema_error(
+            .MalformedJson,
+            "",
+            "Expected a flat JSON object on stdin, got empty input.",
+        )
+    }
+
+    let doc_result = try std.json.Doc.parse(input)
+    let .Ok(doc) = doc_result else {
+        return schema_error(
+            .MalformedJson,
+            "",
+            "Malformed JSON request; expected one flat UTF-8 JSON object with harness, sandbox, model, provider, and maxCalls.",
+        )
+    }
+
+    let root = doc.root()
+    if !root.is_object() {
+        return schema_error(
+            .InvalidRequest,
+            "",
+            "Request root must be a flat JSON object with harness, sandbox, model, provider, and maxCalls.",
+        )
+    }
+
+    let seen_harness = false
+    let seen_sandbox = false
+    let seen_model = false
+    let seen_provider = false
+    let seen_max_calls = false
+
+    let harness_val = ""
+    let sandbox_val = ""
+    let model_val = ""
+    let provider_val = ""
+    let max_calls_val = MaxCallsInput.Exact(0)
+
+    let fields = root.fields()
+    loop {
+        let next = fields.next(root)
+        let .Some(field) = next else { break }
+        let key = field.key_str()
+        if key == "harness" {
+            if seen_harness {
+                return schema_error(.DuplicateField, "/harness", "Duplicate field 'harness'.")
+            }
+            seen_harness = true
+            let .Some(s) = field.value.as_str() else {
+                return schema_error(.InvalidFieldType, "/harness", "Field 'harness' must be a string.")
+            }
+            harness_val = s
+        } else if key == "sandbox" {
+            if seen_sandbox {
+                return schema_error(.DuplicateField, "/sandbox", "Duplicate field 'sandbox'.")
+            }
+            seen_sandbox = true
+            let .Some(s) = field.value.as_str() else {
+                return schema_error(.InvalidFieldType, "/sandbox", "Field 'sandbox' must be a string.")
+            }
+            sandbox_val = s
+        } else if key == "model" {
+            if seen_model {
+                return schema_error(.DuplicateField, "/model", "Duplicate field 'model'.")
+            }
+            seen_model = true
+            let .Some(s) = field.value.as_str() else {
+                return schema_error(.InvalidFieldType, "/model", "Field 'model' must be a string.")
+            }
+            model_val = s
+        } else if key == "provider" {
+            if seen_provider {
+                return schema_error(.DuplicateField, "/provider", "Duplicate field 'provider'.")
+            }
+            seen_provider = true
+            let .Some(s) = field.value.as_str() else {
+                return schema_error(.InvalidFieldType, "/provider", "Field 'provider' must be a string.")
+            }
+            provider_val = s
+        } else if key == "maxCalls" {
+            if seen_max_calls {
+                return schema_error(.DuplicateField, "/maxCalls", "Duplicate field 'maxCalls'.")
+            }
+            seen_max_calls = true
+            let .Some(parsed) = parse_max_calls_node(field.value) else {
+                return schema_error(
+                    .InvalidFieldType,
+                    "/maxCalls",
+                    "Field 'maxCalls' must be an integer between 1 and ${MAX_MAX_CALLS} (${MAX_LOCAL_CALLS} for LOCAL).",
+                )
+            }
+            max_calls_val = parsed
+        } else {
+            return schema_error(
+                .UnknownField,
+                json_pointer_field(key),
+                "Unknown field '${key}'; allowed fields: harness, sandbox, model, provider, maxCalls.",
+            )
+        }
+    }
+
+    if !seen_harness {
+        return schema_error(.MissingField, "/harness", "Missing required field 'harness'.")
+    }
+    if !seen_sandbox {
+        return schema_error(.MissingField, "/sandbox", "Missing required field 'sandbox'.")
+    }
+    if !seen_model {
+        return schema_error(.MissingField, "/model", "Missing required field 'model'.")
+    }
+    if !seen_provider {
+        return schema_error(.MissingField, "/provider", "Missing required field 'provider'.")
+    }
+    if !seen_max_calls {
+        return schema_error(.MissingField, "/maxCalls", "Missing required field 'maxCalls'.")
+    }
+
+    resolve_raw_input(RawPlanInput {
+        harness: harness_val,
+        sandbox: sandbox_val,
+        model: model_val,
+        provider: provider_val,
+        max_calls: max_calls_val,
+    })
+}
+
+pub fn encode_resolution(res: Resolution) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("ready", res.ready)
+    w.field_bool("nativeCandidate", res.native_candidate())
+    w.field_bool("externalCandidate", res.code == ErrorCode.DesignOnlyCandidate.as_id() && !res.native_candidate())
+    w.field_str("row", res.row)
+    w.field_str("code", res.code)
+    w.field_str("path", res.path)
+    w.field_str("message", res.message)
+    w.key("alternatives")
+    w.begin_array()
+    for alt in res.alternatives {
+        w.begin_object()
+        w.field_str("row", alt.row)
+        w.field_str("harness", alt.harness)
+        w.field_str("sandbox", alt.sandbox)
+        w.field_str("model", alt.model)
+        w.field_str("provider", alt.provider)
+        w.field_u64("maxCalls", alt.max_calls)
+        w.field_bool("launchableOffline", alt.launchable_offline)
+        w.field_str("reason", alt.reason)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn handle_json_bytes(input: [u8]) -> str {
+    encode_resolution(resolve_json_bytes(input))
+}
