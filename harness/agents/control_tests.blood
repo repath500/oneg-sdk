@@ -1,0 +1,37 @@
+namespace harness.agents
+
+test "lease expiry fences the old writer and pending commands survive takeover" {
+    provide { Journal.Memory, std.sys.Clock.Test, Control.Live } {
+        let a = Control.acquire("run", "agent", 10)?
+        assert (try Control.acquire("run", "agent", 10)) is .Err(.Busy)
+        let n = Control.send("run", .Steer { text: "help" })?
+        assert Control.events("run", n)?.len() == 0
+        std.sys.Clock.Test.advance(std.time.millis(11))
+        assert Control.list()?[0].status == .Interrupted
+        let b = Control.acquire("run", "agent", 10)?
+        assert b.fence > a.fence
+        assert (try Control.renew(a, 50)) is .Err(.Stale)
+        let cmds = Control.pending(b)?
+        let ack = Event { kind: .Applied, data: cmds[0].data.clone() }
+        Control.commit(b, ack)?
+        assert (try Control.commit(b, ack)) is .Err(.Conflict)
+        assert Control.pending(b)?.len() == 0
+        Control.release(b)?
+    }
+}
+
+test "SQLite journal reopens between operations and refuses stale appends" {
+    provide { std.sys.Host } {
+        let tmp = std.fs_ops.TempFile.create("agentred")?
+        let path = tmp.path()
+        defer std.fs_ops.TempFile.remove(move tmp)
+        provide { Journal.SQLite(path.clone()), Control.Live } {
+            let lease = Control.acquire("test", "bot", 30000)?
+            Control.renew(lease, 30000)?
+            assert Control.send("test", .Stop)? == 2
+            assert Control.list()?[0].agent == "bot"
+            assert Control.pending(lease)?.len() == 1
+            assert (try Journal.append("test", 0, Event { kind: .Started, cursor: 1 })) is .Err(.Conflict)
+        }
+    }
+}

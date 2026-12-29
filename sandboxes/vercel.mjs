@@ -1,12 +1,14 @@
+import { vercelFetchDriver } from "./vercel-fetch.mjs";
+import { loadVercelSdk, nodeHost } from "#oneg-runtime";
 import path from "node:path";
 import {
   SDK_VERSIONS,
   SandboxDriverError,
   assertBoundedInteger,
-  assertHttpBaseUrl,
   assertNoInsecureOverrides,
   assertNonEmptySecretString,
   assertOptionalSignal,
+  assertSecureBaseUrl,
   assertSafeWorkspacePath,
   createCloseController,
   isAlreadyClosedError,
@@ -32,7 +34,7 @@ const DEFAULT_WORKSPACE_BASE_DIR = "/tmp/cloud-agent-runs";
  * @param {() => Promise<any>} [importer]
  * @returns {Promise<{ create: Function }>}
  */
-async function loadVercelSandboxClass(importer = () => import("@vercel/sandbox")) {
+async function loadVercelSandboxClass(importer = loadVercelSdk) {
   let mod;
   try {
     mod = await importer();
@@ -80,7 +82,7 @@ function validateVercelCredentials(credentials) {
   );
   const baseUrl =
     credentials.baseUrl !== undefined
-      ? assertHttpBaseUrl(credentials.baseUrl, "credentials.baseUrl", PROVIDER_ID)
+      ? assertSecureBaseUrl(credentials.baseUrl, "credentials.baseUrl", PROVIDER_ID)
       : undefined;
   return { token, teamId, projectId, baseUrl };
 }
@@ -210,6 +212,13 @@ export function createVercelSandboxDriver(options) {
       ? validateWorkspaceBaseDir(options.workspaceBaseDir, PROVIDER_ID)
       : DEFAULT_WORKSPACE_BASE_DIR;
   const limits = resolveLimits(options.limits, PROVIDER_ID);
+  if ((!nodeHost && !injectedSandbox) || options.snapshotId !== undefined || options.fetch !== undefined) {
+    const snapshotId = validateOptionalIdentifier(options.snapshotId, "snapshotId");
+    if (snapshotId && image) throw new SandboxDriverError("Choose snapshotId or image", { code: "INVALID_CONFIG", provider: PROVIDER_ID });
+    return vercelFetchDriver({
+      credentials, limits, resources, region, image, snapshotId, workspaceBaseDir, fetch: options.fetch, sleep: options.sleep,
+    });
+  }
   const loadSdk = options.loadSdk;
   if (loadSdk !== undefined && typeof loadSdk !== "function") {
     throw new SandboxDriverError("loadSdk must be a function", {

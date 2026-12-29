@@ -362,3 +362,23 @@ test("Vercel driver supports deleteFile, listFiles, onStdout/onStderr callbacks,
 
   await sbx2.close();
 });
+
+test("Vercel driver rejects non-loopback http baseUrl and allows https and loopback http", () => {
+  assert.throws(
+    () =>
+      createSandboxDriver({
+        id: "vercel",
+        credentials: { ...VERCEL_CREDS, baseUrl: "http://api.vercel.example" },
+      }),
+    (err) => isSandboxDriverError(err) && err.code === "INVALID_CREDENTIALS"
+  );
+  for (const baseUrl of [
+    "https://api.vercel.com",
+    "http://127.0.0.1:8080",
+    "http://localhost:8080",
+    "http://[::1]:8080",
+  ]) {
+    const d = createSandboxDriver({ id: "vercel", credentials: { ...VERCEL_CREDS, baseUrl } });
+    assert.equal(d.id, "vercel");
+  }
+});

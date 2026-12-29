@@ -1,5 +1,5 @@
+import { openDatabase } from './store.mjs'
 import { emit, error, id, reply, summary, transport } from './transport.mjs'
-import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { resolveChoice, nextStep } from './native.mjs'
 import { checkout, digest, execute, exportPatch, fixtureSpec, scriptedModel, verify } from './fixture.mjs'
@@ -85,7 +85,7 @@ function advance(run) {
 // One synchronous transaction covers each *simulated* operation and its result.
 // A real external operation needs the fenced outbox described in runtime.md.
 export function createLocalHost(database = ':memory:') {
-  const db = new DatabaseSync(database)
+  const db = openDatabase(database)
   db.exec(`
     PRAGMA busy_timeout = 3000;
     PRAGMA journal_mode = WAL;

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs'
+import { delimiter } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { SDK_VERSION, createAgentToolset, settingFrom } from './index.mjs'
@@ -117,9 +118,10 @@ export function startMcpServer({
   defaults = {}
 } = {}) {
   const setting = name => settingFrom(env, name)
+  const list = (name, separator = ',') => setting(name)?.split(separator).map(entry => entry.trim()).filter(Boolean)
   const configured = Object.fromEntries(Object.entries({
     model: setting('MODEL'), providerId: setting('PROVIDER'), sandboxId: setting('SANDBOX'), sandboxTier: setting('SANDBOX_TIER'),
-    database: setting('DATABASE'), allowedPrRepos: setting('PR_REPOS')?.split(',').map(repo => repo.trim()).filter(Boolean)
+    database: setting('DATABASE'), allowedRepos: list('REPOS'), allowedPrRepos: list('PR_REPOS'), gitRoots: list('GIT_ROOTS', delimiter)
   }).filter(([, value]) => value))
   // The oneg() shorthand names the tier as well: boat:small.
   const [sandboxId, sandboxTier] = configured.sandboxId?.split(':') ?? []

@@ -1,0 +1,491 @@
+/// Hardened Docker sandbox backend implementing `harness.agents.Sandbox`.
+///
+/// Mirrors the container hardening of `cloud-agent/sandboxes/docker.mjs`:
+/// - `--network=none` (no outbound or inbound networking)
+/// - `--cap-drop=ALL`
+/// - `--security-opt=no-new-privileges`
+/// - `--memory`, `--cpus`, `--pids-limit`
+/// - finite TTL via `sleep <ttl_secs>`
+/// - managed labels (`agentred.managed=true`, `agentred.runId=<run_id>`)
+/// - symlink inspection on every path component via `stat -c %F:%s`
+/// - hard exec timeout and bounded UTF-8 output truncation
+namespace harness.agents.sandboxes
+
+pub const DEFAULT_DOCKER_IMAGE: str = "node:22-alpine"
+pub const DEFAULT_DOCKER_MEMORY: str = "512m"
+pub const DEFAULT_DOCKER_CPUS: str = "1"
+pub const DEFAULT_DOCKER_PIDS_LIMIT: u64 = 128u64
+pub const DEFAULT_DOCKER_TTL_SECS: u64 = 1800u64
+pub const DEFAULT_DOCKER_BASE_DIR: str = "/tmp/agentred-runs"
+
+pub struct DockerConfig {
+    pub run_id: str
+    /// Optional explicit container name (defaults to `agentred-<run_id>`).
+    pub container_name: str = ""
+    pub image: str = DEFAULT_DOCKER_IMAGE
+    pub memory: str = DEFAULT_DOCKER_MEMORY
+    pub cpus: str = DEFAULT_DOCKER_CPUS
+    pub pids_limit: u64 = DEFAULT_DOCKER_PIDS_LIMIT
+    pub ttl_secs: u64 = DEFAULT_DOCKER_TTL_SECS
+    pub docker_bin: str = "docker"
+    pub workspace_base_dir: str = DEFAULT_DOCKER_BASE_DIR
+}
+
+pub struct DockerRunOut {
+    pub exit_code: i64
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool = false
+    pub cancelled: bool = false
+    pub truncated: bool = false
+    pub utf8_valid: bool = true
+}
+
+/// Narrow process execution seam for Docker CLI invocations so unit tests can
+/// run offline with full determinism while production uses `DockerExec.Live`.
+pub shareable service DockerExec {
+    fn invoke(
+        bin: str,
+        args: [str],
+        stdin: Option<str>,
+        timeout_ms: u64,
+        max_bytes: u64,
+    ) -> DockerRunOut fails { harness.agents.SandboxError }
+}
+
+priv fn exit_to_i64(ex: std.sys.Exit) -> i64 {
+    match ex {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128i64 + number.to_i64(),
+        .Unknown => 1i64,
+    }
+}
+
+/// Live Docker CLI runner backed by `std.sys.Process` (shell-free argv).
+pub layer DockerExec.Live: DockerExec needs { std.sys.Process } {
+    fn invoke(
+        bin: str,
+        args: [str],
+        stdin: Option<str>,
+        timeout_ms: u64,
+        max_bytes: u64,
+    ) -> DockerRunOut fails { harness.agents.SandboxError } {
+        let cmd = std.sys.command(bin)
+        for a in args {
+            std.sys.arg(mut cmd, a)
+        }
+        let eff_timeout = if timeout_ms == 0u64 { DEFAULT_EXEC_TIMEOUT_MS } else { timeout_ms }
+        std.sys.timeout(mut cmd, eff_timeout * 1000000u64)
+        let eff_max = if max_bytes == 0u64 { DEFAULT_OUTPUT_MAX_BYTES } else { max_bytes }
+
+        if stdin is .Some(input) {
+            let child = match try std.sys.spawn_stdin(cmd) {
+                .Ok(c) => move c,
+                .Err(_) => fail .Failed { message: "failed to spawn docker process" },
+            }
+            if (try child.write_all(std.bytes.of_str(input))) is .Err(_) {
+                child.abort()
+                fail .Failed { message: "failed to write stdin to docker process" }
+            }
+            child.close_stdin()
+            let out = match try child.close() {
+                .Ok(o) => move o,
+                .Err(err) => {
+                    if err.kind is .Other { code } && code == std.os.ECANCELED {
+                        return DockerRunOut { exit_code: -1i64, stdout: "", stderr: "", cancelled: true }
+                    }
+                    fail .Failed { message: "docker process failed" }
+                }
+            }
+            let (stdout_t, trunc_o) = truncate_utf8_tail(out.stdout, eff_max)
+            let (stderr_t, trunc_e) = truncate_utf8_tail(out.stderr, eff_max)
+            return DockerRunOut {
+                exit_code: exit_to_i64(out.status),
+                stdout: move stdout_t,
+                stderr: move stderr_t,
+                timed_out: out.timed_out,
+                cancelled: false,
+                truncated: trunc_o || trunc_e,
+                utf8_valid: true,
+            }
+        }
+
+        // Probe slightly over `eff_max` so we can detect truncation accurately.
+        let read_cap = if eff_max < 16777216u64 { eff_max + 4096u64 } else { eff_max }
+        let res = match try std.sys.run_bytes(cmd, read_cap) {
+            .Ok(r) => move r,
+            .Err(err) => {
+                if err.kind is .Other { code } && code == std.os.ECANCELED {
+                    return DockerRunOut { exit_code: -1i64, stdout: "", stderr: "", cancelled: true }
+                }
+                fail .Failed { message: "failed to run docker command" }
+            }
+        }
+        let (raw_out, utf8_valid) = match try std.text.from_utf8_slice(res.stdout) {
+            .Ok(s) => (move s, true),
+            .Err(_) => (std.text.from_utf8_lossy(res.stdout), false),
+        }
+        let raw_err = std.text.from_utf8_lossy(res.stderr)
+        let (stdout_t, trunc_o) = truncate_utf8_tail(raw_out, eff_max)
+        let (stderr_t, trunc_e) = truncate_utf8_tail(raw_err, eff_max)
+        DockerRunOut {
+            exit_code: exit_to_i64(res.status),
+            stdout: move stdout_t,
+            stderr: move stderr_t,
+            timed_out: res.timed_out,
+            cancelled: false,
+            truncated: res.truncated || trunc_o || trunc_e,
+            utf8_valid,
+        }
+    }
+}
+
+/// Resolves the deterministic unique Docker container name for a config.
+pub fn resolve_docker_name(cfg: DockerConfig) -> str {
+    if cfg.container_name.len() > 0u64 {
+        cfg.container_name.clone()
+    } else {
+        "agentred-${cfg.run_id}"
+    }
+}
+
+/// Validates Docker configuration eagerly before spawning a container.
+pub fn validate_docker_config(cfg: DockerConfig) fails { harness.agents.SandboxError } {
+    let _ = validate_run_id(cfg.run_id)?
+    let cname = resolve_docker_name(cfg)
+    let _ = validate_run_id(cname)?
+    if cfg.image.len() == 0u64 || cfg.image.len() > 256u64 || cfg.image.starts_with("-") || cfg.image.contains(" ") {
+        fail .Failed { message: "invalid docker image" }
+    }
+    if cfg.docker_bin.len() == 0u64 || cfg.docker_bin.starts_with("-") || cfg.docker_bin.contains(" ") {
+        fail .Failed { message: "invalid docker binary path" }
+    }
+    if cfg.pids_limit < 16u64 || cfg.pids_limit > 4096u64 {
+        fail .Failed { message: "docker pids_limit must be between 16 and 4096" }
+    }
+    if cfg.ttl_secs == 0u64 || cfg.ttl_secs > 86400u64 {
+        fail .Failed { message: "docker ttl_secs must be between 1 and 86400" }
+    }
+    if !cfg.workspace_base_dir.starts_with("/") || cfg.workspace_base_dir == "/" || cfg.workspace_base_dir.contains("..") {
+        fail .Failed { message: "invalid docker workspace_base_dir" }
+    }
+}
+
+/// Builds the hardened `docker run` argument vector with `--rm` and unique `--name`.
+pub fn build_docker_run_args(cfg: DockerConfig) -> Vec<str> {
+    let cname = resolve_docker_name(cfg)
+    [
+        "run",
+        "-d",
+        "--rm",
+        "--name",
+        move cname,
+        "--network=none",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--memory=${cfg.memory}",
+        "--cpus=${cfg.cpus}",
+        "--pids-limit=${cfg.pids_limit}",
+        "--label",
+        "agentred.managed=true",
+        "--label",
+        "agentred.runId=${cfg.run_id}",
+        cfg.image.clone(),
+        "sleep",
+        "${cfg.ttl_secs}",
+    ]
+}
+
+@derive(Copy, Eq)
+enum StatKind { Missing, File, Dir, Symlink, Other }
+
+priv fn inspect_docker_path(bin: str, cid: str, abs_path: str) -> (StatKind, u64) needs { DockerExec } fails { harness.agents.SandboxError } {
+    let res = DockerExec.invoke(
+        bin,
+        ["exec", cid.clone(), "stat", "-c", "%F:%s", "--", abs_path.clone()],
+        .None,
+        10000u64,
+        4096u64,
+    )?
+    if res.exit_code != 0i64 {
+        return (.Missing, 0u64)
+    }
+    let trimmed = res.stdout.trim()
+    let colon = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), 0x3au8)
+    let kind_str = if colon < trimmed.len() { trimmed[0u64..colon] } else { trimmed[0u64..trimmed.len()] }
+    let size: u64 = if colon + 1u64 < trimmed.len() {
+        let parsed: Option<u64> = try std.num.parse_u64(trimmed[colon + 1u64..trimmed.len()].trim())
+        match parsed { .Some(n) => n, .None => 0u64 }
+    } else {
+        0u64
+    }
+    if kind_str.contains("symbolic link") || kind_str == "symlink" { return (.Symlink, size) }
+    if kind_str.contains("directory") || kind_str == "dir" { return (.Dir, size) }
+    if kind_str.contains("regular") || kind_str == "file" { return (.File, size) }
+    (.Other, size)
+}
+
+priv fn assert_safe_docker_path(
+    bin: str,
+    cid: str,
+    root: str,
+    segs: [str],
+    for_read: bool,
+) needs { DockerExec } fails { harness.agents.SandboxError } {
+    let (rk, _) = inspect_docker_path(bin, cid, root)?
+    if rk == .Symlink { fail .Denied }
+    if rk != .Dir { fail .Failed { message: "docker workspace root is missing or not a directory" } }
+
+    let cur = root.clone()
+    for i in 0u64..segs.len() {
+        cur.push("/")
+        cur.push(segs[i])
+        let is_leaf = i + 1u64 == segs.len()
+        let (k, sz) = inspect_docker_path(bin, cid, cur)?
+        if k == .Missing {
+            if for_read { fail .Failed { message: "file not found" } }
+            return
+        }
+        if k == .Symlink { fail .Denied }
+        if !is_leaf {
+            if k != .Dir { fail .Denied }
+        } else {
+            if k != .File { fail .Denied }
+            if for_read && sz > MAX_FILE_BYTES {
+                fail .Failed { message: "file exceeds max file byte limit" }
+            }
+        }
+    }
+}
+
+struct DockerState {
+    docker_bin: str
+    container_id: str
+    container_name: str
+    workspace_root: str
+    exec_seq: u64
+    closed: bool
+}
+
+/// Shareable handle to a live hardened Docker sandbox container.
+pub struct DockerHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<DockerState>>
+}
+
+priv fn cleanup_docker_by_target(bin: str, target: str) needs { DockerExec } {
+    if (try DockerExec.invoke(bin, ["rm", "-f", target.clone()], .None, 15000u64, 4096u64)) is .Err(_) {}
+}
+
+pub fn DockerHandle.open(cfg: DockerConfig) -> DockerHandle needs { DockerExec } fails { harness.agents.SandboxError } {
+    validate_docker_config(cfg)?
+    let cname = resolve_docker_name(cfg)
+    let run_args = build_docker_run_args(cfg)
+    let created = match try DockerExec.invoke(cfg.docker_bin, run_args, .None, 30000u64, 4096u64) {
+        .Ok(out) => move out,
+        .Err(err) => {
+            cleanup_docker_by_target(cfg.docker_bin, cname)
+            fail move err
+        }
+    }
+    if created.cancelled {
+        cleanup_docker_by_target(cfg.docker_bin, cname)
+        fail .Ambiguous
+    }
+    if created.timed_out {
+        // Container may have been created before `docker run` timed out; remove by unique name.
+        cleanup_docker_by_target(cfg.docker_bin, cname)
+        fail .Timeout
+    }
+    if created.exit_code != 0i64 {
+        cleanup_docker_by_target(cfg.docker_bin, cname)
+        fail .Failed { message: "docker run failed with exit ${created.exit_code}" }
+    }
+    let cid_raw = created.stdout.trim()
+    let nl = std.bytes.find_byte(cid_raw, 0u64, cid_raw.len(), 0x0au8)
+    let cid = cid_raw[0u64..nl].trim()
+    if cid.len() == 0u64 || cid.contains(" ") {
+        cleanup_docker_by_target(cfg.docker_bin, cname)
+        fail .Failed { message: "docker run did not return a valid container ID" }
+    }
+    let root = "${cfg.workspace_base_dir}/${cfg.run_id}"
+
+    // Verify base dir is not a symlink and create isolated workspace root.
+    let setup_res = try {
+        let (bk, _) = inspect_docker_path(cfg.docker_bin, cid, cfg.workspace_base_dir)?
+        if bk == .Symlink { fail .Denied }
+        if bk != .Missing && bk != .Dir { fail .Failed { message: "workspace base is not a directory" } }
+        let mk = DockerExec.invoke(cfg.docker_bin, ["exec", cid.clone(), "mkdir", "-p", "--", root.clone()], .None, 10000u64, 4096u64)?
+        if mk.exit_code != 0i64 { fail .Failed { message: "failed to create workspace directory in container" } }
+        let (rk, _) = inspect_docker_path(cfg.docker_bin, cid, root)?
+        if rk == .Symlink { fail .Denied }
+        if rk != .Dir { fail .Failed { message: "failed to verify workspace directory in container" } }
+    }
+    if setup_res is .Err(err) {
+        cleanup_docker_by_target(cfg.docker_bin, cid)
+        fail move err
+    }
+
+    let st = DockerState {
+        docker_bin: cfg.docker_bin.clone(),
+        container_id: move cid,
+        container_name: move cname,
+        workspace_root: move root,
+        exec_seq: 0u64,
+        closed: false,
+    }
+    DockerHandle { state: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn DockerHandle.container_id(h: DockerHandle) -> str {
+    std.sync.Shared.with_mutex(h.state) { st => st.container_id.clone() }
+}
+
+pub fn DockerHandle.release(move h: DockerHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+priv fn DockerHandle.snapshot_open(h: DockerHandle) -> (str, str, str) fails { harness.agents.SandboxError } {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.closed { fail .Closed }
+        (st.docker_bin.clone(), st.container_id.clone(), st.workspace_root.clone())
+    }
+}
+
+priv fn DockerHandle.next_exec_seq(h: DockerHandle) -> u64 {
+    std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.exec_seq += 1u64
+        st.exec_seq
+    }
+}
+
+/// Kills a timed-out or cancelled command inside the container using its recorded PID.
+/// If process termination cannot be confirmed, force-removes the container and marks it closed
+/// so a runaway background process can never keep mutating workspace files.
+priv fn kill_in_container_or_destroy(handle: DockerHandle, bin: str, cid: str, pidfile: str) needs { DockerExec } {
+    let kill_script = "p=$$(cat \"$$1\" 2>/dev/null || true); rm -f \"$$1\"; if [ -z \"$$p\" ]; then exit 1; fi; kill -KILL -\"$$p\" \"$$p\" 2>/dev/null || true; sleep 0.05; if kill -0 \"$$p\" 2>/dev/null; then exit 1; fi; exit 0"
+    let killed = match try DockerExec.invoke(
+        bin,
+        ["exec", cid.clone(), "sh", "-c", move kill_script, "agentred-kill", pidfile.clone()],
+        .None,
+        5000u64,
+        1024u64,
+    ) {
+        .Ok(r) => !r.timed_out && !r.cancelled && r.exit_code == 0i64,
+        .Err(_) => false,
+    }
+    if !killed {
+        cleanup_docker_by_target(bin, cid)
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}
+
+pub layer DockerSandbox(handle: DockerHandle): harness.agents.Sandbox needs { DockerExec } {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        let (bin, cid, root) = handle.snapshot_open()?
+        let segs = validate_rel_path(path)?
+        assert_safe_docker_path(bin, cid, root, segs, true)?
+        let abs = "$root/$path"
+        let res = DockerExec.invoke(bin, ["exec", cid, "cat", "--", abs], .None, DEFAULT_EXEC_TIMEOUT_MS, MAX_FILE_BYTES + 1u64)?
+        if res.cancelled { fail .Ambiguous }
+        if res.timed_out { fail .Timeout }
+        if res.exit_code != 0i64 { fail .Failed { message: "failed to read file from container" } }
+        if !res.utf8_valid {
+            fail .Failed { message: "file is not valid UTF-8" }
+        }
+        if res.truncated || res.stdout.len() > MAX_FILE_BYTES {
+            fail .Failed { message: "file exceeds max file byte limit" }
+        }
+        move res.stdout
+    }
+
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        let (bin, cid, root) = handle.snapshot_open()?
+        if text.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        let segs = validate_rel_path(path)?
+        assert_safe_docker_path(bin, cid, root, segs, false)?
+        let dir_rel = posix_dirname(path)
+        if dir_rel.len() > 0u64 {
+            let parent = "$root/$dir_rel"
+            let mk = DockerExec.invoke(bin, ["exec", cid.clone(), "mkdir", "-p", "--", parent], .None, 15000u64, 4096u64)?
+            if mk.exit_code != 0i64 { fail .Failed { message: "failed to create parent directory in container" } }
+        }
+        let abs = "$root/$path"
+        let res = DockerExec.invoke(bin, ["exec", "-i", cid, "tee", "--", abs], .Some(text.clone()), DEFAULT_EXEC_TIMEOUT_MS, 4096u64)?
+        if res.cancelled { fail .Ambiguous }
+        if res.timed_out { fail .Timeout }
+        if res.exit_code != 0i64 { fail .Failed { message: "failed to write file in container" } }
+    }
+
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        let (bin, cid, root) = handle.snapshot_open()?
+        let empty_segs: Vec<str> = []
+        assert_safe_docker_path(bin, cid, root, empty_segs, true)?
+        let res = DockerExec.invoke(bin, ["exec", cid, "find", root.clone(), "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-print"], .None, 15000u64, MAX_FILE_BYTES)?
+        if res.cancelled { fail .Ambiguous }
+        if res.timed_out { fail .Timeout }
+        if res.exit_code != 0i64 { fail .Failed { message: "failed to list files in container" } }
+        // A shortened listing would make files look deleted.
+        if res.truncated { fail .Failed { message: "too many files to list in container" } }
+        let prefix = "$root/"
+        let files: Vec<str> = []
+        let at: u64 = 0u64
+        let raw = std.bytes.of_str(res.stdout)
+        while at < raw.len() {
+            let start = at
+            let end = std.bytes.next_line(raw, mut at)
+            if end > start {
+                let line = std.text.from_utf8_lossy(raw[start..end])
+                if line.starts_with(prefix) {
+                    files.push(line[prefix.len()..line.len()].clone())
+                }
+            }
+        }
+        files.sort()
+        move files
+    }
+
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        let (bin, cid, root) = handle.snapshot_open()?
+        validate_exec_cmd(cmd, args)?
+        let seq = handle.next_exec_seq()
+        let pidfile = "/tmp/.agentred-exec-$seq.pid"
+        let docker_args: Vec<str> = [
+            "exec", "-w", root, cid.clone(),
+            "sh", "-c", "echo $$$$ > \"$$1\" && shift && exec \"$$@\"",
+            "agentred-exec", pidfile.clone(), cmd.clone(),
+        ]
+        for a in args { docker_args.push(a.clone()) }
+        let res = DockerExec.invoke(bin, docker_args, .None, timeout_ms, max_bytes)?
+        if res.cancelled {
+            kill_in_container_or_destroy(handle, bin, cid, pidfile)
+            fail .Ambiguous
+        }
+        if res.timed_out {
+            kill_in_container_or_destroy(handle, bin, cid, pidfile)
+            fail .Timeout
+        }
+        harness.agents.ExecResult {
+            exit_code: res.exit_code,
+            stdout: move res.stdout,
+            stderr: move res.stderr,
+            truncated: res.truncated,
+        }
+    }
+
+    fn close() fails { harness.agents.SandboxError } {
+        let (already, bin, cid, cname) = std.sync.Shared.with_mutex(handle.state) { st =>
+            (st.closed, st.docker_bin.clone(), st.container_id.clone(), st.container_name.clone())
+        }
+        if already { return }
+        let target = if cid.len() > 0u64 { cid } else { cname }
+        let res = DockerExec.invoke(bin, ["rm", "-f", target], .None, 15000u64, 4096u64)?
+        if res.exit_code != 0i64 && !res.stderr.contains("No such container") {
+            fail .Failed { message: "docker rm failed with exit ${res.exit_code}" }
+        }
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}

@@ -1,0 +1,11 @@
+namespace harness.agents
+pub fn main() needs { std.sys.Stdio } {
+    let a = Agent { name: "writer", model: "demo", instructions: "Be brief." }
+    let runner = Runner { agents: [move a] }
+    let reply = ModelReply { provider: "local", model: "demo", text: "Hello" }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled,
+              Toolbox.None, std.tasks.Tasks.Deterministic, Model.Script([move reply]) } {
+        let out = runner.run("hello", "Greet me")
+        std.sys.Stdio.eprintln(out.text)
+    }
+}

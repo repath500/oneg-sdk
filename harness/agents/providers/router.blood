@@ -1,0 +1,1105 @@
+/// Ordered provider array with failover, cheapest/fastest/round-robin selection,
+/// per-route model names, circuit breaking, retry-after cooldowns, streaming SSE
+/// over `http.Client`, edge environment secret loading, and micro-dollar quoting.
+///
+/// Implements the shared `harness.agents.Model` service seam.
+namespace harness.agents.providers
+
+const DEFAULT_TIMEOUT_MS: u64 = 60000u64
+const DEFAULT_TOTAL_TIMEOUT_MS: u64 = 600000u64
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 10000u64
+const DEFAULT_FAILURE_THRESHOLD: u64 = 2u64
+const DEFAULT_COOLDOWN_MS: u64 = 30000u64
+const DEFAULT_MAX_RETRIES: u64 = 2u64
+const DEFAULT_BASE_RETRY_MS: u64 = 250u64
+const DEFAULT_MAX_RETRY_WAIT_MS: u64 = 10000u64
+const READ_CHUNK_BYTES: u64 = 16384u64
+const MAX_NON_STREAM_BYTES: u64 = 2097152u64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RoutingStrategy {
+    Failover
+    Cheapest
+    Fastest
+    RoundRobin
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CircuitState {
+    Closed
+    Open { until_ms: u64 }
+    HalfOpen
+}
+
+pub struct ProviderRoute {
+    pub label: str = ""
+    pub vendor: str
+    /// Optional per-route model override; if empty, uses `request.model`.
+    pub model: str = ""
+    /// Optional custom base URL (required for `openai-compatible`, optional for compatible presets).
+    pub base_url: Option<str> = .None
+    /// Required for `openrouter` (pinned upstream provider slug).
+    pub upstream: Option<str> = .None
+    /// Optional override for the environment variable name holding the API key.
+    pub key_env: Option<str> = .None
+    /// Optional explicit redacted API key (read at the edge, never logged or serialized).
+    pub api_key: Option<std.Redacted<str>> = .None
+    /// Optional explicit price card; falls back to `repo_price_for_model` only (never invented).
+    pub price: Option<PriceCard> = .None
+    pub weight: u64 = 1u64
+    /// Per-request headers and idle timeout (default 60s).
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS
+    /// Total end-to-end generation timeout (default 10 minutes).
+    pub total_timeout_ms: u64 = DEFAULT_TOTAL_TIMEOUT_MS
+    pub connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS
+    pub stream: bool = true
+}
+
+pub struct RouterConfig {
+    pub routes: Vec<ProviderRoute>
+    pub strategy: RoutingStrategy = .Failover
+    pub failure_threshold: u64 = DEFAULT_FAILURE_THRESHOLD
+    pub cooldown_ms: u64 = DEFAULT_COOLDOWN_MS
+    /// Bounded retry rounds for safe pre-send/429/5xx errors when all routes fail (default 2).
+    pub max_retries: u64 = DEFAULT_MAX_RETRIES
+    /// Base backoff delay for retries without Retry-After (default 250ms).
+    pub base_retry_ms: u64 = DEFAULT_BASE_RETRY_MS
+    /// Maximum wait honoured for Retry-After or backoff (default 10s).
+    pub max_retry_wait_ms: u64 = DEFAULT_MAX_RETRY_WAIT_MS
+    pub sse_limits: SseLimits = SseLimits {}
+}
+
+@derive(Eq, std.Json)
+pub struct RouteTelemetry {
+    pub label: str
+    pub vendor: str
+    pub model: str
+    pub calls: u64
+    pub successes: u64
+    pub failures: u64
+    pub consecutive_failures: u64
+    pub ema_latency_ms: Option<u64>
+    pub circuit: CircuitState
+}
+
+@derive(Eq, std.Json)
+pub struct RouterTelemetry {
+    pub strategy: RoutingStrategy
+    pub total_calls: u64
+    pub total_failovers: u64
+    pub routes: Vec<RouteTelemetry>
+}
+
+struct RouteRuntime {
+    index: u64
+    label: str
+    preset: VendorPreset
+    base_url: str
+    model: str
+    upstream: Option<str>
+    key_env: str
+    fallback_key_env: str
+    api_key: Option<std.Redacted<str>>
+    price: Option<PriceCard>
+    weight: u64
+    timeout_ms: u64
+    total_timeout_ms: u64
+    connect_timeout_ms: u64
+    stream: bool
+    calls: u64
+    successes: u64
+    failures: u64
+    consecutive_failures: u64
+    ema_latency_ms: Option<u64>
+    circuit: CircuitState
+    current_weight: i64
+}
+
+struct RouterState {
+    routes: Vec<RouteRuntime>
+    strategy: RoutingStrategy
+    failure_threshold: u64
+    cooldown_ms: u64
+    max_retries: u64
+    base_retry_ms: u64
+    max_retry_wait_ms: u64
+    sse_limits: SseLimits
+    total_calls: u64
+    total_failovers: u64
+    rr_cursor: u64
+    has_uniform_weights: bool
+}
+
+/// Validates a `RouterConfig` eagerly and builds initial runtime state.
+pub fn validate_router_config(move config: RouterConfig) -> RouterState fails { harness.agents.ModelError } {
+    if config.routes.len() == 0u64 {
+        fail .InvalidRequest { message: "provider router requires at least one route" }
+    }
+    let threshold = if config.failure_threshold == 0u64 { 1u64 } else { config.failure_threshold }
+    let cooldown = if config.cooldown_ms < 10u64 { 10u64 } else { config.cooldown_ms }
+
+    let runtimes: Vec<RouteRuntime> = []
+    let first_weight: u64 = 0u64
+    let uniform = true
+
+    let idx: u64 = 0u64
+    for r in move config.routes {
+        let .Some(preset) = lookup_vendor(r.vendor) else {
+            fail .InvalidRequest { message: "unsupported provider vendor: ${r.vendor}" }
+        }
+        let raw_base = match r.base_url {
+            .Some(u) => {
+                if !preset.allows_custom_base_url && u != preset.base_url {
+                    // Allow loopback override for testing or explicitly matching base_url.
+                    if !u.starts_with("http://127.0.0.1") && !u.starts_with("http://localhost") {
+                        fail .InvalidRequest { message: "custom base_url is not supported for vendor ${preset.id}" }
+                    }
+                }
+                move u
+            }
+            .None => preset.base_url.clone(),
+        }
+        let base_url = validate_base_url(raw_base)?
+        let upstream: Option<str> = match r.upstream {
+            .Some(u) => {
+                if !preset.requires_upstream {
+                    fail .InvalidRequest { message: "upstream is only supported for openrouter" }
+                }
+                if !is_valid_upstream(u) {
+                    fail .InvalidRequest { message: "invalid openrouter upstream slug" }
+                }
+                .Some(move u)
+            }
+            .None => {
+                if preset.requires_upstream {
+                    fail .InvalidRequest { message: "openrouter route requires an upstream provider slug" }
+                }
+                .None
+            }
+        }
+        let key_env = match r.key_env {
+            .Some(k) if k.len() > 0u64 => move k,
+            _ => preset.key_env.clone(),
+        }
+        let label = if r.label.len() > 0u64 {
+            move r.label
+        } else if r.model.len() > 0u64 {
+            "${preset.id}/${r.model}"
+        } else {
+            preset.id.clone()
+        }
+        let w = if r.weight == 0u64 { 1u64 } else { r.weight }
+        if idx == 0u64 {
+            first_weight = w
+        } else if w != first_weight {
+            uniform = false
+        }
+        let timeout_ms = if r.timeout_ms == 0u64 { DEFAULT_TIMEOUT_MS } else { r.timeout_ms }
+        let raw_total = if r.total_timeout_ms == 0u64 { DEFAULT_TOTAL_TIMEOUT_MS } else { r.total_timeout_ms }
+        let total_timeout_ms = if raw_total < timeout_ms { timeout_ms } else { raw_total }
+        let connect_ms = if r.connect_timeout_ms == 0u64 { DEFAULT_CONNECT_TIMEOUT_MS } else { r.connect_timeout_ms }
+
+        runtimes.push(RouteRuntime {
+            index: idx,
+            label: move label,
+            preset: move preset,
+            base_url: move base_url,
+            model: move r.model,
+            upstream: move upstream,
+            key_env: move key_env,
+            fallback_key_env: match lookup_vendor(r.vendor) {
+                .Some(p) => move p.fallback_key_env,
+                .None => "",
+            },
+            api_key: move r.api_key,
+            price: r.price,
+            weight: w,
+            timeout_ms,
+            total_timeout_ms,
+            connect_timeout_ms: connect_ms,
+            stream: r.stream,
+            calls: 0u64,
+            successes: 0u64,
+            failures: 0u64,
+            consecutive_failures: 0u64,
+            ema_latency_ms: .None,
+            circuit: .Closed,
+            current_weight: 0i64,
+        })
+        idx += 1u64
+    }
+
+    RouterState {
+        routes: move runtimes,
+        strategy: config.strategy,
+        failure_threshold: threshold,
+        cooldown_ms: cooldown,
+        max_retries: config.max_retries,
+        base_retry_ms: config.base_retry_ms,
+        max_retry_wait_ms: if config.max_retry_wait_ms == 0u64 { DEFAULT_MAX_RETRY_WAIT_MS } else { config.max_retry_wait_ms },
+        sse_limits: config.sse_limits,
+        total_calls: 0u64,
+        total_failovers: 0u64,
+        rr_cursor: 0u64,
+        has_uniform_weights: uniform,
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000u64
+}
+
+priv fn effective_circuit(c: CircuitState, cur_ms: u64) -> CircuitState {
+    match c {
+        .Open { until_ms } => if cur_ms >= until_ms { .HalfOpen } else { .Open { until_ms } },
+        other => other,
+    }
+}
+
+priv fn effective_model_for(route: RouteRuntime, request: harness.agents.ModelRequest) -> str {
+    if route.model.len() > 0u64 { route.model.clone() } else { request.model.clone() }
+}
+
+priv fn effective_price_for(route: RouteRuntime, model: str) -> Option<PriceCard> {
+    let card = match route.price {
+        .Some(c) => c,
+        .None => match repo_price_for_model(model) { .Some(c) => c, .None => return .None },
+    }
+    // Anthropic requests write a five-minute cache, billed at 1.25x the input rate.
+    if route.preset.codec == .AnthropicMessages && card.cache_write_micros_per_m is .None {
+        card.cache_write_micros_per_m = .Some(card.input_micros_per_m + (card.input_micros_per_m + 3u64) / 4u64)
+    }
+    .Some(card)
+}
+
+/// Resolves API keys from `std.sys.Env` at the edge when constructing a `RouterConfig`.
+/// Never logs, echoes, or puts keys in errors. Leaves already-supplied `api_key` untouched.
+pub fn resolve_env_keys(move config: RouterConfig) -> RouterConfig needs { std.sys.Env } {
+    for r in mut config.routes {
+        if r.api_key is .Some(_) { continue }
+        let .Some(preset) = lookup_vendor(r.vendor) else { continue }
+        let primary_env = match r.key_env {
+            .Some(k) if k.len() > 0u64 => k.clone(),
+            _ => preset.key_env.clone(),
+        }
+        if primary_env.len() > 0u64 {
+            if std.sys.Env.var(primary_env) is .Some(val) {
+                if (try validate_api_key(val)) is .Ok(redacted) {
+                    r.api_key = .Some(move redacted)
+                    continue
+                }
+            }
+        }
+        if preset.fallback_key_env.len() > 0u64 {
+            if std.sys.Env.var(preset.fallback_key_env) is .Some(val) {
+                if (try validate_api_key(val)) is .Ok(redacted) {
+                    r.api_key = .Some(move redacted)
+                }
+            }
+        }
+    }
+    move config
+}
+
+/// Checks that a route has its required redacted API key already resolved at the edge.
+priv fn check_route_api_key(route: RouteRuntime) -> Option<std.Redacted<str>> fails { harness.agents.ModelError } {
+    if route.api_key is .Some(k) {
+        return .Some(k.clone())
+    }
+    if route.preset.requires_key {
+        fail .Auth
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+struct Candidate {
+    index: u64
+    was_half_open: bool
+}
+
+priv fn compare_latency_opt(a: Option<u64>, b: Option<u64>, idx_a: u64, idx_b: u64) -> i64 {
+    match (a, b) {
+        (.None, .None) => if idx_a < idx_b { -1i64 } else { 1i64 },
+        (.None, .Some(_)) => -1i64,
+        (.Some(_), .None) => 1i64,
+        (.Some(la), .Some(lb)) => {
+            if la < lb { -1i64 }
+            else if la > lb { 1i64 }
+            else if idx_a < idx_b { -1i64 }
+            else { 1i64 }
+        }
+    }
+}
+
+priv fn select_candidates(mut state: RouterState, cur_ms: u64, request: harness.agents.ModelRequest) -> Vec<Candidate> {
+    let healthy: Vec<Candidate> = []
+    let open_indices: Vec<u64> = []
+
+    for i in 0u64..state.routes.len() {
+        let eff = effective_circuit(state.routes[i].circuit, cur_ms)
+        match eff {
+            .Open { .. } => open_indices.push(i),
+            .HalfOpen => healthy.push(Candidate { index: i, was_half_open: true }),
+            .Closed => healthy.push(Candidate { index: i, was_half_open: false }),
+        }
+    }
+
+    // If every circuit is open, pick the single route closest to recovery.
+    if healthy.len() == 0u64 {
+        let best_idx = open_indices[0u64]
+        let best_until = match state.routes[best_idx].circuit {
+            .Open { until_ms } => until_ms,
+            _ => 0u64,
+        }
+        for k in 1u64..open_indices.len() {
+            let idx = open_indices[k]
+            let until = match state.routes[idx].circuit {
+                .Open { until_ms } => until_ms,
+                _ => 0u64,
+            }
+            if until < best_until {
+                best_until = until
+                best_idx = idx
+            }
+        }
+        return [Candidate { index: best_idx, was_half_open: true }]
+    }
+
+    match state.strategy {
+        .Failover => return move healthy,
+        .Fastest => {
+            // Insertion sort by EMA latency (untried routes first).
+            for i in 1u64..healthy.len() {
+                let j = i
+                while j > 0u64 {
+                    let a = healthy[j - 1u64]
+                    let b = healthy[j]
+                    let cmp = compare_latency_opt(
+                        state.routes[a.index].ema_latency_ms,
+                        state.routes[b.index].ema_latency_ms,
+                        a.index,
+                        b.index,
+                    )
+                    if cmp > 0i64 {
+                        healthy[j - 1u64] = b
+                        healthy[j] = a
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            return move healthy
+        }
+        .Cheapest => {
+            // Sort by worst-case quoted micro-dollars (unpriced routes last).
+            let quotes: Vec<Option<u64>> = []
+            for c in healthy {
+                let m = effective_model_for(state.routes[c.index], request)
+                let q: Option<u64> = match effective_price_for(state.routes[c.index], m) {
+                    .Some(card) => .Some(quote_request_micros(card, request)),
+                    .None => .None,
+                }
+                quotes.push(q)
+            }
+            for i in 1u64..healthy.len() {
+                let j = i
+                while j > 0u64 {
+                    let qa = quotes[j - 1u64]
+                    let qb = quotes[j]
+                    let swap = match (qa, qb) {
+                        (.None, .Some(_)) => true,
+                        (.Some(ca), .Some(cb)) => {
+                            if ca > cb { true }
+                            else if ca < cb { false }
+                            else {
+                                compare_latency_opt(
+                                    state.routes[healthy[j - 1u64].index].ema_latency_ms,
+                                    state.routes[healthy[j].index].ema_latency_ms,
+                                    healthy[j - 1u64].index,
+                                    healthy[j].index,
+                                ) > 0i64
+                            }
+                        }
+                        _ => false,
+                    }
+                    if swap {
+                        let tmp_c = healthy[j - 1u64]
+                        healthy[j - 1u64] = healthy[j]
+                        healthy[j] = tmp_c
+                        let tmp_q = quotes[j - 1u64]
+                        quotes[j - 1u64] = quotes[j]
+                        quotes[j] = tmp_q
+                        j -= 1u64
+                    } else {
+                        break
+                    }
+                }
+            }
+            return move healthy
+        }
+        .RoundRobin => {
+            if state.has_uniform_weights || healthy.len() == 1u64 {
+                let start = state.rr_cursor % healthy.len()
+                state.rr_cursor += 1u64
+                let rotated: Vec<Candidate> = []
+                for k in 0u64..healthy.len() {
+                    rotated.push(healthy[(start + k) % healthy.len()])
+                }
+                return move rotated
+            }
+            // Smooth weighted round-robin over healthy routes.
+            let total_w: i64 = 0i64
+            let best_pos: u64 = 0u64
+            for k in 0u64..healthy.len() {
+                let idx = healthy[k].index
+                let w = state.routes[idx].weight.to_i64()
+                total_w += w
+                state.routes[idx].current_weight += w
+                if state.routes[idx].current_weight > state.routes[healthy[best_pos].index].current_weight {
+                    best_pos = k
+                }
+            }
+            let picked = healthy[best_pos]
+            state.routes[picked.index].current_weight -= total_w
+            let ordered: Vec<Candidate> = [picked]
+            for k in 0u64..healthy.len() {
+                if k != best_pos { ordered.push(healthy[k]) }
+            }
+            return move ordered
+        }
+    }
+}
+
+/// Classifies `http.RequestError` conservatively for billing safety.
+/// Only `Connect`, `Dns`, `Tls`, and `Timeout.Connect` are guaranteed pre-send and safe to retry.
+/// `Transport` and `BodyRead` (including connection drop while waiting for headers) are ALWAYS `Ambiguous`.
+priv fn classify_request_error(err: http.RequestError) -> harness.agents.ModelError {
+    match err {
+        .Cancelled => .Cancelled,
+        .Connect { .. } => .Retryable { message: "provider connection failed" },
+        .Dns { .. } => .Retryable { message: "provider DNS lookup failed" },
+        .Tls { .. } => .Retryable { message: "provider TLS handshake failed" },
+        .Timeout { phase } => match phase {
+            .Connect => .Retryable { message: "provider connect timed out" },
+            _ => .Ambiguous { message: "provider request timed out after send" },
+        },
+        .InvalidUrl { .. } | .InvalidHeader { .. } | .Insecure | .PrivateAddress { .. } |
+        .Downgrade { .. } | .BadRedirect { .. } | .TooManyRedirects { .. } => {
+            .InvalidRequest { message: "provider request rejected by transport policy" }
+        }
+        .Transport { .. } | .BodyRead { .. } => {
+            .Ambiguous { message: "provider connection dropped after request may have been sent" }
+        }
+    }
+}
+
+priv fn classify_client_error(err: http.ClientError, after_ok_headers: bool) -> harness.agents.ModelError {
+    match err {
+        .Request { kind, .. } => {
+            if after_ok_headers {
+                if kind is .Cancelled { return .Cancelled }
+                return .Ambiguous { message: "provider stream failed after HTTP 200" }
+            }
+            classify_request_error(kind)
+        }
+        .Response { status, kind, .. } => {
+            if after_ok_headers {
+                return .Ambiguous { message: "provider response failed after HTTP 200" }
+            }
+            match kind {
+                .BodyTooLarge { .. } => {
+                    if status == 200u16 {
+                        .Ambiguous { message: "provider HTTP 200 response exceeded size limit" }
+                    } else {
+                        .InvalidRequest { message: "provider error response exceeded size limit" }
+                    }
+                }
+                _ => {
+                    if status == 401u16 || status == 403u16 { .Auth }
+                    else if status == 429u16 { .RateLimited { retry_after_ms: 0u64 } }
+                    else if status == 504u16 { .Ambiguous { message: "provider gateway timed out (HTTP 504)" } }
+                    else if status == 408u16 || (status >= 500u16 && status <= 599u16) {
+                        .Retryable { message: "provider returned HTTP $status" }
+                    } else {
+                        .InvalidRequest { message: "provider returned HTTP $status" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn build_http_request(
+    route: RouteRuntime,
+    model: str,
+    request: harness.agents.ModelRequest,
+    api_key: Option<std.Redacted<str>>,
+) -> http.ClientRequest fails { harness.agents.ModelError } {
+    let url = match route.preset.codec {
+        .OpenAiChat => "${route.base_url}/chat/completions",
+        .OpenAiResponses => "${route.base_url}/responses",
+        .AnthropicMessages => "${route.base_url}/messages",
+        .GoogleGemini => google_endpoint_url(route.base_url, model, route.stream)?,
+    }
+    let body = match route.preset.codec {
+        .OpenAiChat => encode_openai_chat_request(request, ChatEncodeOpts {
+            provider_id: route.preset.id.clone(),
+            model: model.clone(),
+            stream: route.stream,
+            use_max_tokens_field: route.preset.use_max_tokens_field,
+            openrouter_upstream: route.upstream.clone(),
+        })?,
+        .OpenAiResponses => encode_openai_responses_request(request, ResponsesEncodeOpts {
+            provider_id: route.preset.id.clone(),
+            model: model.clone(),
+            stream: route.stream,
+        })?,
+        .AnthropicMessages => encode_anthropic_request(request, AnthropicEncodeOpts {
+            provider_id: route.preset.id.clone(),
+            model: model.clone(),
+            stream: route.stream,
+        })?,
+        .GoogleGemini => encode_google_request(request, GoogleEncodeOpts {
+            provider_id: route.preset.id.clone(),
+            model: model.clone(),
+            stream: route.stream,
+        })?,
+    }
+
+    let req = http.ClientRequest.post(url)
+        .with_json_body(body)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: route.connect_timeout_ms,
+            headers_ms: route.timeout_ms,
+            total_ms: route.total_timeout_ms,
+            idle_ms: route.timeout_ms,
+        })
+        .with_max_response_bytes(MAX_NON_STREAM_BYTES)
+
+    let accept = if route.stream { "text/event-stream" } else { "application/json" }
+    req = match try req.with_header("Accept", accept) {
+        .Ok(r) => move r,
+        .Err(_) => fail .InvalidRequest { message: "failed to set Accept header" },
+    }
+    for pair in route.preset.extra_headers {
+        req = match try req.with_header(pair.0, pair.1) {
+            .Ok(r) => move r,
+            .Err(_) => fail .InvalidRequest { message: "failed to set vendor header" },
+        }
+    }
+    if api_key is .Some(secret) {
+        let key_val = secret.expose()
+        req = match route.preset.auth {
+            .Bearer => match try req.with_bearer(key_val) {
+                .Ok(r) => move r,
+                .Err(_) => fail .Auth,
+            },
+            .AnthropicKey => match try req.with_header("x-api-key", key_val) {
+                .Ok(r) => move r,
+                .Err(_) => fail .Auth,
+            },
+            .GoogleKey => match try req.with_header("x-goog-api-key", key_val) {
+                .Ok(r) => move r,
+                .Err(_) => fail .Auth,
+            },
+        }
+    }
+    move req
+}
+
+/// Unified stream accumulator across all four wire codecs so SSE reading,
+/// billing-safe error mapping, and EOF handling live in one single loop.
+enum StreamAcc {
+    OpenAiChat { acc: ChatStreamAcc }
+    OpenAiResponses { acc: ResponsesStreamAcc }
+    AnthropicMessages { acc: AnthropicStreamAcc }
+    GoogleGemini { acc: GoogleStreamAcc }
+}
+
+priv fn StreamAcc.new(codec: WireCodec, provider_id: str, model: str) -> StreamAcc {
+    match codec {
+        .OpenAiChat => .OpenAiChat { acc: ChatStreamAcc.new(provider_id, model) },
+        .OpenAiResponses => .OpenAiResponses { acc: ResponsesStreamAcc.new(provider_id, model) },
+        .AnthropicMessages => .AnthropicMessages { acc: AnthropicStreamAcc.new(provider_id, model) },
+        .GoogleGemini => .GoogleGemini { acc: GoogleStreamAcc.new(provider_id, model) },
+    }
+}
+
+priv fn StreamAcc.on_frame(
+    move s: StreamAcc,
+    frame: SseFrame,
+    deltas: std.sync.Channel<str>,
+) -> (StreamAcc, Option<harness.agents.ModelError>) {
+    match move s {
+        .OpenAiChat { acc } => {
+            let err: Option<harness.agents.ModelError> = match try acc.on_frame(frame, deltas) {
+                .Ok(_) => .None,
+                .Err(me) => .Some(move me),
+            }
+            (.OpenAiChat { acc: move acc }, move err)
+        }
+        .OpenAiResponses { acc } => {
+            let err: Option<harness.agents.ModelError> = match try acc.on_frame(frame, deltas) {
+                .Ok(_) => .None,
+                .Err(me) => .Some(move me),
+            }
+            (.OpenAiResponses { acc: move acc }, move err)
+        }
+        .AnthropicMessages { acc } => {
+            let err: Option<harness.agents.ModelError> = match try acc.on_frame(frame, deltas) {
+                .Ok(_) => .None,
+                .Err(me) => .Some(move me),
+            }
+            (.AnthropicMessages { acc: move acc }, move err)
+        }
+        .GoogleGemini { acc } => {
+            let err: Option<harness.agents.ModelError> = match try acc.on_frame(frame, deltas) {
+                .Ok(_) => .None,
+                .Err(me) => .Some(move me),
+            }
+            (.GoogleGemini { acc: move acc }, move err)
+        }
+    }
+}
+
+priv fn StreamAcc.finish(move s: StreamAcc) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    match move s {
+        .OpenAiChat { acc } => acc.finish()?,
+        .OpenAiResponses { acc } => acc.finish()?,
+        .AnthropicMessages { acc } => acc.finish()?,
+        .GoogleGemini { acc } => acc.finish()?,
+    }
+}
+
+/// Maps any post-HTTP-200 failure to `Ambiguous` (preserving `Cancelled`).
+/// Once a provider responds HTTP 200, a paid generation may have occurred even
+/// if no text delta was emitted (for example, tool calls or reasoning only).
+priv fn post_ok_error(err: harness.agents.ModelError, context: str) -> harness.agents.ModelError {
+    if err is .Cancelled { return .Cancelled }
+    .Ambiguous { message: "$context: $err" }
+}
+
+/// Streams SSE chunks from an opened HTTP 200 response through the unified accumulator.
+/// After HTTP 200, EVERY failure (except `Cancelled`) returns `Ambiguous` so the
+/// caller's cost reservation is never falsely released and no failover retries a paid call.
+priv fn read_stream_reply(
+    codec: WireCodec,
+    provider_id: str,
+    model: str,
+    move body: http.BodyHandle,
+    sse_limits: SseLimits,
+    deltas: std.sync.Channel<str>,
+) -> harness.agents.ModelReply needs { http.Client } fails { harness.agents.ModelError } {
+    let dec = SseDecoder.new(sse_limits)
+    let acc = StreamAcc.new(codec, provider_id, model)
+    let frames: Vec<SseFrame> = []
+    let failed_err: Option<harness.agents.ModelError> = .None
+
+    loop {
+        match try http.Client.read_body(mut body, READ_CHUNK_BYTES) {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0u64 {
+                    frames.clear()
+                    if (try dec.feed(chunk.data, mut frames)) is .Err(se) {
+                        failed_err = .Some(.Ambiguous { message: "malformed SSE after HTTP 200: $se" })
+                        break
+                    }
+                    for f in move frames {
+                        let (next_acc, ferr) = acc.on_frame(f, deltas)
+                        acc = move next_acc
+                        if ferr is .Some(me) {
+                            failed_err = .Some(post_ok_error(me, "stream frame error after HTTP 200"))
+                            break
+                        }
+                    }
+                    frames = []
+                    if failed_err is .Some(_) { break }
+                }
+                if chunk.done { break }
+            }
+            .Err(ce) => {
+                failed_err = .Some(classify_client_error(ce, true))
+                break
+            }
+        }
+    }
+    body.close_quiet()
+    if failed_err is .Some(err) { fail move err }
+
+    frames.clear()
+    if (try dec.finish(mut frames)) is .Err(se) {
+        fail .Ambiguous { message: "invalid SSE or UTF-8 EOF after HTTP 200: $se" }
+    }
+    for f in move frames {
+        let (next_acc, ferr) = acc.on_frame(f, deltas)
+        acc = move next_acc
+        if ferr is .Some(me) {
+            fail post_ok_error(me, "stream final frame error after HTTP 200")
+        }
+    }
+    match try acc.finish() {
+        .Ok(reply) => move reply,
+        .Err(me) => fail post_ok_error(me, "incomplete or invalid stream after HTTP 200"),
+    }
+}
+
+priv fn read_json_reply(
+    codec: WireCodec,
+    provider_id: str,
+    model: str,
+    move body: http.BodyHandle,
+    deltas: std.sync.Channel<str>,
+) -> harness.agents.ModelReply needs { http.Client } fails { harness.agents.ModelError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let failed_err: Option<harness.agents.ModelError> = .None
+    loop {
+        match try http.Client.read_body(mut body, READ_CHUNK_BYTES) {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0u64 {
+                    if chunk.data.len() > MAX_NON_STREAM_BYTES || buf.len() > MAX_NON_STREAM_BYTES - chunk.data.len() {
+                        failed_err = .Some(.Ambiguous { message: "provider HTTP 200 body exceeded 2 MiB limit" })
+                        break
+                    }
+                    buf.push_bytes(chunk.data)
+                }
+                if chunk.done { break }
+            }
+            .Err(ce) => {
+                failed_err = .Some(classify_client_error(ce, true))
+                break
+            }
+        }
+    }
+    body.close_quiet()
+    if failed_err is .Some(err) { fail move err }
+    let text = match try buf.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail .Ambiguous { message: "provider HTTP 200 body contained invalid UTF-8" },
+    }
+    let decoded = match codec {
+        .OpenAiChat => try decode_openai_chat_response(text, provider_id, model),
+        .OpenAiResponses => try decode_openai_responses_response(text, provider_id, model),
+        .AnthropicMessages => try decode_anthropic_response(text, provider_id, model),
+        .GoogleGemini => try decode_google_response(text, provider_id, model),
+    }
+    let reply = match move decoded {
+        .Ok(r) => move r,
+        .Err(me) => fail post_ok_error(me, "invalid provider JSON after HTTP 200"),
+    }
+    if reply.text.len() > 0u64 {
+        let _ = deltas.try_send(reply.text.clone())
+    }
+    move reply
+}
+
+/// Executes one attempt against a single provider route over `http.Client`.
+priv fn execute_single_route(
+    route: RouteRuntime,
+    request: harness.agents.ModelRequest,
+    sse_limits: SseLimits,
+    deltas: std.sync.Channel<str>,
+) -> harness.agents.ModelReply needs { http.Client } fails { harness.agents.ModelError } {
+    let model = effective_model_for(route, request)
+    if model.len() == 0u64 || model.len() > 256u64 || has_control_char(model) {
+        fail .InvalidRequest { message: "model must be a non-empty single-line string" }
+    }
+    let api_key = check_route_api_key(route)?
+    let req = build_http_request(route, model, request, api_key)?
+
+    let opened = match try http.Client.open(req) {
+        .Ok(resp) => move resp,
+        .Err(ce) => fail classify_client_error(ce, false),
+    }
+
+    let retry_after_secs = opened.retry_after_secs()
+    let (status, _headers, body) = opened.into_parts()
+
+    if status != 200u16 {
+        body.close_quiet()
+        if status == 401u16 || status == 403u16 {
+            fail .Auth
+        }
+        if status == 429u16 {
+            let ms = match retry_after_secs {
+                .Some(s) => s * 1000u64,
+                .None => 0u64,
+            }
+            fail .RateLimited { retry_after_ms: ms }
+        }
+        if status == 504u16 {
+            fail .Ambiguous { message: "provider gateway timed out (HTTP 504)" }
+        }
+        if status == 408u16 || (status >= 500u16 && status <= 599u16) {
+            fail .Retryable { message: "provider returned HTTP $status" }
+        }
+        fail .InvalidRequest { message: "provider returned HTTP $status" }
+    }
+
+    let reply = if route.stream {
+        read_stream_reply(route.preset.codec, route.preset.id, model, move body, sse_limits, deltas)?
+    } else {
+        read_json_reply(route.preset.codec, route.preset.id, model, move body, deltas)?
+    }
+
+    // Attach the actual cost when a price is known. Without reported usage the
+    // cost stays unknown and the caller keeps its full reservation.
+    if reply.usage.input > 0u64 || reply.usage.output > 0u64 {
+        let card: Option<PriceCard> = match effective_price_for(route, reply.model) {
+            .Some(c) => .Some(c),
+            .None => effective_price_for(route, model),
+        }
+        if card is .Some(c) { reply.cost_micros = .Some(estimate_cost_micros(c, reply.usage)) }
+    }
+    move reply
+}
+
+/// Copies a request while stripping opaque provider state that does not match `provider_id`.
+priv fn strip_foreign_opaque(request: harness.agents.ModelRequest, provider_id: str) -> harness.agents.ModelRequest {
+    let msgs: Vec<harness.agents.Message> = []
+    for m in request.messages {
+        match m {
+            .User { text } => msgs.push(.User { text: text.clone() }),
+            .Tool { id, name, content } => msgs.push(.Tool { id: id.clone(), name: name.clone(), content: content.clone() }),
+            .Assistant { text, calls, opaque } => {
+                let kept: Option<harness.agents.Opaque> = match opaque {
+                    .Some(op) if op.provider == provider_id => .Some(op.clone()),
+                    _ => .None,
+                }
+                msgs.push(.Assistant { text: text.clone(), calls: calls.clone(), opaque: move kept })
+            }
+        }
+    }
+    harness.agents.ModelRequest {
+        model: request.model.clone(),
+        instructions: request.instructions.clone(),
+        messages: move msgs,
+        tools: request.tools.clone(),
+        output_schema: request.output_schema.clone(),
+        max_output_tokens: request.max_output_tokens,
+        turn: request.turn,
+    }
+}
+
+priv fn should_failover(err: harness.agents.ModelError) -> bool {
+    match err {
+        .Retryable { .. } => true,
+        .RateLimited { .. } => true,
+        .Ambiguous { .. } => false,
+        .Cancelled => false,
+        .Auth => false,
+        .InvalidRequest { .. } => false,
+    }
+}
+
+/// Shareable handle allowing callers/tests to inspect router telemetry without leaking secrets.
+pub struct RouterHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<RouterState>>
+}
+
+pub fn RouterHandle.new(move config: RouterConfig) -> RouterHandle fails { harness.agents.ModelError } {
+    let st = validate_router_config(move config)?
+    RouterHandle { state: std.sync.Shared.new_mutex(move st) }
+}
+
+/// Resolves provider keys from `std.sys.Env` once at the edge and constructs a `RouterHandle`.
+pub fn RouterHandle.new_from_env(move config: RouterConfig) -> RouterHandle needs { std.sys.Env } fails { harness.agents.ModelError } {
+    let hydrated = resolve_env_keys(move config)
+    let st = validate_router_config(move hydrated)?
+    RouterHandle { state: std.sync.Shared.new_mutex(move st) }
+}
+
+pub fn RouterHandle.share(h: RouterHandle) -> RouterHandle {
+    RouterHandle { state: h.state.share() }
+}
+
+pub fn RouterHandle.release(move h: RouterHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+pub fn RouterHandle.telemetry(h: RouterHandle) -> RouterTelemetry needs { std.sys.Clock } {
+    let cur_ms = now_ms()
+    std.sync.Shared.with_mutex(h.state) { st =>
+        let rts: Vec<RouteTelemetry> = []
+        for r in st.routes {
+            rts.push(RouteTelemetry {
+                label: r.label.clone(),
+                vendor: r.preset.id.clone(),
+                model: r.model.clone(),
+                calls: r.calls,
+                successes: r.successes,
+                failures: r.failures,
+                consecutive_failures: r.consecutive_failures,
+                ema_latency_ms: r.ema_latency_ms,
+                circuit: effective_circuit(r.circuit, cur_ms),
+            })
+        }
+        RouterTelemetry {
+            strategy: st.strategy,
+            total_calls: st.total_calls,
+            total_failovers: st.total_failovers,
+            routes: move rts,
+        }
+    }
+}
+
+/// Quotes worst-case cost in micro-dollars across ALL configured routes (regardless
+/// of current circuit state, since an open circuit can recover before `complete` runs),
+/// returning `.None` if any configured route is unpriced.
+pub fn RouterHandle.quote_request(h: RouterHandle, request: harness.agents.ModelRequest) -> Option<u64> {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.routes.len() == 0u64 { return .None }
+        let max_cost: u64 = 0u64
+        for r in st.routes {
+            let m = effective_model_for(r, request)
+            let .Some(card) = effective_price_for(r, m) else { return .None }
+            let q = quote_request_micros(card, request)
+            if q > max_cost { max_cost = q }
+        }
+        .Some(max_cost)
+    }
+}
+
+priv fn compute_retry_wait_ms(
+    err: harness.agents.ModelError,
+    attempt: u64,
+    base_ms: u64,
+    max_wait_ms: u64,
+) -> Option<u64> {
+    match err {
+        .RateLimited { retry_after_ms } => {
+            if retry_after_ms > 0u64 {
+                if retry_after_ms > max_wait_ms { return .None }
+                return .Some(retry_after_ms)
+            }
+            let shift = if attempt > 6u64 { 6u64 } else { attempt }
+            let raw = base_ms << shift
+            .Some(if raw > max_wait_ms { max_wait_ms } else { raw })
+        }
+        .Retryable { .. } => {
+            let shift = if attempt > 6u64 { 6u64 } else { attempt }
+            let raw = base_ms << shift
+            .Some(if raw > max_wait_ms { max_wait_ms } else { raw })
+        }
+        _ => .None,
+    }
+}
+
+/// Completes a model request across the configured provider array, with bounded
+/// retries for safe errors (pre-send connect/DNS/TLS, 429 with retry-after, 5xx
+/// excluding 504) and immediate stop on task cancellation.
+pub fn RouterHandle.complete_request(
+    h: RouterHandle,
+    request: harness.agents.ModelRequest,
+    deltas: std.sync.Channel<str>,
+) -> harness.agents.ModelReply needs { http.Client, std.sys.Clock, std.tasks.Tasks } fails { harness.agents.ModelError } {
+    let (max_retries, base_retry_ms, max_retry_wait_ms, sse_limits) = std.sync.Shared.with_mutex(h.state) { mut st =>
+        st.total_calls += 1u64
+        (st.max_retries, st.base_retry_ms, st.max_retry_wait_ms, st.sse_limits)
+    }
+
+    scope {
+        let last_err: Option<harness.agents.ModelError> = .None
+        for attempt in 0u64..(max_retries + 1u64) {
+            if std.tasks.scope_token().is_cancelled() {
+                fail .Cancelled
+            }
+            let round_now = now_ms()
+            let candidates = std.sync.Shared.with_mutex(h.state) { mut st =>
+                select_candidates(mut st, round_now, request)
+            }
+
+            let round_err: Option<harness.agents.ModelError> = .None
+            for i in 0u64..candidates.len() {
+                if std.tasks.scope_token().is_cancelled() {
+                    fail .Cancelled
+                }
+                let cand = candidates[i]
+                let route_copy = std.sync.Shared.with_mutex(h.state) { mut st =>
+                    st.routes[cand.index].calls += 1u64
+                    st.routes[cand.index].clone()
+                }
+                let route_req = strip_foreign_opaque(request, route_copy.preset.id)
+                let t0 = now_ms()
+                match try execute_single_route(route_copy, route_req, sse_limits, deltas) {
+                    .Ok(reply) => {
+                        let elapsed = now_ms() - t0
+                        std.sync.Shared.with_mutex(h.state) { mut st =>
+                            let idx = cand.index
+                            st.routes[idx].successes += 1u64
+                            st.routes[idx].consecutive_failures = 0u64
+                            st.routes[idx].circuit = .Closed
+                            st.routes[idx].ema_latency_ms = match st.routes[idx].ema_latency_ms {
+                                .None => .Some(elapsed),
+                                // EMA alpha = 0.3 => (3*elapsed + 7*prev)/10
+                                .Some(prev) => .Some((3u64 * elapsed + 7u64 * prev) / 10u64),
+                            }
+                        }
+                        return move reply
+                    }
+                    .Err(err) => {
+                        let fail_now = now_ms()
+                        let can_retry = should_failover(err)
+                        let rate_ms: u64 = match err {
+                            .RateLimited { retry_after_ms } => retry_after_ms,
+                            _ => 0u64,
+                        }
+                        std.sync.Shared.with_mutex(h.state) { mut st =>
+                            let idx = cand.index
+                            let threshold = st.failure_threshold
+                            let cooldown = st.cooldown_ms
+                            st.routes[idx].failures += 1u64
+                            if can_retry {
+                                st.routes[idx].consecutive_failures += 1u64
+                                let open_wait = if rate_ms > cooldown { rate_ms } else { cooldown }
+                                if cand.was_half_open || rate_ms > 0u64 || st.routes[idx].consecutive_failures >= threshold {
+                                    st.routes[idx].circuit = .Open { until_ms: fail_now + open_wait }
+                                }
+                            }
+                            if can_retry && i + 1u64 < candidates.len() {
+                                st.total_failovers += 1u64
+                            }
+                        }
+                        if !can_retry {
+                            fail move err
+                        }
+                        round_err = .Some(move err)
+                    }
+                }
+            }
+
+            let .Some(err) = move round_err else {
+                fail .InvalidRequest { message: "no eligible provider routes" }
+            }
+            if attempt >= max_retries {
+                fail move err
+            }
+            let .Some(wait_ms) = compute_retry_wait_ms(err, attempt, base_retry_ms, max_retry_wait_ms) else {
+                fail move err
+            }
+            last_err = .Some(move err)
+            if wait_ms > 0u64 {
+                if (try std.tasks.sleep(std.time.millis(wait_ms.to_i64()))) is .Err(_) {
+                    fail .Cancelled
+                }
+            }
+        }
+        match move last_err {
+            .Some(err) => fail move err,
+            .None => fail .InvalidRequest { message: "no eligible provider routes" },
+        }
+    }
+}
+
+/// Production `harness.agents.Model` layer backed by a `RouterHandle`.
+/// Needs shareable services `http.Client`, `std.sys.Clock`, and `std.tasks.Tasks`.
+/// Keys are loaded at the edge via `new_from_env`.
+pub layer ModelRouter(handle: RouterHandle): harness.agents.Model needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    fn quote(request: harness.agents.ModelRequest) -> Option<u64> {
+        handle.quote_request(request)
+    }
+    fn complete(request: harness.agents.ModelRequest, deltas: std.sync.Channel<str>) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+        handle.complete_request(request, deltas)?
+    }
+}

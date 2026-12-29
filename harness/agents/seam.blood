@@ -1,0 +1,94 @@
+namespace harness.agents
+
+@derive(Eq, std.Json)
+pub struct ToolDef { pub name: str, pub description: str, pub schema: str }
+@derive(Eq, std.Json)
+pub struct ToolCall { pub id: str, pub name: str, pub args: str }
+@derive(Eq, std.Json)
+pub struct Opaque { pub provider: str, pub data: str }
+@derive(Eq, std.Json)
+pub enum Message {
+    User { text: str }
+    Assistant { text: str, calls: Vec<ToolCall>, opaque: Option<Opaque> }
+    Tool { id: str, name: str, content: str }
+}
+
+@derive(std.Json)
+pub struct ModelRequest {
+    pub model: str
+    pub instructions: str
+    pub messages: Vec<Message>
+    pub tools: Vec<ToolDef> = []
+    pub output_schema: Option<str> = .None
+    pub max_output_tokens: u64 = 2048
+    /// Zero-based session turn, also used to index deterministic scripts.
+    pub turn: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Finish { Stop, Tools, Length, Refused }
+@derive(Copy, Eq, Show, std.Json)
+pub struct Usage {
+    /// All input tokens, including the cached and cache-written ones below.
+    pub input: u64 = 0
+    pub cached_input: u64 = 0
+    pub output: u64 = 0
+    /// Input tokens written to a provider cache, which some providers bill above the input rate.
+    pub cache_write: u64 = 0
+}
+@derive(Eq, std.Json)
+pub struct ModelReply {
+    pub text: str = ""
+    pub calls: Vec<ToolCall> = []
+    pub finish: Finish = .Stop
+    pub usage: Usage = Usage {}
+    pub opaque: Option<Opaque> = .None
+    pub cost_micros: Option<u64> = .None
+    pub provider: str
+    pub model: str
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ModelError {
+    Retryable { message: str }
+    RateLimited { retry_after_ms: u64 }
+    Auth
+    InvalidRequest { message: str }
+    Cancelled
+    Ambiguous { message: str }
+}
+
+/// A layer may hold a runtime list of providers. Never fail over after Ambiguous.
+/// After any delta, failure is Ambiguous. Never mix providers in one stream.
+/// Replay opaque assistant data only to the same provider, never on failover.
+/// Caller owns the delta channel. Send text in order and leave it open.
+pub shareable service Model {
+    /// Worst case across eligible routes, including retries, or None if unpriced.
+    fn quote(request: ModelRequest) -> Option<u64>
+    fn complete(request: ModelRequest, deltas: std.sync.Channel<str>) -> ModelReply fails { ModelError }
+}
+
+pub layer Model.Script(move replies: Vec<ModelReply>): Model {
+    fn quote(request: ModelRequest) -> Option<u64> {
+        if request.turn >= replies.len() { return .None }
+        replies[request.turn].cost_micros
+    }
+    fn complete(request: ModelRequest, deltas: std.sync.Channel<str>) -> ModelReply fails { ModelError } {
+        if request.turn >= replies.len() { fail .InvalidRequest { message: "script exhausted" } }
+        let reply = replies[request.turn].clone()
+        if reply.text != "" { let _ = deltas.try_send(reply.text.clone()) }
+        move reply
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum SandboxError { Denied, Timeout, Closed, Failed { message: str }, Ambiguous }
+pub struct ExecResult { pub exit_code: i64, pub stdout: str, pub stderr: str, pub truncated: bool = false }
+
+pub shareable service Sandbox {
+    fn read(path: str) -> str fails { SandboxError }
+    fn write(path: str, text: str) fails { SandboxError }
+    fn list() -> Vec<str> fails { SandboxError }
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> ExecResult fails { SandboxError }
+    fn close() fails { SandboxError }
+}

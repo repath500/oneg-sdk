@@ -1,0 +1,268 @@
+namespace harness.agents
+
+fn find_agent(r: Runner, name: str) -> Option<u64> {
+    for i in 0..r.agents.len() {
+        if r.agents[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn step(mut engine: harness.Engine, move fact: harness.Fact) fails { Reason } {
+    engine.apply(move fact)
+    if engine.next() is .Stop { stop } && stop.code != .BudgetExhausted {
+        fail .Engine { code: stop.code.wire_name() }
+    }
+}
+
+fn open(mut engine: harness.Engine, c: ToolCall, first: bool) fails { Reason } {
+    let call = harness.Call { id: c.id.clone(), name: c.name.clone(), args: c.args.clone() }
+    if first { step(mut engine, .Call { call: move call })? }
+    else { step(mut engine, .NextCall { call: move call })? }
+    if !(engine.next() is .Tool { .. }) { fail .Turns }
+}
+
+fn receipt(mut engine: harness.Engine, c: ToolCall, content: str) fails { Reason } {
+    step(mut engine, .Result { result: harness.ToolResult { id: c.id.clone(), name: c.name.clone(), content: content.clone() } })?
+}
+
+fn batch(mut s: Session, ops: [Action], calls: [ToolCall], limits: Limits) -> Vec<str>
+    needs { Sandbox, Toolbox, Control, std.tasks.Tasks } fails { Reason } {
+    let replay = s.next_is(.ToolIntent)
+    s.record(.ToolIntent, std.json.encode(calls.to_vec()))?
+    if replay {
+        if !s.next_is(.ToolResult) { fail .Ambiguous }
+        let .Ok(saved) = try std.json.decode<Vec<str>>(s.take(.ToolResult)?) else { fail .InvalidConfiguration }
+        if saved.len() != calls.len() { fail .InvalidConfiguration }
+        return move saved
+    }
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    let results: Vec<Result<str, SandboxError>> = std.tasks.for_n_bounded(ops.len(), 8) { i =>
+        if std.tasks.scope_cancelled() { .Err(.Ambiguous) } else { try handle(ops[i], limits) }
+    }
+    let texts: Vec<str> = []
+    for result in results {
+        match result {
+            .Ok(text) => texts.push(text.clone()),
+            .Err(.Ambiguous) => fail .Ambiguous,
+            .Err(err) => { let msg = std.json.encode("$err"); texts.push("{\"error\":$msg}") },
+        }
+    }
+    s.record(.ToolResult, std.json.encode(texts))?
+    move texts
+}
+
+fn steer(mut s: Session, mut messages: Vec<Message>, mut engine: harness.Engine, a: Agent)
+    needs { Control } fails { Reason } {
+    loop {
+        let data = if s.next_is(.Applied) { s.take(.Applied)? } else {
+            if s.pos < s.tape.len() { break }
+            let .Ok(cmds) = try Control.pending(s.lease) else { fail .Store { error: "lost lease" } }
+            if cmds.len() == 0 { break }
+            s.record(.Applied, cmds[0].data)?
+            cmds[0].data.clone()
+        }
+        let .Ok(cmd) = try std.json.decode<Command>(data) else { fail .InvalidConfiguration }
+        match move cmd {
+            .Stop => fail .Cancelled,
+            .Steer { text } => {
+                guard(mut s, a.input_guards, text, false)?
+                step(mut engine, .Steer { text: text.clone() })?
+                messages.push(.User { text: move text })
+            },
+        }
+    }
+}
+
+@derive(std.Json)
+struct Rejected { name: str, args: str }
+
+fn execute(r: Runner, mut s: Session, index: u64, input: str, deltas: std.sync.Channel<str>, depth: u64) -> str
+    needs { Model, Sandbox, Toolbox, Control, std.tasks.Tasks } fails { Reason } {
+    if depth > 16 { fail .Turns }
+    let a = r.agents[index].clone()
+    s.info.agent = a.name.clone()
+    guard(mut s, a.input_guards, input, false)?
+    let messages: Vec<Message> = [.User { text: input.clone() }]
+    let engine = harness.Engine.new(r.limits.turns)
+    engine.allow_external_tools(allowed(a)?)
+    if engine.next() is .Stop { stop } && stop.code != .BudgetExhausted { fail .InvalidConfiguration }
+    loop {
+        steer(mut s, mut messages, mut engine, a)?
+        let req = ModelRequest {
+            model: a.model.clone(), instructions: a.instructions.clone(), messages: messages.clone(),
+            tools: definitions(a), output_schema: a.output_schema.clone(), max_output_tokens: r.limits.max_output_tokens,
+            turn: s.info.turns
+        }
+        let reply = s.infer(req, r.limits, deltas)?
+        if reply.finish == .Stop && reply.calls.len() == 0 {
+            // A steer received during inference supersedes a premature final reply.
+            let before = messages.len()
+            steer(mut s, mut messages, mut engine, a)?
+            if messages.len() != before { continue }
+            step(mut engine, .Done { summary: reply.text.clone() })?
+            guard(mut s, a.output_guards, reply.text, true)?
+            if a.output_schema is .Some(schema) {
+                let valid = valid_output(schema, reply.text)
+                s.record(.Guard, "{\"schema\":$valid}")?
+                if !valid { fail .Schema }
+            }
+            return reply.text.clone()
+        }
+        if reply.finish != .Tools || reply.calls.len() == 0 || reply.calls.len() > harness.MAX_BATCH_CALLS { fail .InvalidReply }
+        messages.push(.Assistant { text: reply.text.clone(), calls: reply.calls.clone(), opaque: reply.opaque.clone() })
+        // Preflight the entire turn before invoking any handler.
+        let ops: Vec<Action> = []
+        let problem: Option<str> = .None
+        for c in reply.calls {
+            let .Some(op) = action(a, c) else {
+                problem = .Some(invalid(a, c))
+                break
+            }
+            if op is .Transfer { .. } && reply.calls.len() != 1 {
+                problem = .Some("Use handoff or delegate alone in a turn.")
+                break
+            }
+            ops.push(move op)
+        }
+        if problem is .Some(why) {
+            let text = error_json(why)
+            for k in 0..reply.calls.len() {
+                let c = reply.calls[k].clone()
+                let rejected = ToolCall { id: c.id.clone(), name: "agentred_rejected",
+                    args: std.json.encode(Rejected { name: c.name.clone(), args: c.args.clone() }) }
+                open(mut engine, rejected, k == 0)?
+                receipt(mut engine, rejected, text)?
+                s.record(.ToolResult, std.json.encode<Vec<str>>([text.clone()]))?
+                messages.push(.Tool { id: c.id.clone(), name: c.name.clone(), content: text.clone() })
+            }
+            continue
+        }
+        // A later malformed id or duplicate key must not follow a real effect.
+        let preview = engine.clone()
+        for k in 0..reply.calls.len() {
+            open(mut preview, reply.calls[k], k == 0)?
+            receipt(mut preview, reply.calls[k], "")?
+        }
+        let i: u64 = 0
+        while i < ops.len() {
+            open(mut engine, reply.calls[i], i == 0)?
+            if ops[i] is .Transfer { target, child } {
+                let .Some(next) = find_agent(r, target.agent) else { fail .Forbidden }
+                for permission in r.agents[next].tools {
+                    if !a.tools.contains(permission) { fail .Forbidden }
+                }
+                s.record(if child { .Child } else { .Handoff }, std.json.encode(target))?
+                let text = execute(r, mut s, next, target.input, deltas, depth + 1)?
+                s.info.agent = a.name.clone()
+                if !child {
+                    guard(mut s, a.output_guards, text, true)?
+                    if a.output_schema is .Some(schema) && !valid_output(schema, text) { fail .Schema }
+                    return move text
+                }
+                s.record(.Returned, std.json.encode(text))?
+                receipt(mut engine, reply.calls[i], text)?
+                messages.push(.Tool { id: reply.calls[i].id.clone(), name: "delegate", content: move text })
+                i += 1
+                continue
+            }
+            let end = i + 1
+            if independent(ops[i]) {
+                while end < ops.len() && independent(ops[end]) { end += 1 }
+            }
+            let outputs = batch(mut s, ops[i..end], reply.calls[i..end], r.limits)?
+            for j in i..end {
+                let c = reply.calls[j].clone()
+                if j != i { open(mut engine, c, false)? }
+                receipt(mut engine, c, outputs[j-i])?
+                messages.push(.Tool { id: c.id.clone(), name: c.name.clone(), content: outputs[j-i].clone() })
+            }
+            i = end
+        }
+    }
+}
+
+pub const LEASE_MS: u64 = 30000
+
+fn failure(id: str, reason: Reason) -> Outcome {
+    Outcome { info: RunInfo { id: id.clone(), agent: "", status: status(reason) }, reason: reason.clone() }
+}
+
+pub fn Runner.run(r: Runner, id: str, input: str) -> Outcome needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    let deltas = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move deltas)
+    r.stream(id, input, deltas)
+}
+
+pub fn Runner.stream(r: Runner, id: str, input: str, deltas: std.sync.Channel<str>) -> Outcome
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    if r.agents.len() == 0 { return failure(id, .InvalidConfiguration) }
+    match try Control.acquire(id, r.agents[0].name, LEASE_MS) {
+        .Err(.Closed) => {
+            if (try Control.events(id, 0)) is .Ok(events) {
+                for e in events {
+                    if e.kind == .Finished {
+                        if (try std.json.decode<Outcome>(e.data)) is .Ok(done) { return done.clone() }
+                    }
+                }
+            }
+            failure(id, .InvalidConfiguration)
+        },
+        .Err(err) => failure(id, store_error(err)),
+        .Ok(lease) => r.resume(lease, input, deltas),
+    }
+}
+
+priv fn run_owned(r: Runner, lease: Lease, input: str, deltas: std.sync.Channel<str>) -> Outcome
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    let .Ok(events) = try Control.events(lease.id, 0) else { return failure(lease.id, .Store { error: "load" }) }
+    let s = Session { lease: lease.clone(), info: RunInfo { id: lease.id.clone(), agent: "" } }
+    for e in move events {
+        if e.kind is .Claimed | .Heartbeat | .Released | .Requested { continue }
+        s.tape.push(move e)
+    }
+    let result = try run_session(r, mut s, input, deltas)
+    let out = match result {
+        .Ok(text) => Outcome { reason: .Final, text: text.clone(), info: s.info.clone() },
+        .Err(reason) => Outcome { reason: reason.clone(), info: s.info.clone() },
+    }
+    out.info.status = status(out.reason)
+    if out.reason is .Store { .. } || s.pos != s.tape.len() {
+        if (try Control.release(lease)) is .Err(err) { return failure(lease.id, store_error(err)) }
+        return move out
+    }
+    if (try Control.pending(lease)) is .Ok(commands) {
+        for cmd in commands {
+            if (try Control.commit(lease, Event { kind: .Applied, data: cmd.data.clone() })) is .Err(err) {
+                return failure(lease.id, store_error(err))
+            }
+            if (try std.json.decode<Command>(cmd.data)) is .Ok(.Stop) && out.reason != .Ambiguous {
+                out.reason = .Cancelled
+                out.info.status = .Cancelled
+                out.text = ""
+            }
+        }
+    }
+    let event = Event { kind: .Finished, info: .Some(out.info.clone()), agent: s.info.agent.clone(), data: std.json.encode(out) }
+    if (try Control.commit(lease, event)) is .Err(err) { return failure(lease.id, store_error(err)) }
+    move out
+}
+
+fn run_session(r: Runner, mut s: Session, input: str, deltas: std.sync.Channel<str>) -> str
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } fails { Reason } {
+    if r.agents.len() == 0 || r.limits.turns > harness.MAX_CALLS_CEILING { fail .InvalidConfiguration }
+    let names: Vec<str> = []
+    for a in r.agents {
+        if a.name == "" || names.contains(a.name) || a.model == "" { fail .InvalidConfiguration }
+        names.push(a.name.clone())
+    }
+    s.info.agent = r.agents[0].name.clone()
+    let prompt = if s.next_is(.Started) {
+        let .Ok(start) = try std.json.decode<Start>(s.take(.Started)?) else { fail .InvalidConfiguration }
+        if std.json.encode(start.runner) != std.json.encode(r) { fail .InvalidConfiguration }
+        start.input.clone()
+    } else {
+        s.record(.Started, std.json.encode(Start { runner: r.clone(), input: input.clone() }))?
+        input.clone()
+    }
+    execute(r, mut s, 0, prompt, deltas, 0)?
+}

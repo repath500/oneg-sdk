@@ -1,0 +1,311 @@
+/// Daytona REST + Toolbox API backend (zero vendor SDK), implementing `harness.agents.Sandbox`.
+///
+/// Mirrors `cloud-agent/sandboxes/daytona.mjs`:
+/// - `networkBlockAll: true`, `public: false`, `env: {}`, `labels: { runId }`, `autoDeleteInterval: 0`
+/// - verifies provider echoes `networkBlockAll: true` and `public: false` (destroys on violation)
+/// - polls `GET /sandbox/{id}` until `state == "started"`
+/// - toolbox proxy for `/process/execute`, `/files/upload-v2`, `/files/download`
+namespace harness.agents.sandboxes
+
+pub const DEFAULT_DAYTONA_BASE_URL: str = "https://app.daytona.io/api"
+pub const DEFAULT_DAYTONA_IMAGE: str = "node:22-bookworm"
+pub const DEFAULT_DAYTONA_BASE_DIR: str = "/tmp/agentred-runs"
+
+pub struct DaytonaConfig {
+    pub run_id: str
+    pub api_key: std.Redacted<str>
+    pub base_url: str = DEFAULT_DAYTONA_BASE_URL
+    pub image: str = DEFAULT_DAYTONA_IMAGE
+    pub cpu: u64 = 1u64
+    pub memory_gb: u64 = 2u64
+    pub ttl_minutes: u64 = 6u64
+    pub workspace_base_dir: str = DEFAULT_DAYTONA_BASE_DIR
+    pub ready_timeout_ms: u64 = 120000u64
+    pub ready_poll_ms: u64 = 100u64
+}
+
+priv fn daytona_http(
+    method: http.Method,
+    url: str,
+    api_key: std.Redacted<str>,
+    json_body: Option<str>,
+    raw_body: Option<Vec<u8>>,
+    timeout_ms: u64,
+) -> (u16, Vec<u8>) needs { http.Client } fails { harness.agents.SandboxError } {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10000u64,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(4194304u64)
+    if json_body is .Some(b) {
+        req = req.with_json_body(b)
+    } else if raw_body is .Some(rb) {
+        req = req.with_bytes_body(rb.clone())
+    }
+    req = match try req.with_bearer(api_key.expose()) {
+        .Ok(r) => move r,
+        .Err(_) => fail .Denied,
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(ce) => match ce {
+            .Request { kind, .. } => match kind {
+                .Cancelled => fail .Ambiguous,
+                .Timeout { .. } => fail .Timeout,
+                _ => fail .Failed { message: "Daytona API request failed" },
+            },
+            .Response { status, .. } => {
+                if status == 401u16 || status == 403u16 { fail .Denied }
+                fail .Failed { message: "Daytona API returned HTTP $status" }
+            }
+        },
+    }
+    (resp.status, move resp.body)
+}
+
+priv fn daytona_parse_json(bytes: [u8]) -> std.json.Doc fails { harness.agents.SandboxError } {
+    let opts = std.json.ParseOptions { max_depth: 32u64, surrogates: .Reject }
+    match try std.json.Doc.parse_bytes_with(bytes, opts) {
+        .Ok(d) => move d,
+        .Err(_) => fail .Failed { message: "Daytona API returned malformed JSON" },
+    }
+}
+
+priv fn daytona_exec_raw(
+    toolbox: str,
+    sid: str,
+    key: std.Redacted<str>,
+    command: str,
+    timeout_secs: u64,
+    client_timeout_ms: u64,
+) -> (i64, str) needs { http.Client } fails { harness.agents.SandboxError } {
+    let buf = std.bytes.Bytes.with_capacity(command.len() + 64u64)
+    buf.push_byte(0x7bu8)
+    harness.agents.providers.json_push_kv_str(mut buf, "command", command)
+    buf.push_byte(0x2cu8)
+    harness.agents.providers.json_push_kv_u64(mut buf, "timeout", timeout_secs)
+    buf.push_byte(0x7du8)
+    let payload = match try buf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+    let (st, raw) = daytona_http(.Post, "$toolbox/$sid/process/execute", key, .Some(payload), .None, client_timeout_ms)?
+    if st < 200u16 || st >= 300u16 { fail .Failed { message: "Daytona execute failed HTTP $st" } }
+    let doc = daytona_parse_json(raw)?
+    let r = doc.root()
+    let code = match r.get("exitCode") {
+        .Some(v) => match v.as_i64() { .Some(n) => n, .None => fail .Failed { message: "Daytona execute missing exitCode" } },
+        .None => fail .Failed { message: "Daytona execute missing exitCode" },
+    }
+    let out = match r.get("result") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    (code, move out)
+}
+
+struct DaytonaState {
+    sandbox_id: str
+    base_url: str
+    toolbox_url: str
+    api_key: std.Redacted<str>
+    workspace_root: str
+    closed: bool
+}
+
+pub struct DaytonaHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<DaytonaState>>
+}
+
+pub fn DaytonaHandle.open(cfg: DaytonaConfig) -> DaytonaHandle needs { http.Client, std.sys.Clock } fails { harness.agents.SandboxError } {
+    let run_id = validate_run_id(cfg.run_id)?
+    let base_url = match try harness.agents.providers.validate_base_url(cfg.base_url) {
+        .Ok(u) => move u,
+        .Err(_) => fail .Failed { message: "invalid Daytona base_url" },
+    }
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_str("{\"buildInfo\":{\"dockerfileContent\":")
+    std.json.push_str(mut body, "FROM ${cfg.image}\n")
+    body.push_str("},")
+    harness.agents.providers.json_push_kv_u64(mut body, "cpu", cfg.cpu)
+    body.push_byte(0x2cu8)
+    harness.agents.providers.json_push_kv_u64(mut body, "memory", cfg.memory_gb)
+    body.push_str(",\"labels\":{")
+    harness.agents.providers.json_push_kv_str(mut body, "runId", run_id)
+    body.push_str("},\"env\":{},\"public\":false,\"networkBlockAll\":true,")
+    harness.agents.providers.json_push_kv_u64(mut body, "ttlMinutes", cfg.ttl_minutes)
+    body.push_byte(0x2cu8)
+    harness.agents.providers.json_push_kv_u64(mut body, "autoStopInterval", cfg.ttl_minutes)
+    body.push_str(",\"autoDeleteInterval\":0}")
+    let payload = match try body.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+
+    let (st, raw) = daytona_http(.Post, "$base_url/sandbox", cfg.api_key, .Some(payload), .None, 60000u64)?
+    if st == 401u16 || st == 403u16 { fail .Denied }
+    if st < 200u16 || st >= 300u16 { fail .Failed { message: "Daytona create failed HTTP $st" } }
+
+    let doc = daytona_parse_json(raw)?
+    let root = doc.root()
+    let sid = match root.get("id") {
+        .Some(v) => match v.as_str() { .Some(s) if s.len() > 0u64 => s, _ => fail .Failed { message: "Daytona missing id" } },
+        .None => fail .Failed { message: "Daytona missing id" },
+    }
+    let blocked_ok = match root.get("networkBlockAll") { .Some(v) => v.as_bool() == .Some(true), .None => false }
+    let private_ok = match root.get("public") { .Some(v) => v.as_bool() == .Some(false), .None => false }
+    let state = match root.get("state") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+    let toolbox_raw = match root.get("toolboxProxyUrl") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+    let workspace_root = "${cfg.workspace_base_dir}/$run_id"
+
+    let setup_res = try {
+        if !blocked_ok || !private_ok {
+            fail .Denied
+        }
+        let deadline_ms = std.sys.Clock.now() / 1000000u64 + cfg.ready_timeout_ms
+        let attempts: u64 = 0u64
+        while state != "started" {
+            if state == "destroyed" || state == "destroying" || state == "error" || state == "failed" {
+                fail .Failed { message: "Daytona sandbox failed with state $state" }
+            }
+            if std.sys.Clock.now() / 1000000u64 >= deadline_ms || attempts >= 500u64 {
+                fail .Timeout
+            }
+            if cfg.ready_poll_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(cfg.ready_poll_ms.to_i64()))
+            }
+            let (gs, graw) = daytona_http(.Get, "$base_url/sandbox/$sid", cfg.api_key, .None, .None, 30000u64)?
+            if gs < 200u16 || gs >= 300u16 { fail .Failed { message: "Daytona poll failed HTTP $gs" } }
+            let gdoc = daytona_parse_json(graw)?
+            state = match gdoc.root().get("state") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+            if gdoc.root().get("toolboxProxyUrl") is .Some(tv) {
+                if tv.as_str() is .Some(s) {
+                    if s.len() > 0u64 { toolbox_raw = move s }
+                }
+            }
+            attempts += 1u64
+        }
+        let toolbox = match try harness.agents.providers.validate_base_url(toolbox_raw) {
+            .Ok(u) => move u,
+            .Err(_) => fail .Failed { message: "Daytona returned invalid toolboxProxyUrl" },
+        }
+        let prep = "mkdir -p ${shell_quote(workspace_root)} && test -d ${shell_quote(workspace_root)} && test ! -L ${shell_quote(workspace_root)}"
+        let (pc, _) = daytona_exec_raw(toolbox, sid, cfg.api_key, prep, 15u64, 30000u64)?
+        if pc != 0i64 { fail .Failed { message: "Daytona failed to prepare workspace" } }
+        move toolbox
+    }
+    let toolbox_url = match move setup_res {
+        .Ok(u) => move u,
+        .Err(err) => {
+            let _ = try daytona_http(.Delete, "$base_url/sandbox/$sid", cfg.api_key, .None, .None, 15000u64)
+            fail move err
+        }
+    }
+
+    let inner = DaytonaState {
+        sandbox_id: move sid,
+        base_url: move base_url,
+        toolbox_url: move toolbox_url,
+        api_key: cfg.api_key.clone(),
+        workspace_root: move workspace_root,
+        closed: false,
+    }
+    DaytonaHandle { state: std.sync.Shared.new_mutex(move inner) }
+}
+
+pub fn DaytonaHandle.sandbox_id(h: DaytonaHandle) -> str {
+    std.sync.Shared.with_mutex(h.state) { st => st.sandbox_id.clone() }
+}
+
+pub fn DaytonaHandle.release(move h: DaytonaHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+priv fn DaytonaHandle.snapshot_open(h: DaytonaHandle) -> (str, str, str, std.Redacted<str>, str) fails { harness.agents.SandboxError } {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.closed { fail .Closed }
+        (st.sandbox_id.clone(), st.base_url.clone(), st.toolbox_url.clone(), st.api_key.clone(), st.workspace_root.clone())
+    }
+}
+
+pub layer DaytonaSandbox(handle: DaytonaHandle): harness.agents.Sandbox needs { http.Client } {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        let (sid, _base, toolbox, key, root) = handle.snapshot_open()?
+        let _ = validate_rel_path(path)?
+        let abs = "$root/$path"
+        let check = "test -f ${shell_quote(abs)} && test ! -L ${shell_quote(abs)}"
+        let (cc, _) = daytona_exec_raw(toolbox, sid, key, check, 15u64, 20000u64)?
+        if cc != 0i64 { fail .Denied }
+        let enc = url_encode_query(abs)
+        let (st, raw) = daytona_http(.Get, "$toolbox/$sid/files/download?path=$enc", key, .None, .None, 30000u64)?
+        if st == 404u16 { fail .Failed { message: "file not found" } }
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Daytona download failed HTTP $st" } }
+        if raw.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        match try std.text.from_utf8(raw) {
+            .Ok(s) => move s,
+            .Err(_) => fail .Failed { message: "Daytona file is not valid UTF-8" },
+        }
+    }
+
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        let (sid, _base, toolbox, key, root) = handle.snapshot_open()?
+        if text.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        let _ = validate_rel_path(path)?
+        let abs = "$root/$path"
+        let dir_rel = posix_dirname(path)
+        let prep = if dir_rel.len() > 0u64 {
+            "mkdir -p ${shell_quote("$root/$dir_rel")} && test ! -L ${shell_quote(abs)}"
+        } else {
+            "test ! -L ${shell_quote(abs)}"
+        }
+        let (pc, _) = daytona_exec_raw(toolbox, sid, key, prep, 15u64, 20000u64)?
+        if pc != 0i64 { fail .Denied }
+        let enc = url_encode_query(abs)
+        let (st, _) = daytona_http(.Post, "$toolbox/$sid/files/upload-v2?path=$enc", key, .None, .Some(std.bytes.of_str(text)), 30000u64)?
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Daytona upload failed HTTP $st" } }
+    }
+
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        let (sid, _base, toolbox, key, root) = handle.snapshot_open()?
+        let (code, stdout) = daytona_exec_raw(toolbox, sid, key, "cd ${shell_quote(root)} && $FILE_LISTING_SCRIPT", 15u64, 20000u64)?
+        if code != 0i64 { fail .Failed { message: "Daytona list failed" } }
+        parse_file_listing(stdout)?
+    }
+
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        let (sid, base, toolbox, key, root) = handle.snapshot_open()?
+        validate_exec_cmd(cmd, args)?
+        let eff_ms = if timeout_ms == 0u64 { DEFAULT_EXEC_TIMEOUT_MS } else { timeout_ms }
+        let eff_secs = (eff_ms + 999u64) / 1000u64
+        let eff_max = if max_bytes == 0u64 { DEFAULT_OUTPUT_MAX_BYTES } else { max_bytes }
+        let full = "cd ${shell_quote(root)} && ${build_exec_command(cmd, args)}"
+        let (code, raw_out) = match try daytona_exec_raw(toolbox, sid, key, full, eff_secs, eff_ms + 15000u64) {
+            .Ok(pair) => move pair,
+            .Err(err) => {
+                if err is .Timeout | .Ambiguous {
+                    if (try daytona_http(.Delete, "$base/sandbox/$sid", key, .None, .None, 15000u64)) is .Err(_) {}
+                    std.sync.Shared.with_mutex(handle.state) { mut s => s.closed = true }
+                }
+                fail move err
+            }
+        }
+        let (stdout_t, trunc) = truncate_utf8_tail(raw_out, eff_max)
+        harness.agents.ExecResult {
+            exit_code: code,
+            stdout: move stdout_t,
+            stderr: "",
+            truncated: trunc,
+        }
+    }
+
+    fn close() fails { harness.agents.SandboxError } {
+        let (already, sid, base, key) = std.sync.Shared.with_mutex(handle.state) { st =>
+            (st.closed, st.sandbox_id.clone(), st.base_url.clone(), st.api_key.clone())
+        }
+        if already { return }
+        let (st, _) = daytona_http(.Delete, "$base/sandbox/$sid", key, .None, .None, 30000u64)?
+        if st != 404u16 && st != 410u16 && (st < 200u16 || st >= 300u16) {
+            fail .Failed { message: "Daytona delete failed HTTP $st" }
+        }
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}

@@ -9,9 +9,25 @@
 // The caller owns the transaction. Loaded file maps are frozen and shared, and an
 // edit replaces the whole map, so the same map always means the same files.
 
+import { closeSync, openSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 const MAX_CACHED_RUNS = 16
+
+/**
+ * Opens a journal. It holds source code and conversations, so a new file is private to
+ * this user. SQLite gives its -wal and -shm files the same mode. An existing file keeps
+ * the mode that its owner chose.
+ */
+export function openDatabase(database) {
+  if (typeof database === 'string' && database && database !== ':memory:' && !database.startsWith('file:')) {
+    try { closeSync(openSync(database, 'wx', 0o600)) } catch (error) {
+      // SQLite gives the better error for a folder that does not exist.
+      if (!['EEXIST', 'ENOENT'].includes(error.code)) throw error
+    }
+  }
+  return new DatabaseSync(database)
+}
 
 const overlay = (files, rows) => {
   if (!rows.length) return files
@@ -56,6 +72,7 @@ export function createStore(db, atomic) {
     SET phase = ?, generation = ?, factCount = ?, eventCount = ?, pending = ?, state = ? WHERE id = ?`)
   const listMeta = db.prepare('SELECT state FROM cloud_runs_meta WHERE ? IS NULL OR phase = ? ORDER BY rowid LIMIT ?')
   const activeMeta = db.prepare("SELECT state FROM cloud_runs_meta WHERE phase != 'finished' AND pending IS NULL ORDER BY rowid")
+  const openDigests = db.prepare("SELECT DISTINCT json_extract(state, '$.digest') AS digest FROM cloud_runs_meta WHERE phase != 'finished'")
   const putFile = db.prepare('INSERT OR REPLACE INTO cloud_run_files VALUES (?, ?, ?, ?)')
   const filesOf = db.prepare('SELECT path, text FROM cloud_run_files WHERE runId = ? AND kind = ? ORDER BY path')
   const addFact = db.prepare('INSERT INTO cloud_run_facts VALUES (?, ?, ?, ?)')
@@ -176,6 +193,7 @@ export function createStore(db, atomic) {
     getByKey: key => decode(byKey.get(key)),
     list: (phase, limit) => listMeta.all(phase, phase, limit).map(decode),
     active: () => activeMeta.all().map(decode),
+    openDigests: () => openDigests.all().map(({ digest }) => digest),
     base: id => byId.get(id) && baseOf(id),
     start: id => byId.get(id) && startOf(id),
     head(id) {

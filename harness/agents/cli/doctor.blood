@@ -1,0 +1,234 @@
+/// `agentred doctor` diagnostics: reports configured providers, sandbox
+/// availability, journal path, and config validation WITHOUT ever reading
+/// secret values into output or printing credentials.
+namespace harness.agents.cli
+
+@derive(Eq, std.Json)
+pub struct ProviderStatus {
+    pub id: str
+    pub codec: str
+    pub key_env: str
+    pub configured: bool
+    pub note: str
+}
+
+@derive(Eq, std.Json)
+pub struct SandboxStatus {
+    pub name: str
+    pub isolated: bool
+    pub configured: bool
+    pub covered_in_blood: bool
+    pub note: str
+}
+
+@derive(Eq, std.Json)
+pub struct DoctorReport {
+    pub version: str
+    pub db_path: str
+    pub config_path: Option<str> = .None
+    pub config_valid: bool = true
+    pub config_note: str = ""
+    pub providers: Vec<ProviderStatus> = []
+    pub sandboxes: Vec<SandboxStatus> = []
+}
+
+priv fn env_is_set(name: str) -> bool needs { std.sys.Env } {
+    if name.len() == 0u64 { return false }
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn probe_docker_daemon() -> (bool, str) needs { std.sys.Process } {
+    let cmd = std.sys.command("docker")
+    std.sys.arg(mut cmd, "info")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "{{.ServerVersion}}")
+    std.sys.timeout(mut cmd, 3000000000u64)
+    match try std.sys.run_bytes(cmd, 4096u64) {
+        .Ok(out) => {
+            if out.timed_out { return (false, "docker info timed out after 3s") }
+            if out.status is .Code { code } && code == 0u8 {
+                let ver = match try std.text.from_utf8_slice(out.stdout) {
+                    .Ok(s) => strip_terminal_controls(s.trim()),
+                    .Err(_) => "",
+                }
+                if ver.len() > 0u64 {
+                    return (true, "daemon reachable (Docker $ver)")
+                }
+                return (true, "daemon reachable")
+            }
+            (false, "docker daemon unavailable or not running")
+        }
+        .Err(_) => (false, "docker CLI not found in PATH"),
+    }
+}
+
+/// Collects environment and local sandbox diagnostics without touching secrets
+/// or making any network API calls.
+pub fn collect_doctor_report(args: DoctorArgs) -> DoctorReport needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cfg_opt: Option<AgentRedConfig> = .None
+    let config_valid = true
+    let config_note = "no config file specified"
+    if args.config is .Some(cp) {
+        match try load_config_file(cp) {
+            .Ok(c) => {
+                config_note = "valid (${c.providers.len()} provider(s), ${c.agents.len()} agent(s), strategy=${c.strategy}, sandbox=${c.sandbox.kind})"
+                cfg_opt = .Some(move c)
+            }
+            .Err(err) => {
+                config_valid = false
+                config_note = strip_terminal_controls("$err")
+            }
+        }
+    }
+
+    let db_path = match args.db {
+        .Some(p) => p.clone(),
+        .None => {
+            let from_cfg: Option<str> = match cfg_opt {
+                .Some(c) => c.db_path.clone(),
+                .None => .None,
+            }
+            match from_cfg {
+                .Some(p) => move p,
+                .None => match try resolve_default_db_path() {
+                    .Ok(p) => move p,
+                    .Err(err) => "(unresolved: ${strip_terminal_controls("$err")})",
+                },
+            }
+        }
+    }
+
+    let providers: Vec<ProviderStatus> = []
+    for p in harness.agents.providers.all_vendor_presets() {
+        let has_primary = env_is_set(p.key_env)
+        let has_fallback = p.fallback_key_env.len() > 0u64 && env_is_set(p.fallback_key_env)
+        let configured = !p.requires_key || has_primary || has_fallback
+        let key_desc = if !p.requires_key {
+            if p.key_env.len() > 0u64 { "${p.key_env} (optional)" } else { "(none)" }
+        } else if p.fallback_key_env.len() > 0u64 {
+            "${p.key_env} or ${p.fallback_key_env}"
+        } else {
+            p.key_env.clone()
+        }
+        let note = if !p.requires_key {
+            "local / keyless endpoint"
+        } else if p.id == "openai-compatible" {
+            if configured { "key set (requires base_url)" } else { "unset (requires key + base_url)" }
+        } else if p.requires_upstream {
+            if configured { "key set (requires upstream slug)" } else { "env var not set" }
+        } else if configured {
+            "key set"
+        } else {
+            "env var not set"
+        }
+        providers.push(ProviderStatus {
+            id: p.id.clone(),
+            codec: plain_name("${p.codec}"),
+            key_env: move key_desc,
+            configured,
+            note: move note,
+        })
+    }
+
+    let sandboxes: Vec<SandboxStatus> = []
+    let (docker_ok, docker_note) = probe_docker_daemon()
+    sandboxes.push(SandboxStatus {
+        name: "docker",
+        isolated: true,
+        configured: docker_ok,
+        covered_in_blood: true,
+        note: "$docker_note (hardened: --network=none, --cap-drop=ALL, no-new-privileges)",
+    })
+    let boat_ok = env_is_set("BOAT_API_KEY")
+    sandboxes.push(SandboxStatus {
+        name: "boat",
+        isolated: true,
+        configured: boat_ok,
+        covered_in_blood: true,
+        note: if boat_ok { "BOAT_API_KEY set (REST v1, zero SDK)" } else { "BOAT_API_KEY not set (REST v1, zero SDK)" },
+    })
+    let daytona_ok = env_is_set("DAYTONA_API_KEY")
+    sandboxes.push(SandboxStatus {
+        name: "daytona",
+        isolated: true,
+        configured: daytona_ok,
+        covered_in_blood: true,
+        note: if daytona_ok { "DAYTONA_API_KEY set (REST + toolbox, zero SDK)" } else { "DAYTONA_API_KEY not set (REST + toolbox, zero SDK)" },
+    })
+    let fly_tok = env_is_set("FLY_API_TOKEN")
+    let fly_app = env_is_set("FLY_APP_NAME")
+    let fly_ok = fly_tok && fly_app
+    let fly_note = if fly_ok {
+        "FLY_API_TOKEN and FLY_APP_NAME set (Machines REST API, zero SDK)"
+    } else if fly_tok {
+        "FLY_API_TOKEN set; FLY_APP_NAME not set (can also set sandbox.app_name)"
+    } else {
+        "FLY_API_TOKEN / FLY_APP_NAME not set (Machines REST API, zero SDK)"
+    }
+    sandboxes.push(SandboxStatus {
+        name: "fly",
+        isolated: true,
+        configured: fly_ok,
+        covered_in_blood: true,
+        note: move fly_note,
+    })
+    sandboxes.push(SandboxStatus {
+        name: "local",
+        isolated: false,
+        configured: true,
+        covered_in_blood: true,
+        note: "NOT ISOLATED — host directory (read-only by default; --allow-unisolated required for write/exec)",
+    })
+    for missing in ["e2b", "vercel", "modal"] {
+        sandboxes.push(SandboxStatus {
+            name: missing.clone(),
+            isolated: true,
+            configured: false,
+            covered_in_blood: false,
+            note: "not covered in Blood SDK (requires vendor SDK or external gateway)",
+        })
+    }
+
+    DoctorReport {
+        version: AGENTRED_VERSION,
+        db_path: strip_terminal_controls(db_path),
+        config_path: match args.config { .Some(cp) => .Some(strip_terminal_controls(cp)), .None => .None },
+        config_valid,
+        config_note: move config_note,
+        providers: move providers,
+        sandboxes: move sandboxes,
+    }
+}
+
+pub fn format_doctor_text(r: DoctorReport) -> str {
+    let out = "agentred doctor (v${r.version})\n"
+    out.push("  journal db : ${r.db_path}\n")
+    if r.config_path is .Some(cp) {
+        let state = if r.config_valid { "OK" } else { "INVALID" }
+        out.push("  config     : $cp [$state] ${r.config_note}\n")
+    } else {
+        out.push("  config     : ${r.config_note}\n")
+    }
+    out.push("\nPROVIDERS (16 vendors, secrets never printed):\n")
+    for p in r.providers {
+        let mark = if p.configured { "[ready]  " } else { "[unset]  " }
+        out.push("  $mark ${p.id}  codec=${p.codec}  env=${p.key_env}  (${p.note})\n")
+    }
+    out.push("\nSANDBOXES:\n")
+    for s in r.sandboxes {
+        let mark = if !s.covered_in_blood {
+            "[n/a]    "
+        } else if !s.isolated {
+            "[unsafe] "
+        } else if s.configured {
+            "[ready]  "
+        } else {
+            "[unset]  "
+        }
+        out.push("  $mark ${s.name}  ${s.note}\n")
+    }
+    move out
+}

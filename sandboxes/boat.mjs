@@ -1,11 +1,12 @@
+import { noRedirect } from "../client/redirect.mjs";
 import path from "node:path";
 import {
   SandboxDriverError,
   assertBoundedInteger,
-  assertHttpBaseUrl,
   assertNoInsecureOverrides,
   assertNonEmptySecretString,
   assertOptionalSignal,
+  assertSecureBaseUrl,
   isNotFoundError,
   isPlainObject,
   resolveLimits,
@@ -19,6 +20,7 @@ import {
   validateWriteFiles,
   createCloseController,
 } from "./common.mjs";
+import { assertProviderId, maxResponseBytes, readBounded } from "./remote.mjs";
 
 const PROVIDER_ID = "boat";
 const WRITE_CONCURRENCY = 16;
@@ -49,7 +51,7 @@ function validateBoatCredentials(credentials) {
   const apiKey = assertNonEmptySecretString(credentials.apiKey, "credentials.apiKey", PROVIDER_ID);
   const baseUrl =
     credentials.baseUrl !== undefined
-      ? assertHttpBaseUrl(credentials.baseUrl, "credentials.baseUrl", PROVIDER_ID).replace(/\/+$/, "")
+      ? assertSecureBaseUrl(credentials.baseUrl, "credentials.baseUrl", PROVIDER_ID).replace(/\/+$/, "")
       : DEFAULT_BASE_URL;
   return { apiKey, baseUrl };
 }
@@ -87,7 +89,7 @@ function validateOptionalIdentifier(value, name) {
  * Isolation defaults:
  * - `noEnv: true` (no account secrets/credentials injected)
  * - `snapshots: false` (ephemeral, no persistent disk snapshots)
- * - `networkPolicy: { mode: 'deny', inbound: 'boat-only' }` (unless `allowEnvironmentNetworkPolicy: true` for keys without `network.write`)
+ * - `network: { mode: 'deny', inbound: 'boat-only' }`, and no sandbox is returned until Boat reports it as enforced (unless `enforceNetworkPolicy: false`)
  * - finite `ttlSeconds` + per-run `labels: { runId }`
  * - irreversible immediate delete on `close()` via `DELETE /sandboxes/{id}` with `X-Ascii-Confirm-Delete: <id>`
  *
@@ -96,6 +98,7 @@ function validateOptionalIdentifier(value, name) {
  *   size?: 'small' | 'default' | 'large' | 'xlarge',
  *   ci?: boolean,
  *   environment?: string,
+ *   from?: string,
  *   ttlSeconds?: number,
  *   workspaceBaseDir?: string,
  *   readyTimeoutMs?: number,
@@ -122,6 +125,8 @@ export function createBoatSandboxDriver(options) {
     throw new SandboxDriverError("ci must be a boolean", { code: "INVALID_CONFIG", provider: PROVIDER_ID });
   }
   const environment = validateOptionalIdentifier(options.environment, "environment");
+  // A saved snapshot to start from, for tools the sandbox cannot install without a network.
+  const from = validateOptionalIdentifier(options.from, "from");
   const defaultTtlSeconds =
     options.ttlSeconds !== undefined
       ? assertBoundedInteger(options.ttlSeconds, "ttlSeconds", 60, 86_400, PROVIDER_ID)
@@ -130,7 +135,7 @@ export function createBoatSandboxDriver(options) {
     options.workspaceBaseDir !== undefined
       ? validateWorkspaceBaseDir(options.workspaceBaseDir, PROVIDER_ID)
       : DEFAULT_WORKSPACE_BASE_DIR;
-  if (!workspaceBaseDir.startsWith("/tmp") && !workspaceBaseDir.startsWith("/home/user")) {
+  if (!["/tmp", "/home/user"].some((base) => workspaceBaseDir === base || workspaceBaseDir.startsWith(base + "/"))) {
     throw new SandboxDriverError("Boat workspaceBaseDir must resolve under /tmp or /home/user", {
       code: "INVALID_CONFIG",
       provider: PROVIDER_ID,
@@ -158,8 +163,24 @@ export function createBoatSandboxDriver(options) {
   }
 
   const secrets = new Set([credentials.apiKey]);
+  const responseByteLimit = maxResponseBytes(limits);
 
-  async function apiRequest(method, relPath, { body, headers = {}, signal, timeoutMs = 30_000 } = {}) {
+  // Boat sometimes drops one request with 409 sandbox_direct_failed. That does not prove the
+  // request never ran, so only requests that are safe to repeat are sent again.
+  async function apiRequest(method, relPath, options = {}) {
+    const { repeatable = method === "GET" || method === "PUT", signal } = options;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await sendRequest(method, relPath, options);
+      } catch (err) {
+        if (!repeatable || attempt >= 3 || err?.status !== 409 || err.apiCode !== "sandbox_direct_failed") throw err;
+        await sleepFn(500 * 2 ** attempt);
+        throwIfAborted(signal, PROVIDER_ID, `${method} ${relPath}`);
+      }
+    }
+  }
+
+  async function sendRequest(method, relPath, { body, headers = {}, signal, timeoutMs = 30_000, maxBytes = responseByteLimit } = {}) {
     throwIfAborted(signal, PROVIDER_ID, `${method} ${relPath}`);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(new Error("Request timeout")), timeoutMs);
@@ -176,22 +197,26 @@ export function createBoatSandboxDriver(options) {
         method,
         headers: reqHeaders,
         body: body !== undefined ? JSON.stringify(body) : undefined,
-        redirect: "error",
+        redirect: noRedirect(),
         signal: controller.signal,
       });
-      const raw = await response.text();
+      const raw = (await readBounded(response, maxBytes, PROVIDER_ID)).toString("utf8");
       let json = null;
       if (raw.trim().length > 0) {
         try { json = JSON.parse(raw); } catch {}
       }
       if (!response.ok) {
-        const apiCode = typeof json?.error === "string" ? json.error : typeof json?.code === "string" ? json.code : undefined;
+        const apiCode = [json?.code, json?.error?.code, json?.error].find(
+          (value) => typeof value === "string" && /^[a-zA-Z0-9_]{1,80}$/.test(value)
+        );
         const err = new Error(
           `Boat API ${method} ${relPath} returned HTTP ${response.status}${apiCode ? ` (${apiCode})` : ""}`
         );
         err.status = response.status;
         err.apiCode = apiCode;
         err.retryable = json?.retryable === true;
+        const delay = json?.retryAfterSeconds ?? json?.error?.retryAfterSeconds;
+        err.retryAfterMs = Number.isFinite(delay) && delay > 0 ? Math.max(100, delay * 1000) : 5_000;
         throw err;
       }
       return json ?? {};
@@ -232,27 +257,52 @@ export function createBoatSandboxDriver(options) {
       const signal = assertOptionalSignal(params.signal, PROVIDER_ID);
       throwIfAborted(signal, PROVIDER_ID, "create");
 
+      if (ci && enforceNetworkPolicy) {
+        throw new SandboxDriverError(
+          "Boat 'ci: true' cannot enforce a deny networkPolicy. Omit 'ci' or pass enforceNetworkPolicy: false to explicitly opt out of network isolation.",
+          { code: "POLICY_NOT_ENFORCED", provider: PROVIDER_ID }
+        );
+      }
+
       const ttlSeconds = defaultTtlSeconds ?? Math.max(60, Math.min(21_600, Math.ceil(timeoutMs / 1000) + 60));
       const createBody = {
-        size,
+        // Boat ignores a field it does not know, so these names matter.
+        type: size,
         ttlSeconds,
         snapshots: false,
+        monitoring: false, // Bridge commands may contain workspace text or run credentials.
         noEnv: true,
-        labels: { runId },
+        labels: { runId, onegManaged: "true" },
         ...(ci ? { ci: true } : {}),
         ...(environment ? { environment } : {}),
-        ...(enforceNetworkPolicy && !ci ? { networkPolicy: { mode: "deny", inbound: "boat-only" } } : {}),
+        ...(from ? { from } : {}),
+        ...(enforceNetworkPolicy ? { network: { mode: "deny", inbound: "boat-only" } } : {}),
       };
 
       let created;
       try {
-        created = await apiRequest("POST", "/sandboxes", { body: createBody, signal, timeoutMs: 30_000 });
+        // A start over the limit did not run, and Boat says when the next one can.
+        const startBy = Date.now() + readyTimeoutMs;
+        for (let attempt = 0; !created; attempt++) {
+          try {
+            created = await apiRequest("POST", "/sandboxes", { body: createBody, signal, timeoutMs: 30_000 });
+          } catch (err) {
+            if (attempt >= 10 || err?.status !== 429 || err.apiCode !== "rate_limited" || Date.now() + err.retryAfterMs > startBy) throw err;
+            await sleepFn(err.retryAfterMs);
+          }
+        }
       } catch (err) {
         // If the API key lacks `network.write` and caller didn't strictly require
         // setting networkPolicy explicitly, surface a clear policy error.
         if (err?.status === 403 && err?.apiCode === "api_key_action_forbidden") {
           throw new SandboxDriverError(
             "Boat API key lacks 'network.write' permission to enforce 'deny'/'boat-only' networkPolicy. Grant 'network.write' or configure a locked Boat environment with enforceNetworkPolicy: false.",
+            { code: "POLICY_NOT_ENFORCED", provider: PROVIDER_ID }
+          );
+        }
+        if (enforceNetworkPolicy && err?.status === 403 && err?.apiCode === "plan_required") {
+          throw new SandboxDriverError(
+            "This Boat plan has no network controls, so the sandbox could reach the internet. Change the plan, or pass enforceNetworkPolicy: false to accept that.",
             { code: "POLICY_NOT_ENFORCED", provider: PROVIDER_ID }
           );
         }
@@ -264,13 +314,7 @@ export function createBoatSandboxDriver(options) {
         });
       }
 
-      const sandboxId = created?.sandbox?.id ?? created?.id;
-      if (typeof sandboxId !== "string" || sandboxId.length === 0) {
-        throw new SandboxDriverError("Boat create response missing sandbox.id", {
-          code: "PROTOCOL_ERROR",
-          provider: PROVIDER_ID,
-        });
-      }
+      const sandboxId = assertProviderId(created?.sandbox?.id ?? created?.id, PROVIDER_ID);
 
       const closeController = createCloseController({
         provider: PROVIDER_ID,
@@ -310,6 +354,21 @@ export function createBoatSandboxDriver(options) {
           state = info?.sandbox?.state ?? info?.state;
         }
 
+        // Accepting the policy is not applying it, so ask what is in force.
+        while (enforceNetworkPolicy) {
+          throwIfAborted(signal, PROVIDER_ID, "create");
+          const { network } = await apiRequest("GET", `/sandboxes/${encodeURIComponent(sandboxId)}/network`, { signal });
+          const asked = network?.mode === "deny" && network.inbound === "boat-only";
+          if (asked && network.status === "enforced") break;
+          if (!asked || network.status !== "pending" || Date.now() >= deadline) {
+            throw new SandboxDriverError("Boat did not enforce the network policy that denies outbound traffic", {
+              code: "POLICY_NOT_ENFORCED",
+              provider: PROVIDER_ID,
+            });
+          }
+          await sleepFn(readyPollMs);
+        }
+
         // Create isolated per-run workspace directory and verify it is not a symlink.
         const prep = await apiRequest("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/commands`, {
           body: {
@@ -317,6 +376,7 @@ export function createBoatSandboxDriver(options) {
             timeoutSeconds: 15,
           },
           signal,
+          repeatable: true,
         });
         if (prep?.exitCode !== 0) {
           throw new SandboxDriverError("Failed to prepare isolated Boat workspace directory", {
@@ -336,7 +396,7 @@ export function createBoatSandboxDriver(options) {
           operation: "setup",
           secrets,
           defaultCode: "SETUP_FAILED",
-          details: { cleanupFailed },
+          details: { cleanupFailed, sandboxId },
         });
       }
 
@@ -354,6 +414,7 @@ export function createBoatSandboxDriver(options) {
             if (parentDirs.length > 0) {
               const mk = await apiRequest("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/commands`, {
                 body: { command: "mkdir -p " + parentDirs.map(shellQuote).join(" "), timeoutSeconds: 15 },
+                repeatable: true,
               });
               if (mk?.exitCode !== 0) {
                 throw new SandboxDriverError("Failed to create parent directories in Boat sandbox", {
@@ -431,6 +492,7 @@ export function createBoatSandboxDriver(options) {
           try {
             const res = await apiRequest("POST", `/sandboxes/${encodeURIComponent(sandboxId)}/commands`, {
               body: { command: `rm -f -- ${shellQuote(absPath)}`, timeoutSeconds: 15 },
+              repeatable: true,
             });
             if (res?.exitCode !== 0) {
               throw new SandboxDriverError(`Failed to delete '${relPath}'`, {
@@ -456,6 +518,7 @@ export function createBoatSandboxDriver(options) {
                 command: `cd ${shellQuote(workspaceRoot)} && find . -type f | sed 's|^\\./||' | sort`,
                 timeoutSeconds: 15,
               },
+              repeatable: true,
             });
             if (res?.exitCode !== 0) return [];
             return String(res.stdout ?? "")
@@ -498,7 +561,8 @@ export function createBoatSandboxDriver(options) {
                 });
                 break;
               } catch (err) {
-                if (err?.retryable && attempt < 2) {
+                // Only HTTP 429 proves the command was rejected before execution.
+                if (err?.status === 429 && attempt < 2) {
                   await sleepFn(500 * (attempt + 1));
                   continue;
                 }
@@ -534,15 +598,17 @@ export function createBoatSandboxDriver(options) {
     },
 
     async listActive(filter = {}) {
+      const runId = filter?.runId === undefined ? undefined : validateRunId(filter.runId, PROVIDER_ID);
       try {
-        const qs = filter?.runId ? `?label=${encodeURIComponent("runId=" + filter.runId)}` : "";
+        const qs = runId ? `?label=${encodeURIComponent("runId=" + runId)}` : "";
         const res = await apiRequest("GET", `/sandboxes${qs}`);
         const rows = Array.isArray(res?.sandboxes) ? res.sandboxes : [];
         return rows
-          .filter((s) => !TERMINAL_STATES.has(s?.state))
+          .filter((s) => !TERMINAL_STATES.has(s?.state) && (!runId || s?.labels?.runId === runId))
           .map((s) => ({
-            id: s.id,
+            id: assertProviderId(s.id, PROVIDER_ID),
             runId: s.labels?.runId,
+            managed: s.labels?.onegManaged === "true",
             state: s.state,
             createdAt: s.createdAt,
           }));
@@ -557,15 +623,17 @@ export function createBoatSandboxDriver(options) {
     },
 
     async sweepOrphans({ maxAgeMs = 3_600_000, runId } = {}) {
+      assertBoundedInteger(maxAgeMs, "maxAgeMs", 0, Number.MAX_SAFE_INTEGER, PROVIDER_ID);
+      if (runId !== undefined) validateRunId(runId, PROVIDER_ID);
       const active = await this.listActive(runId ? { runId } : {});
       const cutoff = Date.now() - maxAgeMs;
       const deleted = [];
       const failed = [];
       for (const item of active) {
-        if (!item.runId) continue;
+        if (!item.managed || !item.runId) continue;
         if (runId && item.runId !== runId) continue;
-        const createdMs = item.createdAt ? Date.parse(item.createdAt) : 0;
-        if (maxAgeMs > 0 && createdMs > cutoff) continue;
+        const createdMs = Date.parse(item.createdAt ?? "");
+        if (maxAgeMs > 0 && (!Number.isFinite(createdMs) || createdMs > cutoff)) continue;
         try {
           await deleteBoatSandbox(item.id);
           deleted.push(item.id);

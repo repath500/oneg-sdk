@@ -1,0 +1,351 @@
+/// Command-line argument parser for the `agentred` CLI binary.
+namespace harness.agents.cli
+
+pub const AGENTRED_VERSION: str = "0.1.0"
+
+@derive(Eq)
+pub struct RunArgs {
+    pub task: str
+    pub run_id: Option<str> = .None
+    pub providers: Vec<str> = []
+    pub model: Option<str> = .None
+    pub sandbox: Option<str> = .None
+    pub sandbox_dir: Option<str> = .None
+    pub allow_unisolated: bool = false
+    pub apply: bool = false
+    pub budget: Option<str> = .None
+    pub max_turns: Option<u64> = .None
+    pub strategy: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub no_stream: bool = false
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct PsArgs {
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct LogsArgs {
+    pub id: str
+    pub after: u64 = 0u64
+    pub follow: bool = false
+    pub raw: bool = false
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct SteerArgs {
+    pub id: str
+    pub text: str
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct StopArgs {
+    pub id: str
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct ResumeArgs {
+    pub id: str
+    pub providers: Vec<str> = []
+    pub model: Option<str> = .None
+    pub sandbox: Option<str> = .None
+    pub sandbox_dir: Option<str> = .None
+    pub allow_unisolated: bool = false
+    pub apply: bool = false
+    pub budget: Option<str> = .None
+    pub max_turns: Option<u64> = .None
+    pub strategy: Option<str> = .None
+    pub agent: Option<str> = .None
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub no_stream: bool = false
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub struct DoctorArgs {
+    pub config: Option<str> = .None
+    pub db: Option<str> = .None
+    pub json: bool = false
+}
+
+@derive(Eq)
+pub enum CliCommand {
+    Help
+    Version
+    Run { args: RunArgs }
+    Ps { args: PsArgs }
+    Logs { args: LogsArgs }
+    Steer { args: SteerArgs }
+    Stop { args: StopArgs }
+    Resume { args: ResumeArgs }
+    Doctor { args: DoctorArgs }
+}
+
+pub fn usage_text() -> str {
+    let out = "agentred $AGENTRED_VERSION — Blood-native cloud coding-agent CLI\n\n"
+    out.push("USAGE:\n")
+    out.push("  agentred run \"<task>\" [OPTIONS]\n")
+    out.push("  agentred ps [--db <path>] [--json]\n")
+    out.push("  agentred logs <id> [--follow] [--raw] [--after <n>] [--db <path>] [--json]\n")
+    out.push("  agentred steer <id> \"<text>\" [--db <path>] [--json]\n")
+    out.push("  agentred stop <id> [--db <path>] [--json]\n")
+    out.push("  agentred resume <id> [OPTIONS]\n")
+    out.push("  agentred doctor [--config <path>] [--db <path>] [--json]\n\n")
+    out.push("RUN / RESUME OPTIONS:\n")
+    out.push("  --provider <spec>    Repeatable provider array (vendor, vendor/model, or vendor@url)\n")
+    out.push("  --model <name>       Model name override\n")
+    out.push("  --sandbox <kind>     Sandbox backend: none, docker, boat, daytona, fly, local\n")
+    out.push("  --workspace <dir>    Project folder to sync into sandbox (alias: --sandbox-dir)\n")
+    out.push("  --apply              Write sandbox diff back to host workspace (off by default)\n")
+    out.push("  --allow-unisolated   Acknowledge no isolation for writable/exec local sandbox\n")
+    out.push("  --budget <usd>       Exact decimal USD budget cap (e.g. 0.05)\n")
+    out.push("  --max-turns <n>      Maximum model turns\n")
+    out.push("  --strategy <mode>    failover | cheapest | fastest | round-robin\n")
+    out.push("  --id <run_id>        Explicit run ID\n")
+    out.push("  --agent <name>       Select named agent from config file\n")
+    out.push("  --config <path>      Path to agentred.json config file\n")
+    out.push("  --db <path>          SQLite journal path (overrides per-user default)\n")
+    out.push("  --no-stream          Disable SSE streaming\n")
+    out.push("  --json               Emit machine-readable JSON output\n")
+    move out
+}
+
+priv fn split_flag(tok: str) -> (str, Option<str>) {
+    let eq = std.bytes.find_byte(tok, 0u64, tok.len(), 0x3du8)
+    if eq < tok.len() {
+        return (tok[0u64..eq].clone(), .Some(tok[eq + 1u64..tok.len()].clone()))
+    }
+    (tok.clone(), .None)
+}
+
+priv fn take_flag_value(args: [str], mut i: u64, flag: str, move inline_val: Option<str>) -> str fails { CliError } {
+    if inline_val is .Some(v) { return v.clone() }
+    if i + 1u64 >= args.len() {
+        fail .Usage { message: "flag $flag requires a value" }
+    }
+    i += 1u64
+    args[i].clone()
+}
+
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { CliError } {
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(n) => n,
+        .None => fail .Usage { message: "flag $flag expects a non-negative integer" },
+    }
+}
+
+/// Parses CLI argv (excluding program name `argv[0]`).
+pub fn parse_cli_args(args: [str]) -> CliCommand fails { CliError } {
+    if args.len() == 0u64 { return .Help }
+    let sub = args[0u64]
+    if sub == "-h" || sub == "--help" || sub == "help" { return .Help }
+    if sub == "-V" || sub == "--version" || sub == "version" { return .Version }
+
+    let rest = args[1u64..args.len()]
+    if sub == "run" {
+        let out = RunArgs { task: "" }
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        let literal_only = false
+        while i < rest.len() {
+            let tok = rest[i]
+            if !literal_only && tok == "--" {
+                literal_only = true
+                i += 1u64
+                continue
+            }
+            if !literal_only && tok.starts_with("-") {
+                let (flag, val) = split_flag(tok)
+                if flag == "-h" || flag == "--help" { return .Help }
+                else if flag == "--json" { out.json = true }
+                else if flag == "--no-stream" { out.no_stream = true }
+                else if flag == "--allow-unisolated" { out.allow_unisolated = true }
+                else if flag == "--apply" { out.apply = true }
+                else if flag == "--provider" { out.providers.push(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--model" { out.model = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--sandbox" { out.sandbox = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--sandbox-dir" || flag == "--workspace" { out.sandbox_dir = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--budget" { out.budget = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--max-turns" { out.max_turns = .Some(parse_u64_flag(take_flag_value(rest, mut i, flag, move val)?, flag)?) }
+                else if flag == "--strategy" { out.strategy = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--id" { out.run_id = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--agent" { out.agent = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else { fail .Usage { message: "unknown flag for run: ${strip_terminal_controls(flag)}" } }
+            } else {
+                pos.push(tok.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() != 1u64 || pos[0u64].trim().len() == 0u64 {
+            fail .Usage { message: "agentred run requires exactly one non-empty \"<task>\" argument" }
+        }
+        out.task = pos[0u64].clone()
+        return .Run { args: move out }
+    }
+
+    if sub == "ps" {
+        let out = PsArgs {}
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, val) = split_flag(rest[i])
+            if flag == "-h" || flag == "--help" { return .Help }
+            else if flag == "--json" { out.json = true }
+            else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+            else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+            else { fail .Usage { message: "unknown argument for ps: ${strip_terminal_controls(flag)}" } }
+            i += 1u64
+        }
+        return .Ps { args: move out }
+    }
+
+    if sub == "logs" {
+        let out = LogsArgs { id: "" }
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let tok = rest[i]
+            if tok.starts_with("-") {
+                let (flag, val) = split_flag(tok)
+                if flag == "-h" || flag == "--help" { return .Help }
+                else if flag == "--json" { out.json = true }
+                else if flag == "--follow" || flag == "-f" { out.follow = true }
+                else if flag == "--raw" { out.raw = true }
+                else if flag == "--after" { out.after = parse_u64_flag(take_flag_value(rest, mut i, flag, move val)?, flag)? }
+                else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else { fail .Usage { message: "unknown flag for logs: ${strip_terminal_controls(flag)}" } }
+            } else {
+                pos.push(tok.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() != 1u64 || pos[0u64].len() == 0u64 {
+            fail .Usage { message: "agentred logs requires <id>" }
+        }
+        out.id = pos[0u64].clone()
+        return .Logs { args: move out }
+    }
+
+    if sub == "steer" {
+        let out = SteerArgs { id: "", text: "" }
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let tok = rest[i]
+            if tok.starts_with("-") {
+                let (flag, val) = split_flag(tok)
+                if flag == "-h" || flag == "--help" { return .Help }
+                else if flag == "--json" { out.json = true }
+                else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else { fail .Usage { message: "unknown flag for steer: ${strip_terminal_controls(flag)}" } }
+            } else {
+                pos.push(tok.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() != 2u64 || pos[0u64].len() == 0u64 || pos[1u64].trim().len() == 0u64 {
+            fail .Usage { message: "agentred steer requires <id> \"<text>\"" }
+        }
+        out.id = pos[0u64].clone()
+        out.text = pos[1u64].clone()
+        return .Steer { args: move out }
+    }
+
+    if sub == "stop" {
+        let out = StopArgs { id: "" }
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let tok = rest[i]
+            if tok.starts_with("-") {
+                let (flag, val) = split_flag(tok)
+                if flag == "-h" || flag == "--help" { return .Help }
+                else if flag == "--json" { out.json = true }
+                else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else { fail .Usage { message: "unknown flag for stop: ${strip_terminal_controls(flag)}" } }
+            } else {
+                pos.push(tok.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() != 1u64 || pos[0u64].len() == 0u64 {
+            fail .Usage { message: "agentred stop requires <id>" }
+        }
+        out.id = pos[0u64].clone()
+        return .Stop { args: move out }
+    }
+
+    if sub == "resume" {
+        let out = ResumeArgs { id: "" }
+        let pos: Vec<str> = []
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let tok = rest[i]
+            if tok.starts_with("-") {
+                let (flag, val) = split_flag(tok)
+                if flag == "-h" || flag == "--help" { return .Help }
+                else if flag == "--json" { out.json = true }
+                else if flag == "--no-stream" { out.no_stream = true }
+                else if flag == "--allow-unisolated" { out.allow_unisolated = true }
+                else if flag == "--apply" { out.apply = true }
+                else if flag == "--provider" { out.providers.push(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--model" { out.model = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--sandbox" { out.sandbox = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--sandbox-dir" || flag == "--workspace" { out.sandbox_dir = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--budget" { out.budget = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--max-turns" { out.max_turns = .Some(parse_u64_flag(take_flag_value(rest, mut i, flag, move val)?, flag)?) }
+                else if flag == "--strategy" { out.strategy = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--agent" { out.agent = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+                else { fail .Usage { message: "unknown flag for resume: ${strip_terminal_controls(flag)}" } }
+            } else {
+                pos.push(tok.clone())
+            }
+            i += 1u64
+        }
+        if pos.len() != 1u64 || pos[0u64].len() == 0u64 {
+            fail .Usage { message: "agentred resume requires <id>" }
+        }
+        out.id = pos[0u64].clone()
+        return .Resume { args: move out }
+    }
+
+    if sub == "doctor" {
+        let out = DoctorArgs {}
+        let i: u64 = 0u64
+        while i < rest.len() {
+            let (flag, val) = split_flag(rest[i])
+            if flag == "-h" || flag == "--help" { return .Help }
+            else if flag == "--json" { out.json = true }
+            else if flag == "--config" { out.config = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+            else if flag == "--db" { out.db = .Some(take_flag_value(rest, mut i, flag, move val)?) }
+            else { fail .Usage { message: "unknown flag for doctor: ${strip_terminal_controls(flag)}" } }
+            i += 1u64
+        }
+        return .Doctor { args: move out }
+    }
+
+    fail .Usage { message: "unknown subcommand '${strip_terminal_controls(sub)}' (run 'agentred --help')" }
+}

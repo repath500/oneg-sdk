@@ -1,0 +1,85 @@
+namespace harness.agents
+
+fn guard(mut s: Session, rules: [Guard], text: str, output: bool) needs { Control } fails { Reason } {
+    for rule in rules {
+        let blocked = match rule {
+            .Deny { phrase } => std.text.contains(text, phrase),
+            .MaxBytes { bytes } => text.len() > bytes,
+        }
+        s.record(.Guard, "{\"output\":$output,\"blocked\":$blocked}")?
+        if blocked {
+            if output { fail .OutputGuard }
+            fail .InputGuard
+        }
+    }
+}
+
+// Fail closed for keywords outside the supported structural schema subset.
+fn conforms(schema: std.json.DocNode, value: std.json.DocNode, depth: u64) -> bool {
+    if depth > 32 || !schema.is_object() { return false }
+    let keys: Vec<str> = []
+    let fields = schema.fields()
+    while fields.next(schema) is .Some(field) {
+        let key = field.key_str()
+        if keys.contains(key) { return false }
+        if key != "type" && key != "properties" && key != "required" && key != "additionalProperties" &&
+            key != "items" && key != "description" && key != "title" { return false }
+        keys.push(move key)
+    }
+    let .Some(kind) = schema.get("type") else { return false }
+    match kind.as_str() ?? "" {
+        "string" => value.is_str(),
+        "integer" => value.as_i64() is .Some(_) || value.as_u64() is .Some(_),
+        "number" => value.is_number(),
+        "boolean" => value.is_bool(),
+        "null" => value.is_null(),
+        "array" => {
+            if !value.is_array() { return false }
+            if schema.get("items") is .Some(items) {
+                let elems = value.elems()
+                while elems.next(value) is .Some(item) {
+                    if !conforms(items, item, depth + 1) { return false }
+                }
+            }
+            true
+        },
+        "object" => {
+            if !value.is_object() { return false }
+            if schema.get("required") is .Some(required) {
+                if !required.is_array() { return false }
+                let elems = required.elems()
+                while elems.next(required) is .Some(k) {
+                    let .Some(name) = k.as_str() else { return false }
+                    if value.get(name) is .None { return false }
+                }
+            }
+            let extra = if schema.get("additionalProperties") is .Some(flag) {
+                let .Some(b) = flag.as_bool() else { return false }
+                b
+            } else { true }
+            let seen: Vec<str> = []
+            let entries = value.fields()
+            while entries.next(value) is .Some(field) {
+                let name = field.key_str()
+                if seen.contains(name) { return false }
+                seen.push(name.clone())
+                if schema.get("properties") is .Some(props) {
+                    if !props.is_object() { return false }
+                    if props.get(name) is .Some(sub) {
+                        if !conforms(sub, field.value, depth + 1) { return false }
+                        continue
+                    }
+                }
+                if !extra { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn valid_output(schema: str, text: str) -> bool {
+    let .Ok(shape) = try std.json.Doc.parse(schema) else { return false }
+    let .Ok(doc) = try std.json.Doc.parse(text) else { return false }
+    conforms(shape.root(), doc.root(), 0)
+}

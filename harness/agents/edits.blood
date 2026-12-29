@@ -1,0 +1,67 @@
+namespace harness.agents
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json, std.JsonSchema)
+struct Change { before: str, after: str }
+@std.Json(deny_unknown_fields)
+@derive(std.Json, std.JsonSchema)
+struct EditArgs { path: str, edits: Vec<Change> }
+@std.Json(deny_unknown_fields)
+@derive(std.Json, std.JsonSchema)
+struct SearchArgs { query: str }
+
+struct Span { start: u64, end: u64, text: str }
+
+// Resolve every span on the same version. Overlapping matches count too.
+// No write happens until the complete replacement has been constructed.
+fn edited(text: str, edits: [Change]) -> Option<str> {
+    if edits.len() == 0 || edits.len() > 64 { return .None }
+    let spans: Vec<Span> = []
+    for e in edits {
+        if e.before == "" { return .None }
+        let start = std.text.find_sub_in(text, 0, text.len(), e.before)?
+        if std.text.find_sub_in(text, start + 1, text.len(), e.before) is .Some(_) { return .None }
+        spans.push(Span { start, end: start + e.before.len(), text: e.after.clone() })
+    }
+    spans.sort_by_key { span => span.start }
+    let pos: u64 = 0
+    let out: str = ""
+    for span in spans {
+        if span.start < pos { return .None }
+        out.push(text[pos..span.start])
+        out.push(span.text)
+        pos = span.end
+    }
+    out.push(text[pos..text.len()])
+    .Some(move out)
+}
+
+@derive(std.Json)
+struct Hit { path: str, line: u64, text: str }
+@derive(std.Json)
+struct Matches { hits: Vec<Hit>, truncated: bool = false }
+
+fn search(query: str, limit: u64) -> str needs { Sandbox } fails { SandboxError } {
+    if query == "" { return error_json("Supply a nonempty literal query") }
+    let files = Sandbox.list()?
+    files.sort()
+    let found = Matches { hits: [] }
+    let bytes: u64 = 32
+    for i in 0..files.len() {
+        if i >= 256 { found.truncated = true; break }
+        let text = Sandbox.read(files[i])?
+        let lines = std.text.lines_views(text)
+        for j in 0..lines.len() {
+            if !std.text.contains(lines[j], query) { continue }
+            let n = std.text.floor_char_boundary(lines[j], std.num.min(lines[j].len(), 256))
+            let hit = Hit { path: files[i].clone(), line: j + 1, text: lines[j][0..n].clone() }
+            bytes += std.json.encode(hit).len() + 1
+            if bytes > limit || found.hits.len() >= 64 {
+                found.truncated = true
+                return std.json.encode(found)
+            }
+            found.hits.push(move hit)
+        }
+    }
+    std.json.encode(found)
+}

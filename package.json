@@ -1,7 +1,7 @@
 {
   "name": "oneg-sdk",
   "version": "0.4.0",
-  "description": "Fast, zero-dependency cloud coding agent SDK with the AgentRed (Blood) harness: prompt caching, large repositories in the sandbox, hooks, structured results, forks, subagents, pull requests, OpenTelemetry, 16 model providers, 7 sandboxes, and MCP/GitHub tools.",
+  "description": "SDK for running coding harnesses (AgentRed, OpenCode, Codex, Claude Code, Hermes and more) on your choice of AI provider and sandbox (Vercel, E2B, Boat, Daytona, Docker, Fly, Modal). Supports Node and Cloudflare Workers. Provider keys stay on the host.",
   "license": "MIT",
   "author": "LeemerLabs <hello@leemerlabs.ie>",
   "homepage": "https://www.leemerlabs.com/oneg",
@@ -31,6 +31,8 @@
   "files": [
     "index.mjs",
     "index.d.mts",
+    "workers.mjs",
+    "workers.d.mts",
     "oneg.mjs",
     "oneg.d.mts",
     "session.mjs",
@@ -39,6 +41,7 @@
     "LICENSE",
     "README.md",
     "CLOUD.md",
+    "WORKERS.md",
     "agent/",
     "broker/",
     "client/",
@@ -60,9 +63,22 @@
     "turnkeep-mcp": "./agent/mcp-server.mjs",
     "cloud-agent": "./client/cli.mjs"
   },
+  "imports": {
+    "#oneg-runtime": {
+      "workerd": "./sandboxes/worker-runtime.mjs",
+      "default": "./sandboxes/node-runtime.mjs"
+    }
+  },
   "exports": {
-    ".": { "types": "./index.d.mts", "import": "./index.mjs" },
-    "./oneg": { "types": "./oneg.d.mts", "import": "./oneg.mjs" },
+    "./workers": { "types": "./workers.d.mts", "import": "./workers.mjs" },
+    ".": {
+      "workerd": { "types": "./workers.d.mts", "default": "./workers.mjs" },
+      "types": "./index.d.mts", "import": "./index.mjs"
+    },
+    "./oneg": {
+      "workerd": { "types": "./workers.d.mts", "default": "./workers.mjs" },
+      "types": "./oneg.d.mts", "import": "./oneg.mjs"
+    },
     "./session": { "types": "./session.d.mts", "import": "./session.mjs" },
     "./host": { "types": "./host/index.d.mts", "import": "./host/index.mjs" },
     "./client": { "types": "./client/index.d.mts", "import": "./client/index.mjs" },

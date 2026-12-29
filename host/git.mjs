@@ -1,4 +1,6 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { deflateSync } from 'node:zlib'
 
 const MAX_PATHS = 500
 const MAX_BUFFER = 16 * 1024 * 1024
@@ -400,5 +402,79 @@ export function exportUnifiedDiff(base, files) {
     }
   }
 
+  return patch
+}
+
+// ---- Patches with modes, links and binary files ----
+
+const BASE85 = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~'
+/** The old content of a binary file only serves `git apply --reverse`. */
+const MAX_REVERSE_BYTES = 8 * 1024 * 1024
+const NO_BLOB = '0'.repeat(40)
+
+const blobId = bytes => bytes ? createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') : NO_BLOB
+
+function binaryLiteral(bytes) {
+  const packed = deflateSync(bytes)
+  const lines = [`literal ${bytes.length}`]
+  for (let at = 0; at < packed.length; at += 52) {
+    const row = packed.subarray(at, at + 52)
+    let line = String.fromCharCode(row.length <= 26 ? 64 + row.length : 70 + row.length)
+    for (let i = 0; i < row.length; i += 4) {
+      let word = 0
+      for (let k = 0; k < 4; k++) word = word * 256 + (row[i + k] ?? 0)
+      let group = ''
+      for (let k = 0; k < 5; k++) { group = BASE85[word % 85] + group; word = Math.floor(word / 85) }
+      line += group
+    }
+    lines.push(line)
+  }
+  return lines.join('\n') + '\n\n'
+}
+
+function textOf(side) {
+  if (!side) return ''
+  if (side.bytes.includes(0)) return
+  const text = side.bytes.toString('utf8')
+  return side.bytes.equals(Buffer.from(text)) ? text : undefined
+}
+
+const quoted = name => name.includes('"') ? `"${name.replaceAll('"', '\\"')}"` : name
+/** A tab ends a name that holds a space. */
+const headed = name => quoted(name) + (name.includes(' ') ? '\t' : '')
+
+/**
+ * A patch for `git apply` made only from bytes the host holds. `old` and `next` are
+ * `{ mode, bytes }`, or null where the file does not exist. The bytes of a link are its
+ * target.
+ *
+ * @param {{ path: string, old: { mode: string, bytes: Buffer } | null, next: { mode: string, bytes: Buffer } | null }[]} changes
+ */
+export function exportGitPatch(changes) {
+  let patch = ''
+  for (const { path: file, old, next } of changes) {
+    // A file cannot turn into a link in place.
+    if (old && next && (old.mode === '120000') !== (next.mode === '120000')) {
+      patch += exportGitPatch([{ path: file, old, next: null }, { path: file, old: null, next }])
+      continue
+    }
+    const same = old && next && old.bytes.equals(next.bytes)
+    if (same && old.mode === next.mode) continue
+    patch += `diff --git ${quoted(`a/${file}`)} ${quoted(`b/${file}`)}\n`
+    if (!old) patch += `new file mode ${next.mode}\n`
+    else if (!next) patch += `deleted file mode ${old.mode}\n`
+    else if (old.mode !== next.mode) patch += `old mode ${old.mode}\nnew mode ${next.mode}\n`
+    if (same) continue
+    patch += `index ${blobId(old?.bytes)}..${blobId(next?.bytes)}${old && next && old.mode === next.mode ? ` ${old.mode}` : ''}\n`
+    const before = textOf(old)
+    const after = textOf(next)
+    if (before === undefined || after === undefined) {
+      patch += `GIT binary patch\n${binaryLiteral(next?.bytes ?? Buffer.alloc(0))}`
+      if (!old || old.bytes.length <= MAX_REVERSE_BYTES) patch += binaryLiteral(old?.bytes ?? Buffer.alloc(0))
+      continue
+    }
+    const hunks = buildHunks(diffLines(splitLines(before), splitLines(after)), 3)
+    if (hunks) patch += `--- ${old ? headed(`a/${file}`) : '/dev/null'}\n+++ ${next ? headed(`b/${file}`) : '/dev/null'}\n${hunks}`
+  }
   return patch
 }

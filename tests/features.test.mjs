@@ -194,6 +194,14 @@ test('an external harness result is journaled, billed and verified by the host',
   assert.equal(events.filter(event => event.kind === 'journal.committed').length, 1)
 })
 
+test('the host accepts routes for each one-shot CLI', async t => {
+  for (const id of ['critique-code', 'hermes', 'openclaw', 'pi']) {
+    const run = async ({ files }) => ({ files: { ...files, 'units.json': fixed }, usage: externalUsage, model: 'm' })
+    const { result } = await complete(open(t, [{ ...externalRoute(run), harness: { id, run } }]))
+    assert.equal(result.outcome, 'succeeded', id)
+  }
+})
+
 test('external failures keep a valid bill, and unknown ones stay unresolved', async t => {
   const fail = details => externalRoute(async () => { throw Object.assign(new Error('private'), details) })
   const known = await complete(open(t, [fail({ code: 'agent_error', cleanup: 'confirmed', usage: externalUsage })]))

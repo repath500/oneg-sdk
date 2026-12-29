@@ -400,3 +400,16 @@ priv fn valid_args(args: str) -> bool {
     }
     true
 }
+
+pub fn StopCode.wire_name(code: StopCode) -> str {
+    match code {
+        .Cancelled => "cancelled",
+        .BudgetExhausted => "budget_exhausted",
+        .RepeatedCall => "repeated_call",
+        .InvalidInput => "invalid_input",
+        .MalformedHistory => "malformed_history",
+        .UnknownTool => "unknown_tool",
+        .InvalidArguments => "invalid_arguments",
+        .LimitExceeded => "limit_exceeded",
+    }
+}

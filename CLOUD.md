@@ -44,6 +44,8 @@ Persist the plan ID, digest and opaque launch key before starting. On a subseque
 
 A [route](index.d.mts) binds the repository, selected contents, exact writable paths, task, provider, upstream if applicable, model, sandbox, budget and verification command. Change the operator-defined `revision` whenever account bindings, adapter versions, templates, regions or other private settings change. The digest includes that revision and the command. Do not put credentials in the revision, spec or command. The registered task and file contents may be sent to a model.
 
+A [policy template](index.d.mts) lets each request bring its own task and files. A request may use only the template's `model` and those in `allowedModels`, and only the template's `recipe`. Set `allowCallerCommand: true` to let requests bring the check command when there is no recipe. A template with neither is refused at start, unless its `verifyMode` is `'none'`.
+
 - N1 uses Blood, E2B, M1 and OpenAI direct.
 - N2 uses Blood, Vercel Sandbox, M1 and OpenAI direct.
 - N3 uses Blood, E2B, M2 and OpenAI direct.
@@ -98,15 +100,16 @@ await using job = await launch({
 One source can start any number of runs. `oneg({ repo })` and `launch({ workspaceMode: 'sandbox', repo })` prepare it for you.
 
 - **Credentials.** This machine fetches the commit into a temporary folder. The token reaches Git through `GIT_ASKPASS`, only for that host, and is never written to a Git config. The sandbox gets one compressed archive and no remote, so it needs no network.
-- **What is left out.** Files above 32 MiB, links that lead outside, and secrets such as `.env` or private keys unless the repository tracks them. They are listed in `skippedFiles`. Check whether your repository tracks secrets, since those are included.
+- **What is left out.** Files above 32 MiB, links that lead outside, and secrets such as `.env`, private keys, `credentials.json` or Terraform state unless the repository tracks them. They are listed in `skippedFiles`. Check whether your repository tracks secrets, since those are included.
 - **Tools.** A small Node program in the sandbox runs them, with the same rules as the broker. It uses Git and ripgrep if they are there.
 - **Commands.** Unlike in the other mode, files that `exec` changes are part of the result. Changes outside `writable` are dropped and named in `result.workspace.discardedFiles`. Without Git in the sandbox, new files made by a command are not noticed.
-- **The check** runs in the same sandbox. The files are exported and hashed before and after it, and the run fails if the check changed them.
+- **The patch** is made on this machine from the exported files, after each one is checked against `writable`. A new link that leads outside the workspace is dropped, and so are binary files once they pass 8 MiB in total. `discardedFiles` names them.
+- **The check** runs in a second, clean sandbox that holds the source and the exported changes. Its image needs what the check uses, because nothing that the agent installed or built is there. `verifyMode: 'reuse'` checks in the agent's sandbox instead. That is faster, but a command of the agent could have changed any file or program the check relies on.
 
 Limits of this mode:
 
 - The edits exist only in the sandbox until the run ends. If the sandbox dies, or the run is cancelled or passes its time limit, they are lost.
-- Such a run cannot be handed off or forked, and `verifyMode: 'fresh'` is not available.
+- Such a run cannot be handed off or forked.
 - Subagents get the original source, without the edits of their parent.
 - Binary files appear only in the patch.
 - It has been tested against a local folder with real Git and Node, not yet with a real sandbox provider.
@@ -155,9 +158,17 @@ For a trusted single-project development environment call `await listen({ host, 
 
 For a run without a server, see [`oneg` in the terminal](client/README.md#oneg-in-the-terminal). For a server, the [CLI](client/cli.mjs) reads `CLOUD_AGENT_URL` and `CLOUD_AGENT_TOKEN`. Run `node client/cli.mjs --help` for the argument order. Use `plan` with a JSON file containing an exact host spec, then `start` with the returned ID, digest and launch key. Use `recover` with the key. Use `inspect`, `events`, `result`, `patch` and `cancel` with the run ID. Events are paged NDJSON with an optional exclusive sequence cursor. Patch output requires successful verification. Exit codes include 2 for input errors, 3 for denied access, 4 for unsuccessful results, 5 for transport or service failure, 6 for interruptions and 7 for pending results.
 
+### Tokens and addresses
+
+The client refuses a `token` with an `http:` address, except on loopback. `allowInsecureHttp: true` turns that off, and the token then travels in the clear. Webhook, Boat and Vercel addresses must use https, and so must a trace endpoint with `headers`; loopback is the exception here too. The requests this package makes itself with a key do not follow redirects; the Vercel and E2B packages make their own.
+
+### Webhooks
+
+A webhook with a `secret` carries two signatures. Check `X-Turnkeep-Signature-V2`: it is `v1=` and the hex HMAC-SHA256 of `<X-Turnkeep-Timestamp>.<body>`. Refuse an old timestamp, and ignore an `X-Turnkeep-Delivery` you have already handled. `X-Turnkeep-Signature` covers only the body, so it cannot show a replay. It is still sent for existing receivers.
+
 ## Recovery and operational limits
 
-- Keep the SQLite file private. It contains plaintext file contents and model/tool history. The default database is in memory. Use a persistent file and the same registrations to resume after restarting. The journal survives a crash of the process. After a power loss the last commits may be missing unless you pass `synchronous: 'FULL'`, which is slower. Without it, a model call or sandbox that started just before the power loss may be unrecorded.
+- Keep the SQLite file private. A new one is readable by your user only, and an existing one keeps its mode. It contains plaintext file contents and model/tool history. The default database is in memory. Use a persistent file and the same registrations to resume after restarting. The journal survives a crash of the process. After a power loss the last commits may be missing unless you pass `synchronous: 'FULL'`, which is slower. Without it, a model call or sandbox that started just before the power loss may be unrecorded.
 - Each edit and tool receipt commit together. The worker saves an intent before inference or VM allocation. A competing worker sees the pending intent and stops. A process that exits between completed operations can resume through `host.drain(runId)`. Restarting a listener does not automatically requeue old runs.
 - For an outstanding operation, reconcile provider usage and VM inventory first. After confirming the original worker has stopped, use `host.interrupt(runId, pending.id)` to seal an interrupted receipt. This does not destroy a remote resource. The drivers report the provider ID at allocation, but a crash before the create response can leave the ID unknown.
 - Cancellation signals the active worker in the same process. Other processes observe persisted cancellation on settlement. A provider may finish outstanding work. Cleanup is attempted even after cancellation. A successful SDK teardown is not independent proof of billing termination.
@@ -166,5 +177,5 @@ For a run without a server, see [`oneg` in the terminal](client/README.md#oneg-i
 
 ### Live Boat Sandbox Verification (28 December 2026)
 
-- **Driver & Isolation:** `createSandboxDriver({ id: 'boat', tier: 'small', credentials: { apiKey } })` resolved `small` -> `{ size: 'small' }` (1 vCPU, 2048 MB) and booted Boat VM `bx_rn9z43bg` in **1.29 s** with `networkPolicy: { mode: 'deny', inbound: 'boat-only' }` requested (a later test found that Boat accepts this policy but [does not block outbound traffic](README.md#live-against-rivet-and-libfx-vercel--boat)), Node `v24.22.1`, verified file write/readback, and confirmed delete (`X-Ascii-Confirm-Delete`).
+- **Driver & Isolation:** `createSandboxDriver({ id: 'boat', tier: 'small', credentials: { apiKey } })` resolved `small` -> `{ size: 'small' }` (1 vCPU, 2048 MB) and booted Boat VM `bx_rn9z43bg` in **1.29 s** with `networkPolicy: { mode: 'deny', inbound: 'boat-only' }` requested (both field names were wrong, so this VM was the `default` size with [open outbound traffic](README.md#live-against-rivet-and-libfx-vercel--boat); fixed since), Node `v24.22.1`, verified file write/readback, and confirmed delete (`X-Ascii-Confirm-Delete`).
 - **Full End-to-End Agent Run (`run_91eddda5-f3d0-4da6-a783-9b5f9e398b1a`):** `launch()` with Blood harness + OpenRouter (`tencent/hy4.1-flash`, pinned `tencent`) + Boat Sandbox (`tier: 'small'`, `exec: { allow: ['node'] }`) fixed the pagination off-by-one + clamping bug in `paginate.mjs` in **23.8 s** (5 model calls, 10,083 input tokens / 6,976 cached, 2,366 output tokens, estimated model cost **$0.000686**), passed independent verification in a fresh Boat sandbox (`exitCode: 0`), and confirmed `0` leftover Boat sandboxes.

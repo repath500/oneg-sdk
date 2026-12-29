@@ -1,3 +1,4 @@
+import { noRedirect } from "../client/redirect.mjs";
 /**
  * Shared plumbing for the zero-dependency REST drivers (daytona, fly, modal).
  *
@@ -12,8 +13,8 @@ import path from "node:path";
 import {
   SandboxDriverError,
   assertBoundedInteger,
-  assertHttpBaseUrl,
   assertOptionalSignal,
+  assertSecureBaseUrl,
   createCloseController,
   extractStatusCode,
   isPlainObject,
@@ -32,25 +33,13 @@ const FILE_TIMEOUT_MS = 60_000;
 /** Extra client-side wait, so the provider's own timeout normally fires first. */
 const TIMEOUT_GRACE_MS = 15_000;
 const WRITE_PIECE_BYTES = 128 * 1024;
-const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 // ---------------------------------------------------------------- validation
 
+export { assertSecureBaseUrl };
+
 export function configError(message, provider) {
   return new SandboxDriverError(message, { code: "INVALID_CONFIG", provider });
-}
-
-/** `https:` anywhere, `http:` only to loopback: credentials travel on every request. */
-export function assertSecureBaseUrl(value, name, provider) {
-  const href = assertHttpBaseUrl(value, name, provider);
-  const { protocol, hostname } = new URL(href);
-  if (protocol !== "https:" && !LOOPBACK_HOSTS.has(hostname)) {
-    throw new SandboxDriverError(`${name} must use https: (http: is allowed only for loopback hosts)`, {
-      code: "INVALID_CREDENTIALS",
-      provider,
-    });
-  }
-  return href;
 }
 
 /** Image references end up in provider configs (and a Dockerfile), so keep them to one plain token. */
@@ -91,7 +80,7 @@ export function assertProviderId(value, provider) {
 
 // ---------------------------------------------------------------------- HTTP
 
-async function readBounded(response, maxBytes, provider) {
+export async function readBounded(response, maxBytes, provider) {
   if (!response.body) return Buffer.alloc(0);
   const chunks = [];
   let total = 0;
@@ -145,7 +134,7 @@ export function createHttpClient({ provider, fetch: fetchImpl, headers, secrets,
           ...headers,
         },
         body: rawBody ?? (body !== undefined ? JSON.stringify(body) : undefined),
-        redirect: "error",
+        redirect: noRedirect(),
         signal: controller.signal,
       });
       const raw = await readBounded(response, response.ok ? maxBytes : maxResponseBytes, provider);

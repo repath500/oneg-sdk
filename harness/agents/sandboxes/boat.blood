@@ -1,0 +1,351 @@
+/// Boat Sandbox REST API v1 backend (zero vendor SDK), implementing `harness.agents.Sandbox`.
+///
+/// Mirrors `cloud-agent/sandboxes/boat.mjs`:
+/// - `noEnv: true`, `snapshots: false`, `networkPolicy: { mode: "deny", inbound: "boat-only" }`
+/// - finite `ttlSeconds` + `labels: { runId }`
+/// - polls until `ready` / `idle` / `running`
+/// - `PUT /sandboxes/{id}/files`, `GET /sandboxes/{id}/files`, `POST /sandboxes/{id}/commands`
+/// - confirmed delete via `DELETE /sandboxes/{id}` with `X-Ascii-Confirm-Delete: <id>`
+namespace harness.agents.sandboxes
+
+pub const DEFAULT_BOAT_BASE_URL: str = "https://boat.dev/api/v1"
+pub const DEFAULT_BOAT_BASE_DIR: str = "/tmp/agentred-runs"
+
+pub struct BoatConfig {
+    pub run_id: str
+    pub api_key: std.Redacted<str>
+    pub base_url: str = DEFAULT_BOAT_BASE_URL
+    pub size: str = "small"
+    pub ttl_secs: u64 = 360u64
+    pub enforce_network_policy: bool = true
+    pub workspace_base_dir: str = DEFAULT_BOAT_BASE_DIR
+    pub ready_timeout_ms: u64 = 90000u64
+    pub ready_poll_ms: u64 = 100u64
+}
+
+priv fn boat_http(
+    method: http.Method,
+    url: str,
+    api_key: std.Redacted<str>,
+    body: Option<str>,
+    extra_header: Option<(str, str)>,
+    timeout_ms: u64,
+) -> (u16, str) needs { http.Client } fails { harness.agents.SandboxError } {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10000u64,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(4194304u64)
+    if body is .Some(b) {
+        req = req.with_json_body(b)
+    }
+    req = match try req.with_header("Accept", "application/json") {
+        .Ok(r) => move r,
+        .Err(_) => fail .Failed { message: "failed to set Boat Accept header" },
+    }
+    req = match try req.with_bearer(api_key.expose()) {
+        .Ok(r) => move r,
+        .Err(_) => fail .Denied,
+    }
+    if extra_header is .Some(pair) {
+        req = match try req.with_header(pair.0, pair.1) {
+            .Ok(r) => move r,
+            .Err(_) => fail .Failed { message: "failed to set Boat header" },
+        }
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(ce) => match ce {
+            .Request { kind, .. } => match kind {
+                .Cancelled => fail .Ambiguous,
+                .Timeout { .. } => fail .Timeout,
+                _ => fail .Failed { message: "Boat API request failed" },
+            },
+            .Response { status, .. } => {
+                if status == 401u16 || status == 403u16 { fail .Denied }
+                fail .Failed { message: "Boat API returned HTTP $status" }
+            }
+        },
+    }
+    let text = match try std.text.from_utf8_slice(resp.bytes()) {
+        .Ok(s) => move s,
+        .Err(_) => fail .Failed { message: "Boat API response is not valid UTF-8" },
+    }
+    let clean = redact_secret(text, api_key.expose())
+    (resp.status, move clean)
+}
+
+priv fn boat_parse_json(body: str) -> std.json.Doc fails { harness.agents.SandboxError } {
+    let opts = std.json.ParseOptions { max_depth: 32u64, surrogates: .Reject }
+    match try std.json.Doc.parse_with(body, opts) {
+        .Ok(d) => move d,
+        .Err(_) => fail .Failed { message: "Boat API returned malformed JSON" },
+    }
+}
+
+priv fn boat_is_ready(state: str) -> bool {
+    state == "ready" || state == "idle" || state == "running"
+}
+
+priv fn boat_is_terminal(state: str) -> bool {
+    state == "deleted" || state == "failed" || state == "error" || state == "stopped" || state == "archived"
+}
+
+struct BoatState {
+    sandbox_id: str
+    base_url: str
+    api_key: std.Redacted<str>
+    workspace_root: str
+    closed: bool
+}
+
+/// Shareable handle to a live Boat cloud sandbox.
+pub struct BoatHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<BoatState>>
+}
+
+pub fn BoatHandle.open(cfg: BoatConfig) -> BoatHandle needs { http.Client, std.sys.Clock } fails { harness.agents.SandboxError } {
+    let run_id = validate_run_id(cfg.run_id)?
+    let base_url = match try harness.agents.providers.validate_base_url(cfg.base_url) {
+        .Ok(u) => move u,
+        .Err(_) => fail .Failed { message: "invalid Boat base_url" },
+    }
+    if cfg.size != "small" && cfg.size != "default" && cfg.size != "large" && cfg.size != "xlarge" {
+        fail .Failed { message: "invalid Boat size" }
+    }
+
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    body.push_byte(0x7bu8)
+    harness.agents.providers.json_push_kv_str(mut body, "size", cfg.size)
+    body.push_byte(0x2cu8)
+    harness.agents.providers.json_push_kv_u64(mut body, "ttlSeconds", cfg.ttl_secs)
+    body.push_str(",\"snapshots\":false,\"noEnv\":true,\"labels\":{")
+    harness.agents.providers.json_push_kv_str(mut body, "runId", run_id)
+    body.push_byte(0x7du8)
+    if cfg.enforce_network_policy {
+        body.push_str(",\"networkPolicy\":{\"mode\":\"deny\",\"inbound\":\"boat-only\"}")
+    }
+    body.push_byte(0x7du8)
+    let body_str = match try body.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail .Failed { message: "failed to encode Boat create body" },
+    }
+
+    let (status, resp_text) = boat_http(.Post, "$base_url/sandboxes", cfg.api_key, .Some(body_str), .None, 30000u64)?
+    if status == 401u16 || status == 403u16 {
+        fail .Denied
+    }
+    if status < 200u16 || status >= 300u16 {
+        fail .Failed { message: "Boat create failed with HTTP $status" }
+    }
+    let doc = boat_parse_json(resp_text)?
+    let root = doc.root()
+    let sbx_node = match root.get("sandbox") { .Some(n) => n, .None => root }
+    let sandbox_id = match sbx_node.get("id") {
+        .Some(v) => match v.as_str() { .Some(s) if s.len() > 0u64 => s, _ => fail .Failed { message: "Boat response missing sandbox.id" } },
+        .None => fail .Failed { message: "Boat response missing sandbox.id" },
+    }
+    let state = match sbx_node.get("state") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    let workspace_root = "${cfg.workspace_base_dir}/$run_id"
+
+    let setup_res = try {
+        let deadline_ms = std.sys.Clock.now() / 1000000u64 + cfg.ready_timeout_ms
+        let poll_ms = if cfg.ready_poll_ms == 0u64 { 100u64 } else { cfg.ready_poll_ms }
+        let attempts: u64 = 0u64
+        while !boat_is_ready(state) {
+            if boat_is_terminal(state) {
+                fail .Failed { message: "Boat sandbox entered terminal state $state" }
+            }
+            if std.sys.Clock.now() / 1000000u64 >= deadline_ms || attempts >= 500u64 {
+                fail .Timeout
+            }
+            if poll_ms > 0u64 {
+                std.sys.Clock.sleep(std.time.millis(poll_ms.to_i64()))
+            }
+            let (gs, gt) = boat_http(.Get, "$base_url/sandboxes/$sandbox_id", cfg.api_key, .None, .None, 30000u64)?
+            if gs < 200u16 || gs >= 300u16 {
+                fail .Failed { message: "Boat status poll returned HTTP $gs" }
+            }
+            let gdoc = boat_parse_json(gt)?
+            let groot = gdoc.root()
+            let gnode = match groot.get("sandbox") { .Some(n) => n, .None => groot }
+            state = match gnode.get("state") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            attempts += 1u64
+        }
+
+        // Prepare isolated per-run workspace directory and verify it is not a symlink.
+        let prep_cmd = "mkdir -p ${shell_quote(workspace_root)} && test -d ${shell_quote(workspace_root)} && test ! -L ${shell_quote(workspace_root)}"
+        let cbuf = std.bytes.Bytes.with_capacity(256u64)
+        cbuf.push_byte(0x7bu8)
+        harness.agents.providers.json_push_kv_str(mut cbuf, "command", prep_cmd)
+        cbuf.push_str(",\"timeoutSeconds\":15}")
+        let cstr = match try cbuf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+        let (ps, pt) = boat_http(.Post, "$base_url/sandboxes/$sandbox_id/commands", cfg.api_key, .Some(cstr), .None, 30000u64)?
+        if ps < 200u16 || ps >= 300u16 { fail .Failed { message: "Boat workspace setup failed HTTP $ps" } }
+        let pdoc = boat_parse_json(pt)?
+        let pcode = match pdoc.root().get("exitCode") {
+            .Some(v) => match v.as_i64() { .Some(n) => n, .None => -1i64 },
+            .None => -1i64,
+        }
+        if pcode != 0i64 { fail .Failed { message: "Boat workspace directory verification failed" } }
+    }
+    if setup_res is .Err(err) {
+        let _ = try boat_http(.Delete, "$base_url/sandboxes/$sandbox_id", cfg.api_key, .None, .Some(("X-Ascii-Confirm-Delete", sandbox_id.clone())), 15000u64)
+        fail move err
+    }
+
+    let inner = BoatState {
+        sandbox_id: move sandbox_id,
+        base_url: move base_url,
+        api_key: cfg.api_key.clone(),
+        workspace_root: move workspace_root,
+        closed: false,
+    }
+    BoatHandle { state: std.sync.Shared.new_mutex(move inner) }
+}
+
+pub fn BoatHandle.sandbox_id(h: BoatHandle) -> str {
+    std.sync.Shared.with_mutex(h.state) { st => st.sandbox_id.clone() }
+}
+
+pub fn BoatHandle.release(move h: BoatHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+priv fn BoatHandle.snapshot_open(h: BoatHandle) -> (str, str, std.Redacted<str>, str) fails { harness.agents.SandboxError } {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.closed { fail .Closed }
+        (st.sandbox_id.clone(), st.base_url.clone(), st.api_key.clone(), st.workspace_root.clone())
+    }
+}
+
+pub layer BoatSandbox(handle: BoatHandle): harness.agents.Sandbox needs { http.Client } {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        let (sid, base, key, root) = handle.snapshot_open()?
+        let _ = validate_rel_path(path)?
+        let abs = "$root/$path"
+        let enc = url_encode_query(abs)
+        let (st, text) = boat_http(.Get, "$base/sandboxes/$sid/files?path=$enc&encoding=utf8", key, .None, .None, 30000u64)?
+        if st == 404u16 { fail .Failed { message: "file not found" } }
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Boat read failed HTTP $st" } }
+        let doc = boat_parse_json(text)?
+        let content = match doc.root().get("content") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => fail .Failed { message: "Boat read missing content" } },
+            .None => fail .Failed { message: "Boat read missing content" },
+        }
+        if content.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        move content
+    }
+
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        let (sid, base, key, root) = handle.snapshot_open()?
+        if text.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        let _ = validate_rel_path(path)?
+        let dir_rel = posix_dirname(path)
+        if dir_rel.len() > 0u64 {
+            let parent = "$root/$dir_rel"
+            let mbuf = std.bytes.Bytes.with_capacity(128u64)
+            mbuf.push_byte(0x7bu8)
+            harness.agents.providers.json_push_kv_str(mut mbuf, "command", "mkdir -p ${shell_quote(parent)}")
+            mbuf.push_str(",\"timeoutSeconds\":15}")
+            let mstr = match try mbuf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+            let (ms, _) = boat_http(.Post, "$base/sandboxes/$sid/commands", key, .Some(mstr), .None, 20000u64)?
+            if ms < 200u16 || ms >= 300u16 { fail .Failed { message: "Boat mkdir failed HTTP $ms" } }
+        }
+        let abs = "$root/$path"
+        let buf = std.bytes.Bytes.with_capacity(text.len() + 128u64)
+        buf.push_byte(0x7bu8)
+        harness.agents.providers.json_push_kv_str(mut buf, "path", abs)
+        buf.push_byte(0x2cu8)
+        harness.agents.providers.json_push_kv_str(mut buf, "content", text)
+        buf.push_str(",\"encoding\":\"utf8\"}")
+        let payload = match try buf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+        let (st, _) = boat_http(.Put, "$base/sandboxes/$sid/files", key, .Some(payload), .None, 30000u64)?
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Boat write failed HTTP $st" } }
+    }
+
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        let (sid, base, key, root) = handle.snapshot_open()?
+        let cmd = "cd ${shell_quote(root)} && $FILE_LISTING_SCRIPT"
+        let buf = std.bytes.Bytes.with_capacity(256u64)
+        buf.push_byte(0x7bu8)
+        harness.agents.providers.json_push_kv_str(mut buf, "command", cmd)
+        buf.push_str(",\"timeoutSeconds\":15}")
+        let payload = match try buf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+        let (st, text) = boat_http(.Post, "$base/sandboxes/$sid/commands", key, .Some(payload), .None, 20000u64)?
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Boat list failed HTTP $st" } }
+        let doc = boat_parse_json(text)?
+        let stdout = match doc.root().get("stdout") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        parse_file_listing(stdout)?
+    }
+
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        let (sid, base, key, root) = handle.snapshot_open()?
+        validate_exec_cmd(cmd, args)?
+        let eff_ms = if timeout_ms == 0u64 { DEFAULT_EXEC_TIMEOUT_MS } else { timeout_ms }
+        let eff_secs = (eff_ms + 999u64) / 1000u64
+        let eff_max = if max_bytes == 0u64 { DEFAULT_OUTPUT_MAX_BYTES } else { max_bytes }
+        let full_cmd = "cd ${shell_quote(root)} && ${build_exec_command(cmd, args)}"
+        let buf = std.bytes.Bytes.with_capacity(full_cmd.len() + 64u64)
+        buf.push_byte(0x7bu8)
+        harness.agents.providers.json_push_kv_str(mut buf, "command", full_cmd)
+        buf.push_byte(0x2cu8)
+        harness.agents.providers.json_push_kv_u64(mut buf, "timeoutSeconds", eff_secs)
+        buf.push_byte(0x7du8)
+        let payload = match try buf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+        let (st, text) = match try boat_http(.Post, "$base/sandboxes/$sid/commands", key, .Some(payload), .None, eff_ms + 15000u64) {
+            .Ok(pair) => move pair,
+            .Err(err) => {
+                if err is .Timeout | .Ambiguous {
+                    // Remote command may still be running after timeout/cancel: destroy sandbox.
+                    if (try boat_http(.Delete, "$base/sandboxes/$sid", key, .None, .Some(("X-Ascii-Confirm-Delete", sid.clone())), 15000u64)) is .Err(_) {}
+                    std.sync.Shared.with_mutex(handle.state) { mut s => s.closed = true }
+                }
+                fail move err
+            }
+        }
+        if st < 200u16 || st >= 300u16 { fail .Failed { message: "Boat exec failed HTTP $st" } }
+        let doc = boat_parse_json(text)?
+        let r = doc.root()
+        let code = match r.get("exitCode") {
+            .Some(v) => match v.as_i64() { .Some(n) => n, .None => fail .Failed { message: "Boat exec missing exitCode" } },
+            .None => fail .Failed { message: "Boat exec missing exitCode" },
+        }
+        let raw_out = match r.get("stdout") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        let raw_err = match r.get("stderr") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+        let (stdout_t, trunc_o) = truncate_utf8_tail(raw_out, eff_max)
+        let (stderr_t, trunc_e) = truncate_utf8_tail(raw_err, eff_max)
+        harness.agents.ExecResult {
+            exit_code: code,
+            stdout: move stdout_t,
+            stderr: move stderr_t,
+            truncated: trunc_o || trunc_e,
+        }
+    }
+
+    fn close() fails { harness.agents.SandboxError } {
+        let (already, sid, base, key) = std.sync.Shared.with_mutex(handle.state) { st =>
+            (st.closed, st.sandbox_id.clone(), st.base_url.clone(), st.api_key.clone())
+        }
+        if already { return }
+        let (st, _) = boat_http(.Delete, "$base/sandboxes/$sid", key, .None, .Some(("X-Ascii-Confirm-Delete", sid.clone())), 30000u64)?
+        if st != 404u16 && st != 410u16 && (st < 200u16 || st >= 300u16) {
+            fail .Failed { message: "Boat delete failed HTTP $st" }
+        }
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}

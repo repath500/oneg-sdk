@@ -27,6 +27,16 @@ function remote(files) {
   return { gitBaseUrl: `file://${base}`, commit: git(work, 'rev-parse', 'HEAD'), work }
 }
 
+test('an edit of the same size in the second of the first commit is exported', async () => {
+  const { gitBaseUrl } = remote({ 'n.mjs': 'export const n = 1\n' })
+  const edit = "require('fs').writeFileSync('n.mjs', 'export const n = 2\\n'); setTimeout(() => {}, 1100)"
+  const res = await oneg('Set n to 2', {
+    repo: 'acme/app', gitBaseUrl, model, sandbox: folderSandbox(), exec: { allow: ['node'] },
+    provider: scriptedModel([[['exec', { cmd: 'node', args: ['-e', edit] }]], 'Done.'])
+  })
+  assert.deepEqual(res.changedFiles, ['n.mjs'])
+})
+
 test('oneg({ repo }) edits, tests and exports a repository that stays in the sandbox', async () => {
   const { gitBaseUrl, commit } = remote({
     '.github/workflows/ci.yml': 'on: push\n', 'app/[id]/page.mjs': 'export const n = 1\n',
@@ -49,8 +59,8 @@ test('oneg({ repo }) edits, tests and exports a repository that stays in the san
   assert.deepEqual(res.raw.workspace.deletedFiles, ['src/gone.mjs', 'src/old name.mjs'])
   assert.deepEqual(res.raw.workspace.createdFiles, ['from-exec.txt', 'src/moved.mjs', 'src/new.mjs'])
   assert.equal(res.files['app/[id]/page.mjs'], 'export const n = 2\n')
-  assert.equal(res.raw.route !== undefined && sandbox.stats.created, 1)
-  assert.equal(sandbox.stats.closed, 1)
+  // One sandbox for the agent and a clean one for the check.
+  assert.deepEqual([sandbox.stats.created, sandbox.stats.closed, res.verification.mode], [2, 2, 'fresh'])
   assert.equal(res.cleanup, 'confirmed')
 
   // git accepts the patch on the commit it was made from.

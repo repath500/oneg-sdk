@@ -69,7 +69,7 @@ testDriverContract("fly", setup);
 
 const isPolicyCall = (call) => call.path.includes("/network_policies");
 
-test("fly: installs the network policy once, then creates a private disposable machine", async () => {
+test("fly: reapplies the app network policy before each private machine", async () => {
   const guest = createGuest();
   try {
     const { server, driver } = setup(guest, { policies: [{ id: "pol_old", name: "oneg-deny-network" }] }, {
@@ -84,7 +84,8 @@ test("fly: installs the network policy once, then creates a private disposable m
     await driver.create({ runId: "run_2" });
 
     const policyCalls = server.calls.filter(isPolicyCall);
-    assert.deepEqual(policyCalls.map((call) => call.method), ["GET", "POST"]);
+    assert.deepEqual(policyCalls.map((call) => call.method), ["GET", "POST", "GET", "POST"]);
+    assert.deepEqual(policyCalls[1].body, policyCalls[3].body);
     const ports = [{ protocol: "tcp", port: 9 }];
     assert.deepEqual(policyCalls[1].body, {
       id: "pol_old",

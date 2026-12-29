@@ -12,7 +12,7 @@ const MAX_PATCH_BYTES = 32_768
 const MIN_BUDGET_MICROS = 1000
 const OPTIONS = new Set([
   'description', 'model', 'provider', 'readOnly', 'maxCalls', 'budget', 'pricing', 'schema', 'sandbox', 'test', 'exec',
-  'tools', 'mcp', 'github', 'wallSeconds', 'maxOutputTokens', 'instructions', 'subagents'
+  'tools', 'mcp', 'github', 'wallSeconds', 'maxOutputTokens', 'instructions', 'subagents', 'skills'
 ])
 
 export function validateSubagents(subagents, maxDepth) {

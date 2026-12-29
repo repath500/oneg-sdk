@@ -1,0 +1,223 @@
+namespace harness.agents
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Status { Running, Interrupted, Completed, Cancelled, Failed, Ambiguous }
+@derive(Eq, Show, std.Json)
+pub enum Command { Steer { text: str }, Stop }
+@derive(Copy, Eq, Show, std.Json)
+pub enum EventKind {
+    Started, Claimed, Heartbeat, Released, Requested, Applied,
+    Guard, ModelIntent, ModelReply, ModelFailure, ToolIntent, ToolResult,
+    Handoff, Child, Returned, Finished
+}
+@derive(Eq, std.Json)
+pub struct RunInfo {
+    pub id: str
+    pub agent: str
+    pub status: Status = .Running
+    pub turns: u64 = 0
+    pub usage: Usage = Usage {}
+    pub cost_micros: u64 = 0
+    pub last_ms: u64 = 0
+}
+@derive(Eq, std.Json)
+pub struct Event {
+    pub cursor: u64 = 0
+    pub kind: EventKind
+    pub at_ms: u64 = 0
+    pub agent: str = ""
+    /// Session-private JSON. May contain tool arguments or opaque provider data.
+    pub data: str = ""
+    pub fence: u64 = 0
+    pub until_ms: u64 = 0
+    pub info: Option<RunInfo> = .None
+}
+@derive(Copy, Eq, Show)
+pub enum StoreError { Busy, Missing, Closed, Stale, Conflict, Corrupt, Unavailable }
+@derive(Eq)
+pub struct Lease { pub id: str, pub fence: u64 }
+
+/// Compare-and-append storage. An empty session starts at cursor zero.
+pub shareable service Journal {
+    fn heads(id: str) -> Vec<Head> fails { StoreError }
+    fn save(id: str, expected: u64, next: Head, event: Event) fails { StoreError }
+    fn ids() -> Vec<str> fails { StoreError }
+    fn read(id: str, after: u64) -> Vec<Event> fails { StoreError }
+    fn append(id: str, expected: u64, event: Event) fails { StoreError }
+}
+
+/// Control.Live interprets Journal.Memory or Journal.SQLite(path).
+pub shareable service Control {
+    fn monotonic_ns() -> u64 { 0 }
+    fn list() -> Vec<RunInfo> fails { StoreError }
+    fn events(id: str, after: u64) -> Vec<Event> fails { StoreError }
+    fn send(id: str, command: Command) -> u64 fails { StoreError }
+    fn acquire(id: str, agent: str, ttl_ms: u64) -> Lease fails { StoreError }
+    fn renew(lease: Lease, ttl_ms: u64) fails { StoreError }
+    fn release(lease: Lease) fails { StoreError }
+    fn pending(lease: Lease) -> Vec<Event> fails { StoreError }
+    fn commit(lease: Lease, event: Event) fails { StoreError }
+}
+
+@derive(std.Json)
+pub struct Head {
+    version: u64 = 0
+    cursor: u64 = 0
+    fence: u64 = 0
+    until_ms: u64 = 0
+    info: RunInfo
+    pending: Vec<Event> = []
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } {
+    std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1000000
+}
+
+fn transient(err: StoreError) -> bool { err is .Busy | .Unavailable }
+
+// Every nested read, CAS and retry shares one 2 s budget. An in-progress
+// SQLite open or statement gets a 100 ms busy timeout, never another 5 s.
+priv fn deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + 2000000000 }
+
+priv fn backoff(attempt: u64, until: u64) needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    if t >= until { return }
+    let ms = 5u64 << std.num.min(attempt, 5)
+    std.sys.Clock.sleep(std.time.millis(std.num.min(ms, (until - t) / 1000000).to_i64()))
+}
+
+priv fn heads(id: str, until: u64) -> Vec<Head> needs { Journal, std.sys.Clock } fails { StoreError } {
+    for attempt in 0..12u64 {
+        if std.sys.Clock.now() >= until { fail .Unavailable }
+        match try Journal.heads(id) {
+            .Ok(rows) => return rows.clone(),
+            .Err(err) => {
+                if !transient(err) { fail err }
+                backoff(attempt, until)
+            },
+        }
+    }
+    fail .Unavailable
+}
+
+priv fn head(id: str, until: u64) -> Head needs { Journal, std.sys.Clock } fails { StoreError } {
+    if id == "" { fail .Missing }
+    let rows = heads(id, until)?
+    if std.sys.Clock.now() >= until { fail .Unavailable }
+    if rows.len() == 0 { return Head { info: RunInfo { id: id.clone(), agent: "" } } }
+    rows[0].clone()
+}
+
+fn projected(h: Head, e: Event) -> Head fails { StoreError } {
+    let next = h.clone()
+    next.version += 1
+    if e.kind != .Heartbeat { next.cursor = e.cursor }
+    if e.info is .Some(info) { next.info = info.clone() }
+    next.info.last_ms = e.at_ms
+    if e.kind is .Claimed | .Heartbeat | .Released {
+        next.until_ms = e.until_ms
+        next.fence = e.fence
+    }
+    if e.kind is .Requested { next.pending.push(e.clone()) }
+    if e.kind is .Applied {
+        if next.pending.len() == 0 || next.pending[0].data != e.data { fail .Corrupt }
+        next.pending = next.pending[1..next.pending.len()].to_vec()
+    }
+    move next
+}
+
+priv fn check_owner(h: Head, lease: Lease, t: u64) fails { StoreError } {
+    if h.fence != lease.fence || h.until_ms <= t { fail .Stale }
+    if h.info.status != .Running { fail .Closed }
+}
+
+priv fn push(id: str, h: Head, move e: Event, t: u64) -> u64 needs { Journal } fails { StoreError } {
+    e.cursor = h.cursor + 1
+    e.at_ms = t
+    Journal.save(id, h.version, projected(h, e)?, e)?
+    e.cursor
+}
+
+priv fn owned(lease: Lease, move e: Event, ttl: u64) needs { Journal, std.sys.Clock } fails { StoreError } {
+    let until = deadline()
+    for attempt in 0..16u64 {
+        let h = head(lease.id, until)?
+        let t = now()
+        check_owner(h, lease, t)?
+        if e.kind is .Applied {
+            if h.pending.len() == 0 || h.pending[0].data != e.data { fail .Conflict }
+        }
+        if e.kind is .Finished | .ModelIntent && h.pending.len() > 0 { fail .Conflict }
+        if e.kind == .ToolIntent {
+            for cmd in h.pending {
+                if (try std.json.decode<Command>(cmd.data)) is .Ok(.Stop) { fail .Conflict }
+            }
+        }
+        e.fence = lease.fence
+        if e.kind is .Heartbeat { e.until_ms = t + std.num.min(ttl, 86400000) }
+        match try push(lease.id, h, e.clone(), t) {
+            .Ok(_) => return,
+            .Err(.Conflict) => continue,
+            .Err(.Busy) | .Err(.Unavailable) => backoff(attempt, until),
+            .Err(err) => fail err,
+        }
+    }
+    fail .Conflict
+}
+
+pub layer Control.Live: Control needs { Journal, std.sys.Clock } {
+    fn monotonic_ns() -> u64 { std.sys.Clock.now() }
+    fn events(id: str, after: u64) -> Vec<Event> fails { StoreError } {
+        Journal.read(id, after)?
+    }
+    fn list() -> Vec<RunInfo> fails { StoreError } {
+        let out: Vec<RunInfo> = []
+        for row in heads("", deadline())? {
+            let h = row.clone()
+            if h.info.status == .Running && h.until_ms <= now() { h.info.status = .Interrupted }
+            out.push(h.info.clone())
+        }
+        move out
+    }
+    fn acquire(id: str, agent: str, ttl_ms: u64) -> Lease fails { StoreError } {
+        if id == "" || ttl_ms == 0 { fail .Missing }
+        let h = head(id, deadline())?
+        let t = now()
+        if h.info.status != .Running { fail .Closed }
+        if h.until_ms > t { fail .Busy }
+        if h.cursor == 0 { h.info.agent = agent.clone() }
+        let fence = h.cursor + 1
+        let _ = push(id, h, Event { kind: .Claimed, fence, until_ms: t + std.num.min(ttl_ms, 86400000), info: .Some(h.info.clone()) }, t)?
+        Lease { id: id.clone(), fence }
+    }
+    fn send(id: str, command: Command) -> u64 fails { StoreError } {
+        let until = deadline()
+        for attempt in 0..16u64 {
+            let h = head(id, until)?
+            if h.cursor == 0 { fail .Missing }
+            if h.info.status != .Running { fail .Closed }
+            match try push(id, h, Event { kind: .Requested, data: std.json.encode(command) }, now()) {
+                .Ok(n) => return n,
+                .Err(.Conflict) => continue,
+                .Err(.Busy) | .Err(.Unavailable) => backoff(attempt, until),
+                .Err(err) => fail err,
+            }
+        }
+        fail .Conflict
+    }
+    fn renew(lease: Lease, ttl_ms: u64) fails { StoreError } {
+        owned(lease, Event { kind: .Heartbeat }, ttl_ms)?
+    }
+    fn release(lease: Lease) fails { StoreError } {
+        owned(lease, Event { kind: .Released }, 0)?
+    }
+    fn pending(lease: Lease) -> Vec<Event> fails { StoreError } {
+        let h = head(lease.id, deadline())?
+        check_owner(h, lease, now())?
+        h.pending.clone()
+    }
+    fn commit(lease: Lease, event: Event) fails { StoreError } {
+        if event.kind is .Claimed | .Heartbeat | .Released | .Requested { fail .Conflict }
+        owned(lease, event.clone(), 0)?
+    }
+}

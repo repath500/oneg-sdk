@@ -319,7 +319,7 @@ test('turnkeep-mcp stdio server speaks real MCP 2025-03-26 with connectMcpServer
     assert.equal(pickRes.isError, false)
     const pick = JSON.parse(pickRes.text)
     assert.equal(pick.provider, 'boat')
-    assert.equal(pick.driverOptions.size, 'large')
+    assert.equal(pick.driverOptions.size, 'default')
     assert.equal(pick.effective.vcpus, 4)
     assert.equal(pick.effective.memoryMB, 8192)
   } finally {

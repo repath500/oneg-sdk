@@ -394,6 +394,13 @@ test "open cloud candidates accept new providers, sandboxes, harnesses, and agen
     assert ext_critique.code == "DESIGN_ONLY_CANDIDATE"
     assert !ext_critique.native_candidate()
 
+    for id in ["hermes", "openclaw", "pi"] {
+        let external = resolve_json(make_req_json(id, "boat", "M1", "openrouter", 40))
+        assert external.row == "OPEN_EXTERNAL"
+        assert external.code == "DESIGN_ONLY_CANDIDATE"
+        assert !external.native_candidate()
+    }
+
     // Policy guard still rejects offline axes mixed with new cloud axes.
     let bad_mix = resolve_json(make_req_json("blood", "daytona", "scripted", "groq", 8))
     assert bad_mix.code == "OFFLINE_AXIS_MISMATCH"

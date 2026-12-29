@@ -1,0 +1,44 @@
+/// Offline process test and append benchmark. Supply a fresh database.
+namespace harness.agents.checks
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { harness.agents.StoreError } {
+    let path = std.sys.Env.arg(0) ?? ""
+    let mode = std.sys.Env.arg(1) ?? ""
+    if path == "" { return 2 }
+    provide { harness.agents.Journal.SQLite(path.clone()), harness.agents.Control.Live } {
+        match mode {
+            "owner" => {
+                let lease = harness.agents.Control.acquire("job", "bot", 2000)?
+                harness.agents.Control.commit(lease, harness.agents.Event { kind: .ModelIntent, data: "{}" })?
+                std.sys.Stdio.eprintln("ready")
+                std.sys.Clock.sleep(std.time.millis(60000))
+                3
+            },
+            "stop" => {
+                if !((try harness.agents.Control.acquire("job", "bot", 2000)) is .Err(.Busy)) { return 4 }
+                let _ = harness.agents.Control.send("job", .Stop)?
+                0
+            },
+            "recover" => {
+                if harness.agents.Control.list()?[0].status != .Interrupted { return 5 }
+                let lease = harness.agents.Control.acquire("job", "bot", 2000)?
+                if lease.fence <= 1 || harness.agents.Control.pending(lease)?.len() != 1 { return 6 }
+                if harness.agents.Control.events("job", 1)?[0].kind != .ModelIntent { return 7 }
+                0
+            },
+            "bench" => {
+                let lease = harness.agents.Control.acquire("bench", "bot", 60000)?
+                let t = std.sys.Clock.now()
+                for _i in 0..100u64 {
+                    harness.agents.Control.commit(lease, harness.agents.Event { kind: .Guard, data: "{}" })?
+                }
+                let elapsed = std.sys.Clock.now() - t
+                let t2 = std.sys.Clock.now()
+                for _i in 0..20u64 { let _ = harness.agents.Control.list()? }
+                let read = std.sys.Clock.now() - t2
+                std.sys.Stdio.eprintln("100 commits ${elapsed}ns, 20 lists ${read}ns")
+                0
+            },
+            _ => 2,
+        }
+    }
+}

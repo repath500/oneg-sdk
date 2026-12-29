@@ -1,0 +1,258 @@
+/// Shared validation, path containment, UTF-8 bounded truncation, shell quoting,
+/// and secret redaction helpers for all AgentRed sandbox backends.
+///
+/// Supported backends in Blood:
+/// - `docker`: local hardened Docker container (`--network=none`, `--cap-drop=ALL`, `no-new-privileges`)
+/// - `boat`: Boat Sandbox REST API v1 (zero SDK)
+/// - `daytona`: Daytona REST + toolbox API (zero SDK)
+/// - `fly`: Fly.io Machines REST API (zero SDK)
+/// - `local`: local host directory (**NOT ISOLATED** — read-only or explicitly trusted)
+///
+/// Not covered here (require vendor JS/Python SDKs or external gateway):
+/// - `e2b`, `vercel`, `modal`
+namespace harness.agents.sandboxes
+
+pub const MAX_REL_PATH_BYTES: u64 = 1024u64
+pub const MAX_FILE_BYTES: u64 = 1048576u64
+pub const MAX_CMD_BYTES: u64 = 512u64
+pub const MAX_CMD_ARGS: u64 = 256u64
+pub const MAX_CMD_ARG_BYTES: u64 = 65536u64
+pub const DEFAULT_OUTPUT_MAX_BYTES: u64 = 262144u64
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 60000u64
+pub const DEFAULT_SANDBOX_TTL_SECS: u64 = 1800u64
+pub const MIN_SANDBOX_TTL_SECS: u64 = 600u64
+pub const MAX_SANDBOX_TTL_SECS: u64 = 86400u64
+
+/// Derives a safe finite sandbox TTL (in seconds) from the run's turn and exec
+/// timeout limits so longer runs are not killed prematurely by a short default.
+pub fn derive_sandbox_ttl_secs(turns: u64, exec_timeout_ms: u64) -> u64 {
+    let eff_turns = if turns == 0u64 { 1u64 } else if turns > 256u64 { 256u64 } else { turns }
+    let exec_secs = (exec_timeout_ms + 999u64) / 1000u64
+    let per_turn = exec_secs + 120u64
+    let raw = eff_turns * per_turn + 300u64
+    if raw < MIN_SANDBOX_TTL_SECS { MIN_SANDBOX_TTL_SECS }
+    else if raw > MAX_SANDBOX_TTL_SECS { MAX_SANDBOX_TTL_SECS }
+    else { raw }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SandboxBackendKind {
+    Disabled
+    Docker
+    Boat
+    Daytona
+    Fly
+    /// Explicitly NOT ISOLATED. Executes on the local host directory.
+    LocalUnisolated
+}
+
+pub fn SandboxBackendKind.is_isolated(k: SandboxBackendKind) -> bool {
+    match k {
+        .LocalUnisolated => false,
+        _ => true,
+    }
+}
+
+pub fn SandboxBackendKind.from_name(name: str) -> Option<SandboxBackendKind> {
+    match name {
+        "none" | "disabled" => .Some(.Disabled),
+        "docker" => .Some(.Docker),
+        "boat" => .Some(.Boat),
+        "daytona" => .Some(.Daytona),
+        "fly" => .Some(.Fly),
+        "local" | "local-unisolated" => .Some(.LocalUnisolated),
+        _ => .None,
+    }
+}
+
+/// Validates a run ID used for workspace scoping and container/VM labels.
+pub fn validate_run_id(run_id: str) -> str fails { harness.agents.SandboxError } {
+    if run_id.len() == 0u64 || run_id.len() > 128u64 || run_id.contains("..") {
+        fail .Failed { message: "invalid run_id for sandbox" }
+    }
+    if !std.text.is_ascii_alnum(run_id.byte(0u64)) {
+        fail .Failed { message: "run_id must start with ASCII alphanumeric" }
+    }
+    for i in 0u64..run_id.len() {
+        let b = run_id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 0x2eu8 && b != 0x5fu8 && b != 0x2du8 {
+            fail .Failed { message: "run_id contains disallowed characters" }
+        }
+    }
+    run_id.clone()
+}
+
+/// Validates a safe relative POSIX path strictly within the sandbox workspace.
+/// Rejects absolute paths, `~`, `\`, `..`, `.`, empty segments, drive prefixes, and control chars.
+pub fn validate_rel_path(rel: str) -> Vec<str> fails { harness.agents.SandboxError } {
+    if rel.len() == 0u64 || rel.len() > MAX_REL_PATH_BYTES {
+        fail .Denied
+    }
+    if rel.starts_with("/") || rel.starts_with("~") || rel.ends_with("/") || rel.contains("\\") {
+        fail .Denied
+    }
+    if rel.len() >= 2u64 && std.text.is_ascii_alpha(rel.byte(0u64)) && rel.byte(1u64) == 0x3au8 {
+        fail .Denied
+    }
+    for i in 0u64..rel.len() {
+        let b = rel.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { fail .Denied }
+    }
+    let segs: Vec<str> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= rel.len() {
+        if i == rel.len() || rel.byte(i) == 0x2fu8 {
+            let seg = rel[start..i]
+            if seg.len() == 0u64 || seg.len() > 255u64 || seg == "." || seg == ".." {
+                fail .Denied
+            }
+            segs.push(seg.clone())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    move segs
+}
+
+/// Validates an executable name + argv vector (shell-free, no NUL/control chars).
+pub fn validate_exec_cmd(cmd: str, args: [str]) fails { harness.agents.SandboxError } {
+    if cmd.len() == 0u64 || cmd.len() > MAX_CMD_BYTES || cmd.starts_with("-") || cmd.contains("=") || cmd.contains("\\") {
+        fail .Denied
+    }
+    for i in 0u64..cmd.len() {
+        let b = cmd.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { fail .Denied }
+    }
+    if cmd.contains("..") {
+        // Reject `..` path traversal in executable paths.
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i <= cmd.len() {
+            if i == cmd.len() || cmd.byte(i) == 0x2fu8 {
+                if cmd[start..i] == ".." { fail .Denied }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+    }
+    if args.len() > MAX_CMD_ARGS { fail .Denied }
+    let total = cmd.len()
+    for a in args {
+        if a.contains("\0") { fail .Denied }
+        if a.len() > MAX_CMD_ARG_BYTES || total > MAX_CMD_ARG_BYTES - a.len() {
+            fail .Denied
+        }
+        total += a.len()
+    }
+}
+
+/// POSIX single-quote escaping so caller arguments are never interpreted by `/bin/sh`.
+pub fn shell_quote(arg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(arg.len() + 2u64)
+    out.push_byte(0x27u8)
+    for i in 0u64..arg.len() {
+        let b = arg.byte(i)
+        if b == 0x27u8 {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(0x27u8)
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "''",
+    }
+}
+
+/// Lists regular files below the current directory, leaving out `.git` and
+/// `node_modules`. The markers let `parse_file_listing` prove nothing was cut off.
+pub const FILE_LISTING_SCRIPT: str = "echo agentred-list-begin && find . \\( -name .git -o -name node_modules \\) -prune -o -type f -print && echo agentred-list-end"
+
+/// Parses `FILE_LISTING_SCRIPT` output, failing when either end is missing: a
+/// shortened listing would make files look deleted.
+pub fn parse_file_listing(stdout: str) -> Vec<str> fails { harness.agents.SandboxError } {
+    let lines: Vec<str> = []
+    for line in stdout.lines() {
+        if line.len() > 0u64 { lines.push(line.clone()) }
+    }
+    if lines.len() < 2u64 || lines[0u64] != "agentred-list-begin" || lines[lines.len() - 1u64] != "agentred-list-end" {
+        fail .Failed { message: "sandbox returned an incomplete file listing" }
+    }
+    let out: Vec<str> = []
+    for i in 1u64..(lines.len() - 1u64) {
+        let line = lines[i]
+        if line.starts_with("./") { out.push(line[2u64..line.len()].clone()) }
+    }
+    out.sort()
+    move out
+}
+
+/// Builds a shell-free `exec 'cmd' 'arg1' ...` string for REST command APIs.
+pub fn build_exec_command(cmd: str, args: [str]) -> str {
+    let out = "exec "
+    out.push(shell_quote(cmd))
+    for a in args {
+        out.push(" ")
+        out.push(shell_quote(a))
+    }
+    move out
+}
+
+/// Truncates UTF-8 text to at most `max_bytes`, preserving the end (where test
+/// failures and stack traces appear) without splitting multi-byte codepoints.
+/// Returns `(result, was_truncated)`.
+pub fn truncate_utf8_tail(text: str, max_bytes: u64) -> (str, bool) {
+    if text.len() <= max_bytes { return (text.clone(), false) }
+    if max_bytes == 0u64 { return ("", true) }
+    let raw = std.bytes.of_str(text)
+    let total = raw.len()
+    let header_est = "[...truncated $total bytes]\n"
+    if header_est.len() >= max_bytes {
+        let start = total - max_bytes
+        while start < total && (raw[start] & 0xc0u8) == 0x80u8 {
+            start += 1u64
+        }
+        return (std.text.from_utf8_lossy(raw[start..total]), true)
+    }
+    let keep = max_bytes - header_est.len()
+    let start = total - keep
+    while start < total && (raw[start] & 0xc0u8) == 0x80u8 {
+        start += 1u64
+    }
+    let header = "[...truncated $start bytes]\n"
+    let tail = std.text.from_utf8_lossy(raw[start..total])
+    let out = "$header$tail"
+    if out.len() <= max_bytes {
+        return (move out, true)
+    }
+    (move tail, true)
+}
+
+/// Replaces any occurrence of `secret` in `message` with `[REDACTED]`.
+pub fn redact_secret(message: str, secret: str) -> str {
+    if secret.len() == 0u64 || !message.contains(secret) {
+        return message.clone()
+    }
+    message.replace(secret, "[REDACTED]")
+}
+
+/// Parent directory of a POSIX path (`a/b/c.txt` -> `a/b`, `a.txt` -> ``).
+pub fn posix_dirname(rel: str) -> str {
+    let i = rel.len()
+    while i > 0u64 {
+        i -= 1u64
+        if rel.byte(i) == 0x2fu8 {
+            return rel[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+/// Encodes a string for URL query parameter values (percent-encoding non-unreserved bytes).
+pub fn url_encode_query(val: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, val, .Component)
+    move out
+}

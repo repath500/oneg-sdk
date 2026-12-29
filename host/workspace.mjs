@@ -1,11 +1,14 @@
 import { priceCard } from './meter.mjs'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { exportUnifiedDiff } from './git.mjs'
 import { validateHooks } from './hooks.mjs'
+import { MAX_SKILL_RESULT_BYTES, SKILL_TOOL, buildSkills, createSkillTool, splitSkillFiles } from './skills.mjs'
 import { broker, resolveChoice } from './native.mjs'
 import { assertSchema } from '../providers/json-schema.mjs'
 import { buildRepoMap } from '../providers/repo-map.mjs'
 import { RESULT_TOOL } from '../providers/schema.mjs'
+import { combineToolRegistries, createCustomToolRegistry } from '../tools/registry.mjs'
 
 export const digest = value => createHash('sha256').update(value).digest('hex')
 
@@ -75,7 +78,7 @@ export function registerRoute({
   writeFile = false, deleteFile = false, glob = false, lineReads = false,
   optionalPatchDigest = false, multiTool = false, recoverableErrors = false, allowCreate = false,
   compactHistory = false, enhancedTools = false, compactLarge = false, concisePrompt = false,
-  promptCache = false, repoMap = false, syncMode = 'full',
+  promptCache = false, repoMap = false, skills = false, skillFiles, syncMode = 'full',
   readOnly = false, schema, hooks: rawHooks, workspace = null,
   maxRepairRounds = 0, pricing: rates, modelCalls = 8, maxOutputTokens = 2048, wallSeconds = 120, rateLimitRetries = 0
 }) {
@@ -97,18 +100,22 @@ export function registerRoute({
     recipe.args.length <= 64 && recipe.args.every(arg => text(arg, 32768)), 'recipe')
   const pricing = priceCard(rates, maxOutputTokens)
   const execPolicy = validateExec(exec)
+  // 'auto' is on, but gives way to a caller's own tool of the same name.
+  requireValid(typeof skills === 'boolean' || skills === 'auto', 'skills')
+  requireValid(skillFiles === undefined || (skillFiles !== null && typeof skillFiles === 'object'), 'skillFiles')
   let externalToolNames = []
-  if (toolRegistry !== undefined && toolRegistry !== null) {
+  const registeredTools = toolRegistry ?? null
+  if (registeredTools !== null) {
     requireValid(
-      typeof toolRegistry.execute === 'function' &&
-      typeof toolRegistry.has === 'function' &&
-      Array.isArray(toolRegistry.definitions) &&
-      toolRegistry.names instanceof Set,
+      typeof registeredTools.execute === 'function' &&
+      typeof registeredTools.has === 'function' &&
+      Array.isArray(registeredTools.definitions) &&
+      registeredTools.names instanceof Set,
       'toolRegistry'
     )
-    externalToolNames = [...toolRegistry.names].sort()
+    externalToolNames = [...registeredTools.names].sort()
     requireValid(externalToolNames.length <= 128, 'toolRegistry count')
-    requireValid(!(enhancedTools && toolRegistry.names.has('move_file')), 'toolRegistry: move_file is a built-in tool')
+    requireValid(!(enhancedTools && registeredTools.names.has('move_file')), 'toolRegistry: move_file is a built-in tool')
   }
   const caps = {
     stream, parallelReads, preserveReasoning, writeFile, deleteFile,
@@ -118,7 +125,8 @@ export function registerRoute({
   requireValid(CAPABILITY_FLAGS.every(flag => typeof caps[flag] === 'boolean'), 'capabilities')
   if (harness) {
     requireValid(
-      ['opencode', 'codex', 'claude-code', 'critique-code', 'aider', 'goose', 'amp', 'custom'].includes(harness.id) &&
+      ['opencode', 'codex', 'claude-code', 'critique-code', 'aider', 'goose', 'amp',
+        'hermes', 'openclaw', 'pi', 'custom'].includes(harness.id) &&
       typeof harness.run === 'function',
       'harness'
     )
@@ -148,13 +156,21 @@ export function registerRoute({
       parameters: wrapped ? { type: 'object', properties: { result: schema }, required: ['result'], additionalProperties: false } : schema
     }
   }
+  requireValid(!harness || !skills, 'skills: an external harness has no support for skills')
   requireValid(!harness || (!hooks && !resultSchema && !workspace), 'external harness: it excludes hooks, schema and sandbox workspaces')
   let entries = []
   if (workspace) {
     requireValid(typeof workspace.open === 'function' && Array.isArray(writable) && writable.length <= 64 &&
       writable.every(pattern => text(pattern, 256) && pattern), 'workspace')
-    requireValid(verifyMode !== 'fresh' && finalOnly, "workspace: it needs verifyMode 'reuse' or 'none', and finalOnly")
+    requireValid(finalOnly, 'workspace: it needs finalOnly')
+    requireValid(typeof workspace.openResult === 'function' || verifyMode !== 'fresh', 'workspace')
   } else {
+    if (skills && files) {
+      const split = splitSkillFiles(files)
+      files = split.files
+      skillFiles = { ...split.skillFiles, ...skillFiles }
+      writable = writable.filter(path => !Object.hasOwn(split.skillFiles, path))
+    }
     entries = snapshot(files, writable, { allowEmptyWritable: readOnly })
     const check = broker(entries, { name: 'list', args: '{}' })
     requireValid(check.kind === 'result', 'broker policy')
@@ -168,6 +184,21 @@ export function registerRoute({
   const tree = workspace ? workspace.tree : digest(JSON.stringify(source))
   requireValid(commit === undefined || (typeof commit === 'string' &&
     /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)), 'commit')
+  let skillCatalog = null
+  let activeToolRegistry = registeredTools
+  if (skills) {
+    const catalog = workspace ? (workspace.skills ? workspace.skills() : buildSkills({})) : buildSkills({ ...skillFiles, ...source })
+    const taken = !!registeredTools?.has(SKILL_TOOL)
+    if (catalog.list.length > 0 && !(taken && skills === 'auto')) {
+      requireValid(!taken, `toolRegistry: '${SKILL_TOOL}' is used by skills; set skills: false or rename the tool`)
+      skillCatalog = catalog
+      activeToolRegistry = combineToolRegistries(
+        registeredTools,
+        createCustomToolRegistry([createSkillTool(catalog, { index: !repoMap })], { maxResultBytes: MAX_SKILL_RESULT_BYTES })
+      )
+      externalToolNames = [...activeToolRegistry.names].sort()
+    }
+  }
   const command = { cmd: recipe.cmd, args: [...recipe.args] }
   const harnessSpec = {
     id: harness?.id ?? 'blood',
@@ -218,11 +249,16 @@ export function registerRoute({
   return {
     spec, source, baseSnapshot: entries, command, hash, row: matrix.row, pricing, exec: execPolicy,
     // The reducer treats a submitted result like any other tool it does not know.
-    toolRegistry: toolRegistry ?? null, externalToolNames: resultSchema ? [...externalToolNames, RESULT_TOOL].sort() : externalToolNames,
+    toolRegistry: activeToolRegistry, externalToolNames: resultSchema ? [...externalToolNames, RESULT_TOOL].sort() : externalToolNames,
     readOnly, resultSchema, hooks, workspace,
-    repoMapText: repoMap && !harness ? (workspace ? workspace.repoMap(task) : buildRepoMap(source, { task })) : undefined,
+    repoMapText: repoMap && !harness
+      ? (workspace
+          ? workspace.repoMap(task, skillCatalog?.list)
+          : buildRepoMap(source, { task, ...(skillCatalog && { skills: skillCatalog.list }) }))
+      : undefined,
     caps, allowCreate, maxRepairRounds, prewarmSandbox: !!prewarmSandbox,
     verifyMode, verifyReadback, compactAboveBytes, onExecOutput, syncMode,
+    sharedSandbox: sandbox.shared === true,
     external: harness?.run.bind(harness),
     complete: provider.complete.bind(provider), create: sandbox.create.bind(sandbox)
   }
@@ -232,13 +268,13 @@ export function registerRoute({
 // tasks and files without pre-registering every task at host boot.
 export function registerTemplate({
   id, revision = 'template-1', provider, sandbox, model, slot = 'M1',
-  harness, exec, toolRegistry, recipe, allowedRepositories,
+  harness, exec, toolRegistry, recipe, allowedRepositories, allowedModels = [], allowCallerCommand = false,
   finalOnly = true, verifyMode = 'fresh', verifyReadback = true, compactAboveBytes, onExecOutput,
   stream = true, parallelReads = true, preserveReasoning = false,
   writeFile = true, deleteFile = false, glob = true, lineReads = true,
   optionalPatchDigest = true, multiTool = false, recoverableErrors = true, allowCreate = false,
   compactHistory = !harness && !preserveReasoning, enhancedTools = false, compactLarge = false,
-  concisePrompt = false, promptCache = false, repoMap = false, syncMode = 'full', hooks, maxRepairRounds = 0, pricing, maxModelCalls = 40, maxOutputTokens = 8192, maxWallSeconds = 600, rateLimitRetries = 2
+  concisePrompt = false, promptCache = false, repoMap = false, skills = false, syncMode = 'full', hooks, maxRepairRounds = 0, pricing, maxModelCalls = 40, maxOutputTokens = 8192, maxWallSeconds = 600, rateLimitRetries = 2
 }) {
   requireValid(text(id, 128) && /^[A-Za-z0-9._-]+$/.test(id), 'template id')
   requireValid(text(revision, 256) && revision.trim(), 'template revision')
@@ -249,12 +285,19 @@ export function registerTemplate({
     requireValid(Array.isArray(allowedRepositories) && allowedRepositories.length > 0 &&
       allowedRepositories.every(r => text(r, 256) && r.trim()), 'template allowedRepositories')
   }
+  requireValid(Array.isArray(allowedModels) && allowedModels.every(name => text(name, 256) && name.trim()), 'template allowedModels')
+  requireValid(typeof allowCallerCommand === 'boolean', 'template allowCallerCommand')
+  requireValid(typeof skills === 'boolean', 'template skills')
+  requireValid(!(skills && harness), 'template skills: an external harness has no support for skills')
+  // Without this a template that has no recipe would refuse every request without a reason.
+  requireValid(recipe || allowCallerCommand || verifyMode === 'none', 'template recipe: set it, or allowCallerCommand to let each request bring its own')
+  const models = new Set([model, ...allowedModels])
   const defaults = {
     revision, provider, sandbox, model, slot, harness, exec, toolRegistry, recipe, finalOnly,
     verifyMode, verifyReadback, compactAboveBytes, onExecOutput, hooks,
     stream, parallelReads, preserveReasoning, writeFile, deleteFile, glob, lineReads,
     optionalPatchDigest, multiTool, recoverableErrors, allowCreate, compactHistory, maxRepairRounds,
-    enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, syncMode,
+    enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, skills, syncMode,
     pricing, modelCalls: maxModelCalls, maxOutputTokens, wallSeconds: maxWallSeconds, rateLimitRetries
   }
   return {
@@ -267,8 +310,13 @@ export function registerTemplate({
       const files = spec.source?.files
       const writable = spec.policy?.allowedPaths
       const task = spec.task?.text
-      const runRecipe = defaults.recipe ?? spec.verification?.command
-      if (!files || !writable || !task || !runRecipe) return null
+      // The operator pays for the model and owns the sandbox, so a request picks only from
+      // what the template allows.
+      const asked = spec.verification?.command
+      if (asked && !allowCallerCommand && !isDeepStrictEqual(asked, defaults.recipe)) return null
+      const runRecipe = defaults.recipe ?? asked ?? (verifyMode === 'none' ? { cmd: 'true', args: [] } : undefined)
+      const runModel = spec.model?.id ?? defaults.model
+      if (!files || !writable || !task || !runRecipe || !models.has(runModel)) return null
       const requestedCalls = spec.limits?.modelCalls ?? defaults.modelCalls
       const requestedWall = spec.limits?.wallSeconds ?? defaults.wallSeconds
       if (requestedCalls > maxModelCalls || requestedWall > maxWallSeconds) return null
@@ -280,7 +328,7 @@ export function registerTemplate({
         writable,
         task,
         recipe: runRecipe,
-        model: spec.model?.id ?? defaults.model,
+        model: runModel,
         modelCalls: requestedCalls,
         wallSeconds: requestedWall
       })

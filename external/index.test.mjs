@@ -354,6 +354,15 @@ test('a guest that arrives after cancellation is closed', async () => {
   assert.equal(closed, 1)
 })
 
+test('the upstream may come next to a provider ID, as the host worker sends it', async () => {
+  let seen
+  const harness = createExternalHarness({ id: 'opencode', connect: async request => { seen = request.provider; throw new Error('stop') } })
+  await harness.run({
+    runId: 'r', task: 't', model: 'm', provider: 'openrouter', upstream: 'azure', files: { a: '' }, writable: ['a'], maxCalls: 1
+  }).catch(() => {})
+  assert.deepEqual(seen, { id: 'openrouter', upstream: 'azure' })
+})
+
 test('invalid input never reaches the session factory', async () => {
   let connects = 0
   const harness = createExternalHarness({ id: 'codex', connect: () => { connects++ } })

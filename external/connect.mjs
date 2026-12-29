@@ -1,11 +1,16 @@
+import { noRedirect } from '../client/redirect.mjs'
 // A production `connect` for createExternalHarness. The agent CLI runs in a
-// Vercel or E2B sandbox with no network. A small bridge inside the guest starts
+// sandbox with no network. A small bridge inside the guest starts
 // the CLI and serves its model endpoint on loopback. Every request crosses the
 // command's own stdio to this process, which checks it, counts it, adds the
 // provider key and calls the provider. The key and the ledger never enter the guest.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { posix } from 'node:path'
+import { loadVercelSdk, nodeHost } from '#oneg-runtime'
+import { createVercelSandboxDriver } from '../sandboxes/vercel.mjs'
+import { loadE2BSandboxClass } from '../sandboxes/e2b.mjs'
 import { resolveCli } from './adapters.mjs'
+import { BRIDGED_DRIVERS, bridgedDriver } from './bridged.mjs'
 import { PROVIDER_PRESETS, validateBaseUrl } from '../providers/index.mjs'
 import { guestConfig, TESTED_VERSIONS } from './guest.mjs'
 import { ExternalHarnessError, fail } from './rpc.mjs'
@@ -25,6 +30,20 @@ const BASE_URLS = {
 }
 // Tools the guest runs itself. Hosted tools would give the agent network access.
 const LOCAL_TOOLS = new Set(['function', 'custom', 'namespace', 'tool_search'])
+const CHAT_FIELDS = new Set([
+  'model', 'messages', 'tools', 'tool_choice', 'parallel_tool_calls', 'stream', 'temperature', 'top_p',
+  'stop', 'presence_penalty', 'frequency_penalty', 'seed', 'response_format', 'reasoning',
+  'reasoning_effort', 'verbosity', 'metadata', 'user', 'prompt_cache_key', 'prompt_cache_retention'
+])
+const RESPONSES_FIELDS = new Set([
+  'model', 'instructions', 'input', 'tools', 'tool_choice', 'parallel_tool_calls', 'reasoning', 'text',
+  'include', 'stream', 'temperature', 'top_p', 'truncation', 'metadata', 'prompt_cache_key',
+  'prompt_cache_retention', 'safety_identifier', 'user', 'max_tool_calls'
+])
+const MESSAGES_FIELDS = new Set([
+  'model', 'messages', 'system', 'tools', 'tool_choice', 'stream', 'temperature', 'top_p', 'top_k',
+  'stop_sequences', 'thinking', 'metadata', 'output_config', 'cache_control'
+])
 
 const text = value => typeof value === 'string' && value.trim() !== ''
 const count = value => Number.isSafeInteger(value) && value >= 0
@@ -62,11 +81,12 @@ fetch('https://${REGISTRY}/', { signal: AbortSignal.timeout(3000) }).then(() => 
 `
 
 const BRIDGE = `
-import { spawn } from 'node:child_process'
-import { readFileSync } from 'node:fs'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
-const { command, args, cwd, env, port, deferred } = JSON.parse(readFileSync(process.argv[2], 'utf8'))
+const { command, args, cwd, home, env, port, deferred } = JSON.parse(readFileSync(process.argv[2], 'utf8'))
 const emit = frame => process.stdout.write(JSON.stringify(frame) + '\\n')
 const waiting = new Map()
 let next = 0
@@ -91,14 +111,33 @@ const server = createServer((request, response) => {
 })
 server.requestTimeout = 0
 server.on('error', error => { emit({ type: 'exit', reason: error.code }); process.exit(1) })
-function launch(argv, extra, stdin) {
+// Config files go in the home folder. So does the Git data, so the workspace gains only a .git pointer.
+function prepare({ files, repository }) {
+  for (const [path, content] of Object.entries(files ?? {})) {
+    mkdirSync(dirname(join(home, path)), { recursive: true })
+    writeFileSync(join(home, path), content, { mode: 0o600 })
+  }
+  if (!repository) return
+  if (existsSync(join(cwd, '.git'))) throw new Error('Workspace has a .git entry')
+  const git = (...argv) => execFileSync('git', argv, {
+    cwd, stdio: 'ignore', env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1' }
+  })
+  git('-c', 'init.defaultBranch=main', 'init', '-q', '--separate-git-dir', join(home, 'repository.git'))
+  git('add', '--all', '--force')
+  git('-c', 'user.name=run', '-c', 'user.email=run@localhost', 'commit', '-q', '-m', 'Start of the run')
+}
+function launch(argv, extra, stdin, setup = {}) {
+  try { prepare(setup) } catch { return emit({ type: 'exit', reason: 'setup' }) }
   child = spawn(command, argv, {
     cwd, detached: true, stdio: ['pipe', 'pipe', 'ignore'], env: { PATH: process.env.PATH, LANG: 'C.UTF-8', ...extra, ...env }
   })
   child.stdin.on('error', () => {})
   child.stdout.on('data', chunk => emit({ type: 'output', data: chunk.toString('base64') }))
   child.on('error', error => emit({ type: 'exit', reason: error.code }))
-  child.on('close', code => emit({ type: 'exit', code }))
+  child.on('close', code => {
+    if (setup.repository) rmSync(join(cwd, '.git'), { recursive: true, force: true })
+    emit({ type: 'exit', code })
+  })
   child.on('spawn', () => emit({ type: 'ready', pids: [child.pid, process.pid] }))
   if (deferred) child.stdin.end(stdin)
 }
@@ -108,7 +147,7 @@ server.listen(port, '127.0.0.1', () => {
 })
 createInterface({ input: process.stdin }).on('line', line => {
   const frame = JSON.parse(line)
-  if (frame.type === 'launch' && deferred && !child) return launch(frame.args, frame.env, frame.stdin)
+  if (frame.type === 'launch' && deferred && !child) return launch(frame.args, frame.env, frame.stdin, frame)
   if (frame.type === 'input') return child?.stdin.write(Buffer.from(frame.data, 'base64'))
   const response = waiting.get(frame.id)
   response?.writeHead(frame.status, { 'content-type': frame.contentType })
@@ -155,7 +194,7 @@ const SNAPSHOT = `
 import { lstatSync, readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 const [cwd, emptyDirectories] = process.argv.slice(1)
-const files = {}
+const files = Object.create(null)
 let entries = 0
 let bytes = 0
 function walk(directory, prefix) {
@@ -203,9 +242,9 @@ function vercelDriver({ credentials, Sandbox, image, region }) {
   }
   return {
     async create({ runId, timeoutMs, resources, install, signal }) {
-      const SandboxClass = Sandbox ?? (await import('@vercel/sandbox')).Sandbox
+      const SandboxClass = Sandbox ?? (await loadVercelSdk()).Sandbox
       const sandbox = await SandboxClass.create({
-        ...credentials, timeout: timeoutMs, persistent: false, ports: [], env: {}, tags: { runId }, signal,
+        token: credentials.token, teamId: credentials.teamId, projectId: credentials.projectId, timeout: timeoutMs, persistent: false, ports: [], env: {}, tags: { runId }, signal,
         networkPolicy: install ? { allow: [REGISTRY] } : 'deny-all',
         resources: resources ?? { vcpus: 2 }, ...(image && { image }), ...(region && { region })
       })
@@ -228,7 +267,7 @@ function vercelDriver({ credentials, Sandbox, image, region }) {
           Object.entries(files).map(([path, content]) => ({ path, content: Buffer.from(content) }))),
         async lockNetwork() {
           if (install) await sandbox.update({ networkPolicy: 'deny-all' })
-          return sandbox.networkPolicy === undefined || sandbox.networkPolicy === 'deny-all'
+          return (sandbox.networkPolicy ?? sandbox.session?.networkPolicy) === 'deny-all'
         },
         destroy: () => sandbox.delete({ deleteOrphanSnapshots: true })
       }
@@ -240,9 +279,10 @@ function e2bDriver({ credentials, Sandbox, template }) {
   if (!text(credentials?.apiKey)) fail('invalid_input', 'E2B needs credentials { apiKey }')
   return {
     async create({ runId, timeoutMs, resources, install, signal }) {
-      const SandboxClass = Sandbox ?? (await import('e2b')).Sandbox
+      const SandboxClass = Sandbox ?? await loadE2BSandboxClass()
       const sandbox = await SandboxClass.create({
-        ...credentials, timeoutMs, envs: {}, metadata: { runId }, signal, ...resources, ...(template && { template }),
+        apiKey: credentials.apiKey, ...(credentials.domain && { domain: credentials.domain }),
+        timeoutMs, envs: {}, metadata: { runId }, signal, ...resources, ...(template && { template }),
         ...(!install && { allowInternetAccess: false }),
         network: { denyOut: [ALL_TRAFFIC], allowPublicTraffic: false, ...(install && { allowOut: [REGISTRY] }) },
         lifecycle: { onTimeout: 'kill', autoResume: false }
@@ -311,6 +351,69 @@ function parseUsage(body, contentType, responses, messages) {
 const hostedTools = tools => Array.isArray(tools) && tools.some(tool =>
   !LOCAL_TOOLS.has(tool?.type) || (tool.type === 'namespace' && hostedTools(tool.tools)))
 
+const isInlineDataUrl = value => typeof value === 'string' && /^data:/i.test(value)
+
+function validToolChoice(choice, { messages, responses }) {
+  if (choice === undefined || choice === null) return true
+  if (messages) {
+    if (typeof choice !== 'object' || Array.isArray(choice)) return false
+    if (choice.type === 'auto' || choice.type === 'any' || choice.type === 'none') return true
+    return choice.type === 'tool' && text(choice.name)
+  }
+  if (typeof choice === 'string') return choice === 'none' || choice === 'auto' || choice === 'required'
+  if (typeof choice !== 'object' || Array.isArray(choice)) return false
+  if (choice.type === 'function') return true
+  if (responses && choice.type === 'custom') return true
+  if (choice.type === 'allowed_tools') {
+    const tools = Array.isArray(choice.tools) ? choice.tools : choice.allowed_tools?.tools
+    return Array.isArray(tools) && !hostedTools(tools)
+  }
+  return false
+}
+
+// The keys that can hold an address, an upload or the bytes themselves, whatever the part is called.
+const CONTENT_KEYS = ['image_url', 'video_url', 'audio_url', 'file_url', 'url']
+const looksRemote = value => typeof value === 'string' && /^\s*[a-z][a-z0-9+.-]*:\/\//i.test(value)
+
+function hasRemoteContent(node, depth = 0) {
+  if (depth > 32) return true
+  if (node === null || typeof node !== 'object') return false
+  if (Array.isArray(node)) return node.some(item => hasRemoteContent(item, depth + 1))
+  if (node.type === 'item_reference') return true
+  if (node.file_id != null || looksRemote(node.file_data)) return true
+  for (const key of CONTENT_KEYS) {
+    if (node[key] == null) continue
+    if (!isInlineDataUrl(typeof node[key] === 'string' ? node[key] : node[key].url)) return true
+  }
+  const { source } = node
+  if (source !== null && typeof source === 'object') {
+    if (source.type === 'url' || source.type === 'file' || looksRemote(source.data)) return true
+    if (hasRemoteContent(source, depth + 1)) return true
+  }
+  // Only the containers of content, never the input of a tool call or the schema of a tool.
+  return [node.file, node.input_audio, node.content, node.output, node.parts]
+    .some(part => hasRemoteContent(part, depth + 1))
+}
+
+function hasRemoteMessageContent(body, { messages, responses }) {
+  if (responses) {
+    if (!Array.isArray(body.input)) return false
+    return body.input.some(item => {
+      if (!item || typeof item !== 'object') return false
+      if (item.type === 'function_call' || item.type === 'custom_tool_call' || item.type === 'additional_tools') return false
+      return hasRemoteContent(item)
+    })
+  }
+  if (messages && body.system !== undefined && typeof body.system === 'object' && hasRemoteContent(body.system)) return true
+  if (!Array.isArray(body.messages)) return false
+  return body.messages.some(message => {
+    if (!message || typeof message !== 'object') return false
+    if (message.content !== undefined && typeof message.content === 'object' && hasRemoteContent(message.content)) return true
+    if (Array.isArray(message.attachments) && hasRemoteContent(message.attachments)) return true
+    return false
+  })
+}
+
 function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOutputTokens, fetchImpl, token }) {
   const responses = harness === 'codex'
   const messages = harness === 'claude-code'
@@ -330,23 +433,31 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
 
   function prepare(raw) {
     const body = JSON.parse(raw)
-    if (body?.model !== model || body.background || body.mcp_servers || body.container) return
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return
+    if (body.model !== model || body.background || body.mcp_servers || body.container) return
+    if (body.previous_response_id != null || body.conversation != null || body.prompt != null || body.preset != null) return
     if (messages) {
       if (body.tools !== undefined && (!Array.isArray(body.tools) ||
           body.tools.some(tool => !text(tool?.name) || (tool.type !== undefined && tool.type !== 'custom')))) return
-    } else if (hostedTools(body.tools)) return
+    } else if (body.tools !== undefined && (!Array.isArray(body.tools) || hostedTools(body.tools))) return
     // Newer Codex models list their tools as an input item.
-    if (Array.isArray(body.input) && body.input.some(item => item?.type === 'additional_tools' && hostedTools(item.tools))) return
+    if (Array.isArray(body.input) && body.input.some(item => item?.type === 'additional_tools' &&
+        (!Array.isArray(item.tools) || hostedTools(item.tools)))) return
+    if (!validToolChoice(body.tool_choice, { messages, responses })) return
+    if (hasRemoteMessageContent(body, { messages, responses })) return
+    const allowed = messages ? MESSAGES_FIELDS : responses ? RESPONSES_FIELDS : CHAT_FIELDS
+    const out = {}
+    for (const key of Object.keys(body)) {
+      if (allowed.has(key)) out[key] = body[key]
+    }
     const field = responses ? 'max_output_tokens'
       : ['openai-direct', 'openrouter'].includes(route.id) ? 'max_completion_tokens' : 'max_tokens'
     const asked = [body.max_output_tokens, body.max_completion_tokens, body.max_tokens].filter(count)
-    for (const name of ['max_output_tokens', 'max_completion_tokens', 'max_tokens', 'provider', 'models', 'plugins', 'web_search_options']) {
-      delete body[name]
-    }
-    body[field] = Math.min(maxOutputTokens, ...asked)
-    if (!messages && !responses && body.stream) body.stream_options = { include_usage: true }
-    if (route.id === 'openrouter') body.provider = { only: [upstream], allow_fallbacks: false }
-    return body
+    out[field] = Math.min(maxOutputTokens, ...asked)
+    if (responses) out.store = false
+    if (!messages && !responses && out.stream) out.stream_options = { include_usage: true }
+    if (route.id === 'openrouter') out.provider = { only: [upstream], allow_fallbacks: false }
+    return out
   }
 
   async function forward(body) {
@@ -354,7 +465,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
     let received
     try {
       response = await fetchImpl(route.baseUrl + path, {
-        method: 'POST', redirect: 'error', signal: controller.signal, body: JSON.stringify(body),
+        method: 'POST', redirect: noRedirect(), signal: controller.signal, body: JSON.stringify(body),
         headers: { 'content-type': 'application/json', ...(messages
           ? { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }
           : apiKey && { authorization: `Bearer ${apiKey}` }) }
@@ -452,10 +563,35 @@ export function createSandboxConnector({
     fail('invalid_input', error.message)
   }
   const custom = typeof sandbox?.create === 'function'
-  if (!custom && !Object.hasOwn(drivers, sandbox?.id ?? '')) fail('invalid_input', 'Unknown sandbox')
-  const driver = custom ? sandbox : drivers[sandbox.id](sandbox)
+  if (!custom && resources !== undefined && ['e2b', 'vercel'].includes(sandbox?.id)) {
+    const allowed = sandbox.id === 'e2b' ? ['cpuCount', 'memoryMB'] : ['vcpus']
+    if (!resources || typeof resources !== 'object' || Array.isArray(resources) ||
+        !Object.entries(resources).every(([key, value]) => allowed.includes(key) && Number.isSafeInteger(value) && value > 0)) {
+      fail('invalid_input', 'Invalid sandbox resources')
+    }
+  }
+  if (!nodeHost && !custom && sandbox?.id === 'docker') {
+    fail('unsupported', 'Docker requires a Node host. Use createClient() or a Workers-compatible sandbox')
+  }
+  const fetchVercel = sandbox?.id === 'vercel' && ((!nodeHost && !sandbox.Sandbox) || sandbox.snapshotId !== undefined)
+  const bridged = !custom && (fetchVercel || Object.hasOwn(BRIDGED_DRIVERS, sandbox?.id ?? ''))
+  if (!custom && !bridged && !Object.hasOwn(drivers, sandbox?.id ?? '')) fail('invalid_input', 'Unknown sandbox')
+  if (bridged && (sandbox.enforceNetworkPolicy === false || (sandbox.id === 'boat' && sandbox.ci === true))) {
+    fail('invalid_input', 'External harnesses require an isolated sandbox with network enforcement')
+  }
+  if (bridged && !sandbox.binary) {
+    fail('invalid_input', `The ${sandbox.id} sandbox has no network, so it needs a preinstalled sandbox.binary`)
+  }
+  if (bridged && !fetchVercel && resources !== undefined) fail('invalid_input', `Set the size in the ${sandbox.id} sandbox options`)
+  let driver = sandbox
+  if (bridged) {
+    const { id, binary: installed, timeoutMs: lifetime, ...options } = sandbox
+    driver = bridgedDriver(fetchVercel
+      ? createVercelSandboxDriver({ ...options, resources: resources ?? options.resources })
+      : BRIDGED_DRIVERS[id](options))
+  } else if (!custom) driver = drivers[sandbox.id](sandbox)
   const { binary, timeoutMs = 600_000 } = sandbox
-  if ((binary !== undefined && !posix.isAbsolute(String(binary))) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+  if ((binary !== undefined && (!text(binary) || !posix.isAbsolute(binary) || binary.includes('\0'))) || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     fail('invalid_input', 'Invalid sandbox options')
   }
 
@@ -465,6 +601,7 @@ export function createSandboxConnector({
         request.provider.upstream !== upstream) {
       fail('policy_unavailable', 'This connector was built for a different harness, model or provider')
     }
+    if (!Number.isSafeInteger(maxCalls) || maxCalls < 1) fail('invalid_input', 'A positive model call limit is required')
     const token = randomBytes(24).toString('hex')
     const marker = `agent-${randomUUID()}`
     const relay = createRelay({
@@ -482,7 +619,8 @@ export function createSandboxConnector({
       return false
     }
     const script = (source, ...args) => guest.exec({
-      cmd: 'node', args: ['--input-type=module', '-e', source, '--', ...args.map(String)]
+      cmd: 'node', args: ['--input-type=module', '-e', source, '--', ...args.map(String)],
+      ...(source === STOP && { cleanup: true })
     })
     async function output(promise) {
       const { exitCode, stdout } = await promise
@@ -491,9 +629,10 @@ export function createSandboxConnector({
     }
 
     try {
-      guest = await driver.create({ runId, timeoutMs, resources, install: !binary, signal })
+      signal?.throwIfAborted()
+      guest = await driver.create({ runId, timeoutMs, resources, install: !binary, signal, ...(bridged && { onAllocated }) })
       if (!text(guest?.id)) throw new Error('Missing sandbox ID')
-      onAllocated?.(guest.id)
+      if (!bridged) onAllocated?.(guest.id)
       signal?.throwIfAborted()
       step = 'prepare'
       const { root } = JSON.parse(await output(script(PREPARE)))
@@ -512,7 +651,7 @@ export function createSandboxConnector({
       // From here on the guest can reach nothing but this process.
       step = 'network'
       if (await guest.lockNetwork() !== true) throw new Error('Network policy not applied')
-      if (!binary) await output(script(PROBE))
+      await output(script(PROBE))
 
       step = 'start'
       const baseUrl = `http://127.0.0.1:${RELAY_PORT}/v1`
@@ -524,7 +663,7 @@ export function createSandboxConnector({
         ...config.files,
         [`${bridge}/bridge.mjs`]: BRIDGE,
         [`${bridge}/config.json`]: JSON.stringify({
-          command, args: config.args, deferred: !!adapter, cwd, port: RELAY_PORT,
+          command, args: config.args, deferred: !!adapter, cwd, home, port: RELAY_PORT,
           env: { TMPDIR: temporary, ...config.env, MODEL_RELAY_TOKEN: token, CLOUD_AGENT_RUN: marker }
         })
       })
@@ -534,6 +673,12 @@ export function createSandboxConnector({
       })
 
       const agentOutput = outputQueue()
+      function disconnected(error) {
+        relay.revoke()
+        exit.resolve(null)
+        ready.reject(error)
+        agentOutput.end()
+      }
       let writes = Promise.resolve()
       const send = frame => {
         const line = Buffer.from(JSON.stringify(frame) + '\n')
@@ -546,6 +691,7 @@ export function createSandboxConnector({
       }
       let pids
       const exit = Promise.withResolvers()
+      exit.promise.catch(() => {})
       let launched = false
       let outputBytes = 0
       const ready = Promise.withResolvers()
@@ -553,6 +699,8 @@ export function createSandboxConnector({
 
       function receive(frame) {
         if (frame.type === 'ready') {
+          if (!Array.isArray(frame.pids) || !frame.pids.length || frame.pids.length > 2 ||
+              !frame.pids.every(pid => Number.isSafeInteger(pid) && pid > 0)) throw new Error('Invalid guest process IDs')
           pids = frame.pids
           ready.resolve()
         } else if (frame.type === 'output') {
@@ -565,9 +713,12 @@ export function createSandboxConnector({
         } else if (frame.type === 'request') {
           relay.handle(frame).then(({ status, contentType, body }) => send({
             type: 'response', id: frame.id, status, contentType, body: body.toString('base64')
-          })).catch(() => {})
+          })).catch(disconnected)
         } else if (frame.type === 'exit') {
           if (!adapter || !launched) throw new Error('Agent exited')
+          if (frame.reason === 'setup') {
+            exit.reject(new ExternalHarnessError('unsupported', 'The guest could not prepare the CLI. A repository needs Git and no .git entry'))
+          }
           exit.resolve(frame.code)
           agentOutput.end()
         }
@@ -587,13 +738,10 @@ export function createSandboxConnector({
         }
         throw new Error('Bridge exited')
       }
-      pump().catch(error => {
-        exit.resolve(null)
-        ready.reject(error)
-        agentOutput.end()
-      })
+      pump().catch(disconnected)
       const aborted = () => ready.reject(new Error('Aborted'))
       signal?.addEventListener('abort', aborted, { once: true })
+      if (signal?.aborted) aborted()
       try { await ready.promise } finally { signal?.removeEventListener('abort', aborted) }
 
       let stopping
@@ -608,11 +756,11 @@ export function createSandboxConnector({
         transport: {
           output: agentOutput,
           ...(adapter && {
-            relay: { baseUrl, token },
-            async launch({ args, env, stdin }) {
+            relay: { baseUrl, token, home, contextTokens, maxOutputTokens },
+            async launch({ args, env, stdin, files, repository }) {
               if (launched || stopping || closing) fail('policy_unavailable', 'CLI session already used')
               launched = true
-              await send({ type: 'launch', args, env, stdin })
+              await send({ type: 'launch', args, env, stdin, files, repository })
               return exit.promise
             }
           }),
@@ -651,10 +799,16 @@ export function createSandboxConnector({
         }
       }
     } catch (error) {
-      const removed = guest ? await destroy() : true
+      const removed = guest ? await destroy() : !error?.details?.cleanupFailed
       if (signal?.aborted && signal.reason instanceof ExternalHarnessError) throw signal.reason
-      // SDK errors can quote request headers, so report only the step that failed.
-      fail('connect_failed', `Sandbox setup failed at step "${step}"${removed ? '' : `. Sandbox ${guest.id} may still be running`}`)
+      // SDK errors can quote request headers, so report only the step, a status number and a code made of words.
+      const http = error?.statusCode ?? error?.status
+      const status = Number.isInteger(http) && http >= 400 && http < 600 ? `HTTP ${http}` : ''
+      const code = [error?.apiCode, error?.code].find(value => typeof value === 'string' && /^[A-Za-z_]{1,40}$/.test(value))
+      const reason = [status, code].filter(Boolean).join(' ')
+      const allocatedId = guest?.id ?? error?.details?.sandboxId
+      const label = typeof allocatedId === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(allocatedId) ? ' ' + allocatedId : ''
+      fail('connect_failed', `Sandbox setup failed at step "${step}"${reason && ` (${reason})`}${removed ? '' : `. Sandbox${label} may still be running`}`)
     }
   }
 }

@@ -48,6 +48,8 @@ export interface SandboxSession {
   readonly id: string
   readonly provider: string
   readonly files: Record<string, string>
+  /** Files of `dir` that were not loaded: ignored, secret, binary or too large. 'name/' is a whole folder. */
+  readonly skippedFiles: string[]
   readonly setupResult: SandboxExecResult | null
   exec(
     command: string | [string, ...string[]] | Command,

@@ -7,8 +7,8 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  renameSync, rmSync, symlinkSync, writeFileSync
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync,
+  renameSync, rmSync, symlinkSync, utimesSync, writeFileSync
 } from 'node:fs'
 import path from 'node:path'
 import { gunzipSync } from 'node:zlib'
@@ -27,7 +27,7 @@ const MAX_WALKED = 100_000
 const WALK_MS = 20_000
 const MAX_CHANGED_FILES = 2000
 const MAX_CHANGED_BYTES = 16 * 1024 * 1024
-const MAX_PATCH_BYTES = 8 * 1024 * 1024
+const MAX_BINARY_BYTES = 8 * 1024 * 1024
 /** Replies above this go through files, because command output is capped. */
 const MAX_STDOUT_BYTES = 128 * 1024
 const CHUNK_BYTES = 700 * 1024
@@ -550,6 +550,10 @@ function changes({ policy }) {
   if (hasGit) {
     const index = path.join(ROOT, HOME, 'index')
     copyFileSync('.git/index', index)
+    // Git distrusts a file only when it is as new as the index. A copy with a newer time
+    // would hide an edit of the same size made in the second of the first index.
+    const { atimeMs, mtimeMs } = lstatSync('.git/index')
+    utimesSync(index, atimeMs / 1000, Math.floor(mtimeMs / 1000))
     env = { GIT_INDEX_FILE: index }
     // An exclude pathspec makes git fail on a folder that is ignored anyway.
     writeFileSync('.git/info/exclude', `/${HOME}/\n`)
@@ -577,29 +581,33 @@ function changes({ policy }) {
       if (!Object.hasOwn(base, file) && existsSync(file)) found.push({ path: file, status: 'A', mode: '100644' })
     }
   }
-  const discarded = found.filter(({ path: file }) => !allowed(file)).map(({ path: file }) => file)
-  found = found.filter(({ path: file }) => allowed(file)).sort((a, b) => byBytes(a.path, b.path))
+  // A folder with its own .git shows up as a commit, not as files.
+  const exported = ({ path: file, mode }) => allowed(file) && mode !== '160000'
+  const discarded = found.filter(change => !exported(change)).map(({ path: file }) => file)
+  found = found.filter(exported).sort((a, b) => byBytes(a.path, b.path))
   if (found.length > MAX_CHANGED_FILES) refuse('export_failed', `more than ${MAX_CHANGED_FILES} files changed`)
   let total = 0
+  let binaryTotal = 0
   for (const change of found) {
     if (change.status === 'D') continue
-    if (change.mode === '120000') { change.binary = true; continue }
-    const bytes = readFileSync(change.path)
+    const link = change.mode === '120000'
+    const bytes = link ? Buffer.from(readlinkSync(change.path)) : readFileSync(change.path)
     const text = bytes.toString('utf8')
     change.digest = sha256(bytes)
-    if (bytes.includes(0) || !bytes.equals(Buffer.from(text))) { change.binary = true; continue }
+    if (link || bytes.includes(0) || !bytes.equals(Buffer.from(text))) {
+      change.binary = true
+      // Without data the host reports the file as left out.
+      if (binaryTotal + bytes.length <= MAX_BINARY_BYTES) {
+        binaryTotal += bytes.length
+        change.data = bytes.toString('base64')
+      }
+      continue
+    }
     total += bytes.length
     if (total > MAX_CHANGED_BYTES) refuse('export_failed', `changed files total more than ${MAX_CHANGED_BYTES} bytes`)
     change.text = text
   }
-  let patch
-  if (hasGit && found.length) {
-    // Naming the files matters only when some changes are left out.
-    const only = discarded.length ? ['--', ...found.map(({ path: file }) => `:(literal)${file}`)] : []
-    const out = git(['diff', '--cached', '--binary', '--full-index', '--no-renames', '--no-ext-diff', '--no-textconv', '--no-color', baseCommit, ...only], { env })
-    if (out && out.length <= MAX_PATCH_BYTES) patch = out.toString('utf8')
-  }
-  return { changes: found, discarded: discarded.slice(0, 200), patch }
+  return { changes: found, discarded: discarded.slice(0, 200) }
 }
 
 // For a session: the text files on disk that differ from what the host knows.

@@ -24,7 +24,7 @@ export async function use() {
   const result: OnegResult = await oneg('t', options)
   const numbers: (number | null)[] = [result.cacheHitRate, result.cacheSavingsUSD, result.costUSD]
   const forked = await oneg.fork(result.runId, { database: 'x.db', atStep: 1, hint: 'h', model: 'm' })
-  const opened = await oneg.pr('t', { repo: 'a/b', draft: false })
+  const opened = await oneg.pr('t', { repo: 'a/b', draft: false, allowCiChanges: true })
   const url: string = opened.pr ? opened.pr.url : opened.prError.message
   // @ts-expect-error A pull request needs a repository.
   await oneg.pr('t', {})
@@ -43,8 +43,8 @@ export async function use() {
   host.fork('r', { idempotencyKey: 'k', atFactIndex: 2 })
   const box = await createSandboxSession({ sandbox: 'docker' })
   const { synced } = await box.exec('ls', { sync: true })
-  const paths: string[] = [...synced?.changed ?? [], ...(await box.sync()).deleted]
-  const toolset = createAgentToolset({ defaults: { hooks, allowedPrRepos: ['a/b'] } })
+  const paths: string[] = [...synced?.changed ?? [], ...(await box.sync()).deleted, ...box.skippedFiles]
+  const toolset = createAgentToolset({ defaults: { hooks, allowedPrRepos: ['a/b'], allowedRepos: ['a/*'], gitRoots: ['/src'], allowCiChanges: false } })
   createTelemetry({ otlpEndpoint: 'https://x' }).flush()
   await createGitHubApi({ token: 'x' }).request('GET', '/user')
   return { numbers, forked, url, again, paths, toolset, map: buildRepoMap({}), valid: validateSchema({}, 1).valid, fromHost, setting: settingFrom({}, 'MODEL') }

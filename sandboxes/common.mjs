@@ -111,13 +111,18 @@ export function assertHostname(value, name, provider) {
   return value;
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
 /**
+ * Validates an API base URL. Requires `https:` everywhere except loopback hosts,
+ * because driver credentials travel on every request.
+ *
  * @param {unknown} value
  * @param {string} name
  * @param {string} [provider]
  * @returns {string}
  */
-export function assertHttpBaseUrl(value, name, provider) {
+export function assertSecureBaseUrl(value, name, provider) {
   if (typeof value !== "string" || value.trim().length === 0 || CONTROL_CHARS.test(value)) {
     throw new SandboxDriverError(`${name} must be a valid http(s) URL`, {
       code: "INVALID_CREDENTIALS",
@@ -145,7 +150,23 @@ export function assertHttpBaseUrl(value, name, provider) {
       provider,
     });
   }
+  if (parsed.protocol !== "https:" && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+    throw new SandboxDriverError(`${name} must use https: (http: is allowed only for loopback hosts)`, {
+      code: "INVALID_CREDENTIALS",
+      provider,
+    });
+  }
   return parsed.href.replace(/\/+$/, "");
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} name
+ * @param {string} [provider]
+ * @returns {string}
+ */
+export function assertHttpBaseUrl(value, name, provider) {
+  return assertSecureBaseUrl(value, name, provider);
 }
 
 /**

@@ -1,0 +1,761 @@
+/// Host project workspace sync, `.git`/`.env*`/`.gitignore` filtering,
+/// unified diff collection from isolated sandboxes, and explicit `--apply`.
+namespace harness.agents.cli
+
+pub const MAX_SYNC_FILES: u64 = 4096u64
+pub const MAX_SYNC_TOTAL_BYTES: u64 = 16777216u64
+/// New files read back from a sandbox per run; the rest are reported, not read.
+pub const MAX_NEW_FILES: u64 = 512u64
+const MAX_GITIGNORE_BYTES: u64 = 65536u64
+const MAX_GIT_LIST_BYTES: u64 = 4194304u64
+/// Names of the temporary archives used for bulk upload; never part of a diff.
+const SYNC_ARCHIVE_PREFIX: str = ".agentred-sync-"
+
+@derive(Eq)
+pub enum FileChange {
+    Added { path: str, content: str }
+    Modified { path: str, before: str, after: str }
+    Deleted { path: str, before: str, executable: bool }
+}
+
+/// Host metadata carried into the sandbox so scripts stay runnable.
+@derive(Copy, Eq)
+pub struct FileMeta {
+    pub executable: bool = false
+    pub mtime_secs: u64 = 0u64
+}
+
+pub struct WorkspaceSnapshot {
+    pub root: str
+    pub files: Map<str, str>
+    pub meta: Map<str, FileMeta>
+    /// True when Git itself decided which files are ignored.
+    pub from_git: bool
+    /// Root `.gitignore` rules, used when Git is unavailable.
+    pub rules: Vec<str>
+    pub skipped_ignored: u64
+    pub skipped_binary_or_large: u64
+}
+
+pub struct WorkspaceDiff {
+    pub changes: Vec<FileChange>
+    /// Git-format patch with exact file bytes. Sanitize before printing to a terminal.
+    pub unified_diff: str
+    /// Sandbox files that could not be included, in plain words.
+    pub notes: Vec<str>
+}
+
+/// Always-excluded VCS, credential files, and dependency/build caches.
+pub fn is_always_skipped_name(name: str) -> bool {
+    if name == ".git" || name == ".DS_Store" || name == "node_modules" || name == ".blood-cache" {
+        return true
+    }
+    if name == ".env" || name.starts_with(".env.") || name == ".envrc" {
+        return true
+    }
+    if name == ".netrc" || name == ".git-credentials" || name == "id_rsa" || name == "id_ed25519" || name.ends_with(".pem") {
+        return true
+    }
+    name.starts_with(SYNC_ARCHIVE_PREFIX)
+}
+
+/// Simple wildcard matcher supporting `*` anywhere in `pattern`.
+priv fn glob_match(pattern: str, text: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let t = std.bytes.of_str(text)
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0u64
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1u64
+            ti += 1u64
+        } else if pi < p.len() && p[pi] == 0x2au8 {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1u64
+        } else if star_p is .Some(sp) {
+            pi = sp + 1u64
+            star_t += 1u64
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p[pi] == 0x2au8 { pi += 1u64 }
+    pi == p.len()
+}
+
+/// Evaluates a single normalized `.gitignore` rule against a relative POSIX path and basename.
+pub fn matches_ignore_rule(rel_path: str, name: str, is_dir: bool, raw_rule: str) -> bool {
+    let rule = raw_rule.trim()
+    if rule.len() == 0u64 || rule.starts_with("#") || rule.starts_with("!") {
+        return false
+    }
+    let dir_only = rule.ends_with("/")
+    let body = if dir_only { rule[0u64..rule.len() - 1u64] } else { rule[0u64..rule.len()] }
+    if body.len() == 0u64 { return false }
+
+    let anchored = body.starts_with("/")
+    let pat = if anchored { body[1u64..body.len()] } else { body[0u64..body.len()] }
+    if pat.len() == 0u64 { return false }
+
+    if dir_only {
+        if is_dir {
+            if anchored || pat.contains("/") {
+                return glob_match(pat, rel_path)
+            }
+            return glob_match(pat, name) || glob_match(pat, rel_path)
+        }
+        // Also exclude files nested inside a directory matching the rule.
+        if rel_path.starts_with("$pat/") { return true }
+        return false
+    }
+
+    if anchored || pat.contains("/") {
+        return glob_match(pat, rel_path) || rel_path.starts_with("$pat/")
+    }
+    glob_match(pat, name) || glob_match(pat, rel_path)
+}
+
+/// Loads `.gitignore` rules from `root/.gitignore` if present and non-symlink.
+pub fn load_gitignore_rules(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let gi_path = "$root/.gitignore"
+    let .Ok(st) = try std.sys.Fs.lstat(gi_path) else { return move out }
+    if st.kind != .File || st.len > MAX_GITIGNORE_BYTES { return move out }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(gi_path, MAX_GITIGNORE_BYTES) else { return move out }
+    let .Ok(text) = try bytes.to_str() else { return move out }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.len() > 0u64 && !trimmed.starts_with("#") && !trimmed.starts_with("!") {
+            out.push(trimmed.clone())
+        }
+    }
+    move out
+}
+
+priv fn is_ignored(rel_path: str, name: str, is_dir: bool, rules: [str]) -> bool {
+    if is_always_skipped_name(name) { return true }
+    for rule in rules {
+        if matches_ignore_rule(rel_path, name, is_dir, rule) {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `rel_path` or any directory above it matches an ignore rule.
+priv fn path_is_ignored(rel_path: str, rules: [str]) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= rel_path.len() {
+        if i == rel_path.len() || rel_path.byte(i) == 0x2fu8 {
+            if is_ignored(rel_path[0u64..i], rel_path[start..i], i < rel_path.len(), rules) { return true }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn split_nul(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0u8 {
+            if (try std.text.from_utf8_slice(raw[start..i])) is .Ok(s) { out.push(move s) }
+            start = i + 1u64
+        }
+    }
+    move out
+}
+
+/// `git` in `root` with repository-configured helper programs switched off.
+priv fn git_command(root: str) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    for a in ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false", "-C", root.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 30000000000u64)
+    move cmd
+}
+
+/// Tracked and untracked files Git does not ignore, plus their directories.
+/// `None` when `root` is not in a Git work tree or Git is unavailable.
+priv fn git_visible_paths(root: str) -> Option<Set<str>> needs { std.sys.Process } fails { CliError } {
+    let cmd = git_command(root)
+    for a in ["ls-files", "-co", "--exclude-standard", "-z"] { std.sys.arg(mut cmd, a) }
+    let .Ok(out) = try std.sys.run_bytes(cmd, MAX_GIT_LIST_BYTES) else { return .None }
+    if out.truncated {
+        fail .Config { message: "workspace has too many files to sync; use --workspace on a smaller project directory" }
+    }
+    if out.timed_out || out.status != (.Code { code: 0u8 }) { return .None }
+    let seen: Set<str> = Set.new()
+    for path in split_nul(out.stdout) {
+        for i in 0u64..path.len() {
+            if path.byte(i) == 0x2fu8 { let _ = seen.insert(path[0u64..i].clone()) }
+        }
+        let _ = seen.insert(path.clone())
+    }
+    .Some(move seen)
+}
+
+/// The subset of `paths` that Git ignores in `root`; `None` when Git cannot answer.
+priv fn git_ignored_paths(root: str, paths: [str]) -> Option<Set<str>> needs { std.sys.Process } {
+    let ignored: Set<str> = Set.new()
+    let at: u64 = 0u64
+    while at < paths.len() {
+        let cmd = git_command(root)
+        for a in ["check-ignore", "--"] { std.sys.arg(mut cmd, a) }
+        let end = std.num.min(at + 200u64, paths.len())
+        for i in at..end { std.sys.arg(mut cmd, paths[i]) }
+        let .Ok(out) = try std.sys.run_bytes(cmd, MAX_GIT_LIST_BYTES) else { return .None }
+        // 0: some ignored, 1: none ignored, anything else: Git failed.
+        if out.truncated || out.timed_out { return .None }
+        if out.status != (.Code { code: 0u8 }) && out.status != (.Code { code: 1u8 }) { return .None }
+        let .Ok(text) = try out.stdout.to_str() else { return .None }
+        for line in text.lines() { let _ = ignored.insert(line.clone()) }
+        at = end
+    }
+    .Some(move ignored)
+}
+
+struct Walk {
+    files: Map<str, str>
+    meta: Map<str, FileMeta>
+    visible: Option<Set<str>>
+    rules: Vec<str>
+    total_bytes: u64 = 0u64
+    skipped_ignored: u64 = 0u64
+    skipped_binary_or_large: u64 = 0u64
+}
+
+priv fn Walk.skips(w: Walk, rel: str, name: str, is_dir: bool) -> bool {
+    if is_always_skipped_name(name) { return true }
+    match w.visible {
+        .Some(v) => !v.contains(rel),
+        .None => is_ignored(rel, name, is_dir, w.rules),
+    }
+}
+
+priv fn walk_snapshot(root: str, rel_prefix: str, mut w: Walk) needs { std.sys.Fs } fails { CliError } {
+    let dir_path = if rel_prefix.len() == 0u64 { root.clone() } else { "$root/$rel_prefix" }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => move es,
+        .Err(_) => fail .Runtime { message: "failed to list workspace directory: ${strip_terminal_controls(dir_path)}" },
+    }
+    for entry in entries {
+        let name = entry.name
+        if name == "." || name == ".." { continue }
+        let child_rel = if rel_prefix.len() == 0u64 { name.clone() } else { "$rel_prefix/$name" }
+        let child_abs = "$root/$child_rel"
+        let .Ok(st) = try std.sys.Fs.lstat(child_abs) else { continue }
+        let is_dir = st.kind == .Dir
+        if st.kind == .Symlink || w.skips(child_rel, name, is_dir) {
+            w.skipped_ignored += 1u64
+            continue
+        }
+        if is_dir {
+            walk_snapshot(root, child_rel, mut w)?
+        } else if st.kind == .File {
+            let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(child_abs, harness.agents.sandboxes.MAX_FILE_BYTES) else {
+                w.skipped_binary_or_large += 1u64
+                continue
+            }
+            let .Ok(text) = try bytes.to_str() else {
+                w.skipped_binary_or_large += 1u64
+                continue
+            }
+            if w.files.len() >= MAX_SYNC_FILES {
+                fail .Config { message: "workspace exceeds $MAX_SYNC_FILES syncable files (use --workspace on a smaller project directory or add patterns to .gitignore)" }
+            }
+            if text.len() > MAX_SYNC_TOTAL_BYTES || w.total_bytes > MAX_SYNC_TOTAL_BYTES - text.len() {
+                fail .Config { message: "workspace exceeds ${MAX_SYNC_TOTAL_BYTES / 1048576u64} MiB sync limit" }
+            }
+            w.total_bytes += text.len()
+            let secs = std.num.max(st.modified.ns, 0i64).to_u64() / 1000000000u64
+            w.meta.insert(child_rel.clone(), FileMeta { executable: (st.mode & 0o111u16) != 0u16, mtime_secs: secs })
+            w.files.insert(move child_rel, move text)
+        }
+    }
+}
+
+/// Snapshots a host project directory into memory, skipping symlinks, `.git`,
+/// credential files, ignored files, oversized files, and non-UTF-8 files.
+/// Inside a Git work tree Git decides what is ignored (nested and global rules
+/// included); elsewhere only the root `.gitignore` is read, without `!` rules.
+pub fn snapshot_host_workspace(root: str) -> WorkspaceSnapshot needs { std.sys.Fs, std.sys.Process } fails { CliError } {
+    let .Ok(st) = try std.sys.Fs.lstat(root) else {
+        fail .Config { message: "workspace directory does not exist: ${strip_terminal_controls(root)}" }
+    }
+    if st.kind == .Symlink {
+        fail .Config { message: "workspace root must not be a symlink: ${strip_terminal_controls(root)}" }
+    }
+    if st.kind != .Dir {
+        fail .Config { message: "workspace path is not a directory: ${strip_terminal_controls(root)}" }
+    }
+    let clean_end = root.len()
+    while clean_end > 1u64 && root.byte(clean_end - 1u64) == 0x2fu8 {
+        clean_end -= 1u64
+    }
+    let clean_root = root[0u64..clean_end].clone()
+    let w = Walk {
+        files: Map.new(),
+        meta: Map.new(),
+        visible: git_visible_paths(clean_root)?,
+        rules: load_gitignore_rules(clean_root),
+    }
+    walk_snapshot(clean_root, "", mut w)?
+    WorkspaceSnapshot {
+        root: move clean_root,
+        files: move w.files,
+        meta: move w.meta,
+        from_git: w.visible is .Some(_),
+        rules: move w.rules,
+        skipped_ignored: w.skipped_ignored,
+        skipped_binary_or_large: w.skipped_binary_or_large,
+    }
+}
+
+priv fn sorted_paths(snap: WorkspaceSnapshot) -> Vec<str> {
+    let keys = snap.files.keys()
+    keys.sort()
+    move keys
+}
+
+priv fn sha256_hex(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text)))
+}
+
+/// SHA-256 of every sandbox file, as reported by the sandbox's own `sha256sum`.
+/// Only ever used to skip work for matching files: anything absent is transferred.
+priv fn sandbox_hashes() -> Map<str, str> needs { harness.agents.Sandbox } {
+    let out: Map<str, str> = Map.new()
+    let .Ok(res) = try harness.agents.Sandbox.exec(
+        "find",
+        [".", "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-exec", "sha256sum", "{}", "+"],
+        60000u64,
+        harness.agents.sandboxes.MAX_FILE_BYTES,
+    ) else { return move out }
+    for line in res.stdout.lines() {
+        // `<64 hex>  ./path`
+        if line.len() > 68u64 && line[64u64..68u64] == "  ./" {
+            out.insert(line[68u64..line.len()].clone(), line[0u64..64u64].clone())
+        }
+    }
+    move out
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    for _ in text.len()..width { out.push_byte(0u8) }
+}
+
+priv fn octal(value: u64, digits: u64) -> str {
+    let buf = std.bytes.Bytes.with_capacity(digits)
+    for i in 0u64..digits {
+        let shift = (digits - 1u64 - i) * 3u64
+        buf.push_byte(0x30u8 + ((value >> shift) & 7u64).to_u8())
+    }
+    match try buf.to_str() { .Ok(s) => s, .Err(_) => "" }
+}
+
+/// Appends one ustar entry. Returns false, appending nothing, when the path does not fit.
+priv fn push_tar_entry(mut out: std.bytes.Bytes, path: str, content: str, meta: FileMeta) -> bool {
+    let split: u64 = 0u64
+    if path.len() > 100u64 {
+        for i in 1u64..path.len() {
+            if path.byte(i) == 0x2fu8 && i <= 155u64 && path.len() - i - 1u64 <= 100u64 {
+                split = i
+                break
+            }
+        }
+        if split == 0u64 { return false }
+    }
+    let name = if split == 0u64 { path.clone() } else { path[split + 1u64..path.len()].clone() }
+    let prefix = path[0u64..split].clone()
+
+    let head = std.bytes.Bytes.with_capacity(156u64)
+    push_padded(mut head, name, 100u64)
+    push_padded(mut head, if meta.executable { "0000755" } else { "0000644" }, 8u64)
+    push_padded(mut head, "0000000", 8u64)
+    push_padded(mut head, "0000000", 8u64)
+    push_padded(mut head, octal(content.len(), 11u64), 12u64)
+    push_padded(mut head, octal(meta.mtime_secs, 11u64), 12u64)
+    let tail = std.bytes.Bytes.with_capacity(356u64)
+    tail.push_byte(0x30u8)
+    push_padded(mut tail, "", 100u64)
+    push_padded(mut tail, "ustar", 6u64)
+    tail.push_str("00")
+    push_padded(mut tail, "", 80u64)
+    push_padded(mut tail, prefix, 155u64)
+    push_padded(mut tail, "", 12u64)
+
+    // The checksum counts its own field as eight spaces.
+    let sum: u64 = 256u64
+    for b in head.view_of() { sum += b.to_u64() }
+    for b in tail.view_of() { sum += b.to_u64() }
+    out.push_bytes(head.view_of())
+    push_padded(mut out, octal(sum, 6u64), 7u64)
+    out.push_byte(0x20u8)
+    out.push_bytes(tail.view_of())
+    out.push_str(content)
+    push_padded(mut out, "", (512u64 - content.len() % 512u64) % 512u64)
+    true
+}
+
+/// Writes one archive and unpacks it. Best effort: the caller verifies every file.
+priv fn unpack_archive(move archive: std.bytes.Bytes, seq: u64) needs { harness.agents.Sandbox } {
+    push_padded(mut archive, "", 1024u64)
+    let .Ok(text) = try archive.to_str() else { return }
+    let name = "$SYNC_ARCHIVE_PREFIX$seq.tar"
+    if (try harness.agents.Sandbox.write(name, text)) is .Err(_) { return }
+    if (try harness.agents.Sandbox.exec("tar", ["-xf", name.clone()], 60000u64, 4096u64)) is .Err(_) {}
+    if (try harness.agents.Sandbox.exec("rm", ["-f", name.clone()], 15000u64, 4096u64)) is .Err(_) {}
+}
+
+/// Copies a workspace snapshot into an isolated `Sandbox`.
+///
+/// Files go up in tar archives, because one call per file is slow. The sandbox
+/// then hashes what it has, and any file that is missing or different (or all of
+/// them, in an image without `tar` or `sha256sum`) is written individually.
+pub fn sync_snapshot_into_sandbox(snap: WorkspaceSnapshot) needs { harness.agents.Sandbox } fails { CliError } {
+    let keys = sorted_paths(snap)
+    if keys.len() == 0u64 { return }
+    let room = harness.agents.sandboxes.MAX_FILE_BYTES - 1024u64
+    let archive = std.bytes.Bytes.with_capacity(65536u64)
+    let seq: u64 = 0u64
+    for path in keys {
+        let .Some(content) = snap.files.get_view(path) else { continue }
+        let need = 1024u64 + content.len()
+        if need > room { continue }
+        if archive.len() + need > room {
+            unpack_archive(move archive, seq)
+            seq += 1u64
+            archive = std.bytes.Bytes.with_capacity(65536u64)
+        }
+        let meta = match snap.meta.lookup(path) { .Some(m) => m, .None => FileMeta {} }
+        let _ = push_tar_entry(mut archive, path, content, meta)
+    }
+    if archive.len() > 0u64 { unpack_archive(move archive, seq) }
+
+    let hashes = sandbox_hashes()
+    let to_chmod: Vec<str> = []
+    for path in keys {
+        let .Some(content) = snap.files.get_view(path) else { continue }
+        if hashes.get_view(path) is .Some(h) && h == sha256_hex(content) { continue }
+        if (try harness.agents.Sandbox.write(path, content.to_owned())) is .Err(err) {
+            fail .Runtime { message: "failed to sync '${strip_terminal_controls(path)}' into sandbox: $err" }
+        }
+        if snap.meta.lookup(path) is .Some(m) && m.executable { to_chmod.push("./$path") }
+    }
+    let at: u64 = 0u64
+    while at < to_chmod.len() {
+        let end = std.num.min(at + 200u64, to_chmod.len())
+        let args: Vec<str> = ["755"]
+        for i in at..end { args.push(to_chmod[i].clone()) }
+        if (try harness.agents.Sandbox.exec("chmod", args, 15000u64, 4096u64)) is .Err(_) {}
+        at = end
+    }
+}
+
+priv fn split_lines_exact(text: str) -> Vec<str> {
+    if text.len() == 0u64 { return [] }
+    let out: Vec<str> = []
+    let raw = std.bytes.of_str(text)
+    let start: u64 = 0u64
+    for i in 0u64..raw.len() {
+        if raw[i] == 0x0au8 {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    if start < raw.len() {
+        out.push(text[start..raw.len()].clone())
+    }
+    move out
+}
+
+/// Pushes lines `from..to`, marking a missing final newline the way `git apply` expects.
+priv fn push_diff_lines(mut out: str, mark: str, lines: [str], from_line: u64, to_line: u64, text: str) {
+    for i in from_line..to_line {
+        out.push(mark)
+        out.push(lines[i])
+        out.push("\n")
+        if i + 1u64 == lines.len() && !text.ends_with("\n") { out.push("\\ No newline at end of file\n") }
+    }
+}
+
+priv fn hunk_range(start: u64, count: u64) -> str {
+    if count == 0u64 { "$start,0" } else { "${start + 1u64},$count" }
+}
+
+/// One file as a Git-format patch with exact bytes.
+priv fn render_file_diff(change: FileChange) -> str {
+    match change {
+        .Added { path, content } => {
+            let out = "diff --git a/$path b/$path\nnew file mode 100644\n"
+            let lines = split_lines_exact(content)
+            if lines.len() > 0u64 {
+                out.push("--- /dev/null\n+++ b/$path\n@@ -0,0 +${hunk_range(0u64, lines.len())} @@\n")
+                push_diff_lines(mut out, "+", lines, 0u64, lines.len(), content)
+            }
+            move out
+        }
+        .Deleted { path, before, executable } => {
+            let mode = if executable { "100755" } else { "100644" }
+            let out = "diff --git a/$path b/$path\ndeleted file mode $mode\n"
+            let lines = split_lines_exact(before)
+            if lines.len() > 0u64 {
+                out.push("--- a/$path\n+++ /dev/null\n@@ -${hunk_range(0u64, lines.len())} +0,0 @@\n")
+                push_diff_lines(mut out, "-", lines, 0u64, lines.len(), before)
+            }
+            move out
+        }
+        .Modified { path, before, after } => {
+            let old_lines = split_lines_exact(before)
+            let new_lines = split_lines_exact(after)
+            let old_len = old_lines.len()
+            let new_len = new_lines.len()
+            // Trim common prefix and suffix for one compact hunk.
+            let prefix: u64 = 0u64
+            while prefix < old_len && prefix < new_len && old_lines[prefix] == new_lines[prefix] {
+                prefix += 1u64
+            }
+            let old_end = old_len
+            let new_end = new_len
+            while old_end > prefix && new_end > prefix && old_lines[old_end - 1u64] == new_lines[new_end - 1u64] {
+                old_end -= 1u64
+                new_end -= 1u64
+            }
+            // Only the final newline differs: the last line itself is the change.
+            if before.ends_with("\n") != after.ends_with("\n") {
+                old_end = old_len
+                new_end = new_len
+                if prefix == old_len && prefix > 0u64 { prefix -= 1u64 }
+                if prefix == new_len && prefix > 0u64 { prefix -= 1u64 }
+            }
+            let ctx_start = if prefix > 3u64 { prefix - 3u64 } else { 0u64 }
+            let old_ctx_end = std.num.min(old_end + 3u64, old_len)
+            let new_ctx_end = std.num.min(new_end + 3u64, new_len)
+            let out = "diff --git a/$path b/$path\n--- a/$path\n+++ b/$path\n"
+            out.push("@@ -${hunk_range(ctx_start, old_ctx_end - ctx_start)} +${hunk_range(ctx_start, new_ctx_end - ctx_start)} @@\n")
+            push_diff_lines(mut out, " ", old_lines, ctx_start, prefix, before)
+            push_diff_lines(mut out, "-", old_lines, prefix, old_end, before)
+            push_diff_lines(mut out, "+", new_lines, prefix, new_end, after)
+            push_diff_lines(mut out, " ", old_lines, old_end, old_ctx_end, before)
+            move out
+        }
+    }
+}
+
+priv fn path_has_forbidden_segment(path: str) -> bool {
+    let .Ok(segs) = try harness.agents.sandboxes.validate_rel_path(path) else { return true }
+    for seg in segs {
+        if is_always_skipped_name(seg) { return true }
+    }
+    false
+}
+
+/// Collects file additions, modifications, and deletions from the sandbox
+/// relative to `snap` and formats them as a patch WITHOUT touching the host.
+/// Files that cannot be read as text are left out and named in `notes`.
+pub fn collect_sandbox_diff(snap: WorkspaceSnapshot) -> WorkspaceDiff needs { harness.agents.Sandbox, std.sys.Process } fails { CliError } {
+    let final_paths = match try harness.agents.Sandbox.list() {
+        .Ok(ps) => move ps,
+        .Err(err) => fail .Runtime { message: "failed to list sandbox files for diff: $err" },
+    }
+    let hashes = sandbox_hashes()
+    let present: Set<str> = Set.new()
+    let to_read: Vec<str> = []
+    let new_paths: Vec<str> = []
+    for path in final_paths {
+        let _ = present.insert(path.clone())
+        if path_has_forbidden_segment(path) { continue }
+        match snap.files.get_view(path) {
+            .Some(before) => {
+                if hashes.get_view(path) is .Some(h) && h == sha256_hex(before) { continue }
+                to_read.push(path.clone())
+            }
+            .None => new_paths.push(path.clone()),
+        }
+    }
+
+    let notes: Vec<str> = []
+    let git_ignored: Option<Set<str>> = if snap.from_git { git_ignored_paths(snap.root, new_paths) } else { .None }
+    let ignored_new: u64 = 0u64
+    let kept_new: u64 = 0u64
+    let over_limit: u64 = 0u64
+    for path in new_paths {
+        let ignored = match git_ignored {
+            .Some(set) => set.contains(path),
+            .None => path_is_ignored(path, snap.rules),
+        }
+        if ignored {
+            ignored_new += 1u64
+        } else if kept_new >= MAX_NEW_FILES {
+            over_limit += 1u64
+        } else {
+            kept_new += 1u64
+            to_read.push(path.clone())
+        }
+    }
+    if ignored_new > 0u64 { notes.push("$ignored_new new file(s) left out because .gitignore covers them") }
+    if over_limit > 0u64 { notes.push("$over_limit new file(s) left out: more than $MAX_NEW_FILES were created") }
+
+    let changes: Vec<FileChange> = []
+    for path in to_read {
+        let after = match try harness.agents.Sandbox.read(path) {
+            .Ok(s) => move s,
+            .Err(err) => {
+                if err is .Failed { .. } | .Denied {
+                    notes.push("'$path' left out: $err")
+                    continue
+                }
+                fail .Runtime { message: "failed to read '${strip_terminal_controls(path)}' from sandbox: $err" }
+            }
+        }
+        match snap.files.get_view(path) {
+            .Some(before) => {
+                if before != after {
+                    changes.push(.Modified { path: path.clone(), before: before.to_owned(), after: move after })
+                }
+            }
+            .None => changes.push(.Added { path: path.clone(), content: move after }),
+        }
+    }
+    for path in sorted_paths(snap) {
+        if present.contains(path) { continue }
+        // Hashing saw the file, so the listing is wrong: never report it deleted.
+        if hashes.contains(path) {
+            fail .Runtime { message: "sandbox file listing is incomplete; not reporting changes" }
+        }
+        if snap.files.get_view(path) is .Some(before) {
+            let executable = snap.meta.lookup(path) is .Some(m) && m.executable
+            changes.push(.Deleted { path: path.clone(), before: before.to_owned(), executable })
+        }
+    }
+
+    let diff_text = ""
+    for ch in changes { diff_text.push(render_file_diff(ch)) }
+    WorkspaceDiff { changes: move changes, unified_diff: move diff_text, notes: move notes }
+}
+
+/// Refuses symlinked or non-directory parents; creates missing ones only when `create`.
+priv fn ensure_host_parents_safe(root: str, segs: [str], create: bool) needs { std.sys.Fs } fails { CliError } {
+    let cur = root.clone()
+    for i in 0u64..(segs.len() - 1u64) {
+        cur.push("/")
+        cur.push(segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind != .Dir {
+                    fail .Runtime { message: "refusing to apply through symlink or non-directory: ${strip_terminal_controls(cur)}" }
+                }
+            }
+            .Err(err) => {
+                if err.kind != .NotFound {
+                    fail .Runtime { message: "cannot inspect host directory: ${strip_terminal_controls(cur)}" }
+                }
+                if !create { return }
+                if (try std.sys.Fs.create_dir(cur)) is .Err(_) {
+                    fail .Runtime { message: "failed to create host directory: ${strip_terminal_controls(cur)}" }
+                }
+            }
+        }
+    }
+}
+
+enum HostFile { Missing, Text { text: str, mode: u32 }, Unusable }
+
+priv fn read_host_file(abs: str) -> HostFile needs { std.sys.Fs } {
+    let st = match try std.sys.Fs.lstat(abs) {
+        .Ok(s) => s,
+        .Err(err) => return if err.kind == .NotFound { .Missing } else { .Unusable },
+    }
+    if st.kind != .File { return .Unusable }
+    let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(abs, harness.agents.sandboxes.MAX_FILE_BYTES) else { return .Unusable }
+    let .Ok(text) = try bytes.to_str() else { return .Unusable }
+    .Text { text: move text, mode: (st.mode & 0o777u16).to_u32() }
+}
+
+priv fn FileChange.path(c: FileChange) -> str {
+    match c {
+        .Added { path, .. } => path.clone(),
+        .Modified { path, .. } => path.clone(),
+        .Deleted { path, .. } => path.clone(),
+    }
+}
+
+/// Atomically replaces `abs`, keeping `mode` (unlike `write_atomic`, which resets it).
+priv fn replace_host_file(abs: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, seed) = std.sys.Fs.temp_seed(abs)
+    let tmp = "$abs.agentred-$pid-$seed.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    let closed = try std.sys.Fs.close(move fd)
+    let res = try {
+        wrote?
+        closed?
+        std.sys.Fs.rename(tmp, abs)?
+    }
+    if res is .Err(err) {
+        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
+        fail move err
+    }
+}
+
+/// Applies `diff` back to the host project directory. MUST only be called when
+/// the user explicitly passed `--apply`.
+///
+/// Every file is checked first. If any host file no longer matches what the
+/// sandbox started from, nothing is written and the conflicts are named.
+pub fn apply_workspace_diff(root: str, diff: WorkspaceDiff) needs { std.sys.Fs } fails { CliError } {
+    let conflicts: Vec<str> = []
+    for ch in diff.changes {
+        let path = ch.path()
+        if path_has_forbidden_segment(path) {
+            fail .Runtime { message: "refusing forbidden path on apply: ${strip_terminal_controls(path)}" }
+        }
+        let .Ok(segs) = try harness.agents.sandboxes.validate_rel_path(path) else {
+            fail .Runtime { message: "refusing invalid path on apply: ${strip_terminal_controls(path)}" }
+        }
+        ensure_host_parents_safe(root, segs, false)?
+        let now = read_host_file("$root/$path")
+        let clean = match ch {
+            .Added { .. } => now is .Missing,
+            .Modified { before, .. } => now is .Text { text, .. } && text == before,
+            .Deleted { before, .. } => now is .Text { text, .. } && text == before,
+        }
+        if !clean { conflicts.push(strip_terminal_controls(path)) }
+    }
+    if conflicts.len() > 0u64 {
+        let shown: Vec<str> = []
+        for i in 0u64..std.num.min(conflicts.len(), 10u64) { shown.push(conflicts[i].clone()) }
+        let more = if conflicts.len() > 10u64 { " and ${conflicts.len() - 10u64} more" } else { "" }
+        fail .Runtime { message: "nothing applied: ${conflicts.len()} host file(s) changed or already exist: ${std.text.join(shown, ", ")}$more" }
+    }
+
+    let done: u64 = 0u64
+    for ch in diff.changes {
+        let path = ch.path()
+        let abs = "$root/$path"
+        let segs = match try harness.agents.sandboxes.validate_rel_path(path) { .Ok(s) => move s, .Err(_) => continue }
+        ensure_host_parents_safe(root, segs, true)?
+        let res = try {
+            match ch {
+                .Added { content, .. } => replace_host_file(abs, content, 0o644u32)?,
+                .Modified { after, .. } => {
+                    let mode = if read_host_file(abs) is .Text { mode, .. } { mode } else { 0o644u32 }
+                    replace_host_file(abs, after, mode)?
+                }
+                .Deleted { .. } => std.sys.Fs.remove(abs)?,
+            }
+        }
+        if res is .Err(_) {
+            fail .Runtime { message: "failed to apply '${strip_terminal_controls(path)}' after $done of ${diff.changes.len()} file(s) were written" }
+        }
+        done += 1u64
+    }
+}

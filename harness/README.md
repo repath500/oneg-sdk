@@ -1,12 +1,84 @@
-# Blood harness engine
+# AgentRed in Blood
 
-The first-party agent loop, offline H1 slice. It replays a list of committed facts and prints the one thing the host must do next. It never calls a model, runs a tool or touches a file.
+The SDK lives in [agents](agents). Its workspace and the Stdio-only host program share one pure reducer. Both workspaces pin Blood 0.0.25. Building the host program requires no external package fetch.
 
-- `engine.blood`: the pure reducer. `Engine.new(max)`, `e.apply(fact)`, `e.next()`.
+## Run a scripted agent
+
+From this directory, with Blood 0.0.25 on PATH, run the following commands. The first fetch downloads the locked first-party packages. On Apple Silicon use macOS 15+ with current Apple tools. On an older system, set `BLOOD_CC` to an LLVM 20 clang executable for SDK builds and tests. LLVM 20.1.8 was tested on macOS 14.6.
+
+```sh
+cd agents
+blood pkg fetch
+blood check && blood lint && blood test
+blood build harness.agents.main --release -o /tmp/agentred-demo
+/tmp/agentred-demo
+```
+
+[The example](agents/checks/quickstart.blood) prints `Hello` without network calls.
+
+```blood
+namespace harness.agents
+pub fn main() needs { std.sys.Stdio } {
+    let a = Agent { name: "writer", model: "demo", instructions: "Be brief." }
+    let runner = Runner { agents: [move a] }
+    let reply = ModelReply { provider: "local", model: "demo", text: "Hello" }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled,
+              Toolbox.None, std.tasks.Tasks.Deterministic, Model.Script([move reply]) } {
+        let out = runner.run("hello", "Greet me")
+        std.sys.Stdio.eprintln(out.text)
+    }
+}
+```
+
+For a typed tool and actor mailbox, build `harness.agents.example.main` from the same directory. [The example](agents/checks/extension.blood) derives the schema from a Blood struct, decodes the arguments with `arguments<T>`, and provides a `Toolbox` layer.
+
+### Running and resuming
+
+- Supply a `Model` layer for completion and pricing, a `Sandbox` layer for file and command access, and `std.tasks.PoolTasks` for concurrent execution. The caller owns the sandbox lifetime and the delta channel passed to `Runner.stream`. Stream consumers should treat deltas as provisional until output guards pass.
+- Enable tools explicitly with `Agent.tools`. Calls in a batch return results in order. Adjacent reads may run concurrently. Writes, exact edits and commands run serially. Only mark custom handlers read-only when they have no side effects. Enforce file and command permissions in the sandbox layer.
+- Register handoff and child agent names in `handoffs` and `children`. Both share the original limits and may only use a subset of the current agent’s tools. Guardrails can deny a phrase or bound byte length. Structural schema checks support primitive types, arrays with items, and objects with properties, required fields and boolean additionalProperties. Other validation keywords fail closed.
+- Set `Limits.usd_micros` for a hard quote requirement. Unpriced requests are refused. A cancelled or uncertain request keeps its reservation. Token admission reserves the configured maximum input and output for a turn. Providers must respect those bounds. A reported overrun stops further calls.
+- Use `Journal.SQLite(path.clone())` with `Control.Live`, filesystem and clock services for cross-process control. Reuse the session ID and same runner configuration to resume. An active lease blocks takeover. A missing model or tool receipt yields `.Ambiguous` and needs reconciliation. Keep the database private. Events include full prompts, tool data and opaque provider state.
+- `Control.list()` reads status, `Control.events(id, after)` reads events after a cursor, and `Control.send(id, command)` queues `.Steer` or `.Stop`. `Supervisor.run` bounds active jobs and retries storage interruptions. Cancel the enclosing scope to stop active work and skip queued jobs. Handlers must cooperate with cancellation. The watchdog cancels the scope after 20 seconds without a confirmed renewal, leaving 10 seconds before lease expiry.
+
+### Offline process checks
+
+Build `harness.agents.checks.main` and `harness.agents.stress.main` inside the SDK workspace. Use a fresh database for each check. For takeover, run the first binary with `DB owner`, wait for `ready`, invoke it with `DB stop`, kill the owner and run `DB recover` after two seconds. For concurrency, start the second binary with `DB workers` and invoke it with `DB control` from another process. The expected result is 19 completions including one steered run, one requested cancellation and zero unexpected cancellations.
+
+## Command line
+
+Build the `agentred` program from the `agents` directory:
+
+```sh
+blood build harness.agents.cli.main --release -o agentred
+agentred doctor
+agentred run "Fix the failing test" --provider anthropic/claude-opus-5-6 --sandbox docker --workspace . --budget 0.50
+```
+
+Repeat `--provider` to give it several, tried in order; `--strategy` also accepts `cheapest`, `fastest` and `round-robin`. Keys come from the environment. `--budget` needs a price for every provider, set with `input_micros_per_m` and `output_micros_per_m` in the `--config` file.
+
+From another terminal, `ps`, `logs <id> --follow`, `steer <id> "<text>"` and `stop <id>` manage a run through its SQLite journal.
+
+An isolated sandbox gets a copy of the workspace. The run prints a patch, and `--apply` writes it back.
+
+- Git's ignore rules apply. Credential files such as `.env` and `.pem`, symlinks, binary files and files over 1 MiB are never copied. The limit is 4,096 files and 16 MiB.
+- `--apply` writes nothing if any affected file changed on your side during the run.
+- File permission changes made in the sandbox are not reported.
+- `--sandbox local` works directly in the folder and is not isolated.
+
+A run that used tools in an isolated sandbox cannot be resumed, because that sandbox is gone. A process killed during a model call leaves the run `Ambiguous`: the provider may have billed the call, so it is not repeated.
+
+Docker, Boat, Daytona and Fly sandboxes and all 16 providers are tested against recorded or scripted responses, not the live services.
+
+## The next-step protocol
+
+The offline engine replays a list of committed facts and prints the one thing the host must do next. It never calls a model, runs a tool or touches a file.
+
+- `agents/reducer/engine.blood`: the pure reducer. `Engine.new(max)`, `e.apply(fact)`, `e.next()`.
 - `wire.blood`: JSON in and out.
 - `main.blood`: the stdin/stdout program.
 
-## Build and test
+### Build and test the host program
 
 Needs Blood 0.0.25. Run from this directory:
 

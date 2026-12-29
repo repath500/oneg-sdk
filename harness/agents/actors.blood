@@ -1,0 +1,157 @@
+namespace harness.agents
+
+@derive(Eq)
+pub enum Signal { Start { input: str }, Steer { text: str }, Status, Cancel, Stop }
+
+/// The caller owns the channels. Each actor owns its mutable run state.
+@derive(Copy)
+pub struct Supervisor {
+    pub concurrency: u64 = 4
+    pub restarts: u64 = 1
+}
+
+pub struct Job { pub id: str, pub input: str }
+
+fn dispatch_signal(id: str, signal: Signal, reports: std.sync.Channel<RunInfo>) needs { Control } fails { StoreError } {
+    match signal {
+        .Steer { text } => { let _ = Control.send(id, .Steer { text: text.clone() })? },
+        .Cancel | .Stop => { let _ = Control.send(id, .Stop)? },
+        .Status => {
+            for row in Control.list()? {
+                if row.id == id { let _ = reports.try_send(row.clone()) }
+            }
+        },
+        .Start { .. } => fail .Busy,
+    }
+}
+
+fn monitor(token: std.tasks.CancelToken, alarm: std.sync.Channel<u64>, lease: Lease, inbox: std.sync.Channel<Signal>, reports: std.sync.Channel<RunInfo>, done: std.sync.Channel<bool>)
+    -> bool needs { Control, std.tasks.Tasks } {
+    let ticks: u64 = 0
+    let retry: Option<Signal> = .None
+    let renewed = Control.monotonic_ns()
+    loop {
+        if done.recv_timeout(350000000) is .Ok(_) { return false }
+        if token.is_cancelled() { return true }
+        for _n in 0..32u64 {
+            let signal = if retry is .Some(saved) { saved.clone() } else {
+                let .Ok(msg) = inbox.try_recv() else { break }
+                msg
+            }
+            retry = .None
+            if signal is .Start { .. } { continue }
+            if (try dispatch_signal(lease.id, signal, reports)) is .Err(err) {
+                if err == .Stale { return true }
+                if transient(err) { retry = .Some(signal.clone()); break }
+            }
+        }
+        match try Control.pending(lease) {
+            .Ok(commands) => {
+                for e in commands {
+                    if (try std.json.decode<Command>(e.data)) is .Ok(.Stop) { return true }
+                }
+            },
+            .Err(.Stale) => return true,
+            .Err(.Closed) => return false,
+            .Err(_) => ticks = 15,
+        }
+        ticks += 1
+        let elapsed = Control.monotonic_ns() - renewed
+        if ticks >= 15 || elapsed > 5000000000 {
+            let started = Control.monotonic_ns()
+            match try Control.renew(lease, LEASE_MS) {
+                .Ok(_) => {
+                    ticks = 0
+                    renewed = started
+                    let _ = alarm.try_send(started + WATCH_NS)
+                },
+                .Err(.Stale) => return true,
+                .Err(.Closed) => return false,
+                .Err(_) => { if elapsed >= 25000000000 || ticks >= 70 { return true } },
+            }
+        }
+    }
+}
+
+// An independent timer performs no store calls. Each alarm is anchored
+// BEFORE the successful renewal, never after it. 30 s lease - 20 s alarm
+// leaves 10 s for cooperative cancellation even if polling never returns.
+// No new model or handler is dispatched from an already cancelled scope.
+const WATCH_NS: u64 = 20000000000
+
+fn watchdog(token: std.tasks.CancelToken, alarm: std.sync.Channel<u64>, first: u64)
+    needs { Control, std.tasks.Tasks } {
+    let until = first
+    loop {
+        let t = Control.monotonic_ns()
+        if t >= until { token.cancel(); return }
+        match alarm.recv_timeout(until - t) {
+            .Ok(0) => return,
+            .Ok(next) => until = next,
+            .Err(_) => { token.cancel(); return },
+        }
+    }
+}
+
+fn watch(r: Runner, lease: Lease, input: str, deltas: std.sync.Channel<str>,
+         inbox: std.sync.Channel<Signal>, reports: std.sync.Channel<RunInfo>) -> Outcome
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    let first = Control.monotonic_ns() + WATCH_NS
+    if (try Control.renew(lease, LEASE_MS)) is .Err(err) { return failure(lease.id, store_error(err)) }
+    if Control.monotonic_ns() >= first { return failure(lease.id, .Store { error: "renewal timed out" }) }
+    let alarm = std.sync.Channel.new<u64>(0)
+    defer std.sync.Channel.release(move alarm)
+    let done = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move done)
+    scope {
+        let token = std.tasks.scope_token()
+        let task = fork {
+            let out = run_owned(r, lease, input, deltas)
+            let _ = done.try_send(true)
+            let _ = alarm.try_send(0)
+            move out
+        }
+        let observer = fork {
+            if monitor(token, alarm, lease, inbox, reports, done) { token.cancel() }
+        }
+        watchdog(token, alarm, first)
+        std.tasks.Task.join_ok(move observer)
+        std.tasks.Task.join_ok(move task)
+    }
+}
+
+pub fn Runner.resume(r: Runner, lease: Lease, input: str, deltas: std.sync.Channel<str>) -> Outcome
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    let inbox = std.sync.Channel.new<Signal>(0)
+    defer std.sync.Channel.release(move inbox)
+    let reports = std.sync.Channel.new<RunInfo>(1)
+    defer std.sync.Channel.release(move reports)
+    watch(r, lease, input, deltas, inbox, reports)
+}
+
+pub fn Supervisor.actor(supervisor: Supervisor, r: Runner, id: str, inbox: std.sync.Channel<Signal>,
+                        reports: std.sync.Channel<RunInfo>, deltas: std.sync.Channel<str>) -> Outcome
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    if r.agents.len() == 0 || supervisor.concurrency == 0 { return failure(id, .InvalidConfiguration) }
+    let .Ok(.Start { input }) = try inbox.recv() else { return failure(id, .Cancelled) }
+    let .Ok(lease) = try Control.acquire(id, r.agents[0].name, LEASE_MS) else { return failure(id, .Store { error: "acquire" }) }
+    watch(r, lease, input, deltas, inbox, reports)
+}
+
+pub fn Supervisor.run(supervisor: Supervisor, r: Runner, jobs: [Job]) -> Vec<Outcome>
+    needs { Control, Model, Sandbox, Toolbox, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        std.tasks.for_n_bounded(jobs.len(), std.num.max(1, supervisor.concurrency)) { i =>
+            let id = jobs[i].id.clone()
+            let attempt: u64 = 0
+            loop {
+                if token.is_cancelled() { break failure(id, .Cancelled) }
+                if supervisor.concurrency == 0 { break failure(id, .InvalidConfiguration) }
+                let out = r.run(id, jobs[i].input)
+                if !(out.reason is .Store { .. }) || attempt >= supervisor.restarts { break move out }
+                attempt += 1
+            }
+        }
+    }
+}

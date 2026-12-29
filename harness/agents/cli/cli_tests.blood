@@ -1,0 +1,536 @@
+/// Tests for the `agentred` CLI: argument parsing, config validation, exact
+/// decimal USD parsing, terminal control stripping, opaque redaction, safe log
+/// summaries (`apply_patch` / `search`), `ps`/`stop` Ambiguous/Interrupted
+/// guidance, `doctor` diagnostics, and `Control` + `Runner` integration.
+namespace harness.agents.cli
+
+test "exact decimal USD parsing avoids floats and rejects invalid budgets" {
+    assert parse_usd_micros("0")? == 0u64
+    assert parse_usd_micros("5")? == 5000000u64
+    assert parse_usd_micros("$0.05")? == 50000u64
+    assert parse_usd_micros("0.000001")? == 1u64
+    assert parse_usd_micros("12.345678")? == 12345678u64
+    assert parse_usd_micros(".25")? == 250000u64
+    assert format_usd_micros(50000u64) == "$0.050000"
+    assert format_usd_micros(12345678u64) == "$12.345678"
+
+    assert (try parse_usd_micros("")) is .Err(_)
+    assert (try parse_usd_micros("-1.00")) is .Err(_)
+    assert (try parse_usd_micros("0.1234567")) is .Err(_)
+    assert (try parse_usd_micros("1.2.3")) is .Err(_)
+    assert (try parse_usd_micros("abc")) is .Err(_)
+    assert (try parse_usd_micros("99999999999999999")) is .Err(_)
+}
+
+test "terminal control stripping removes CSI, OSC, C0, and C1 sequences" {
+    let dirty = "\x1b[31mred\x1b[0m \x1b]0;evil-title\x07ok\x01\x7f\nclean"
+    let single = strip_terminal_controls(dirty, false)
+    assert single == "red ok clean"
+    assert !single.contains("\x1b")
+    assert !single.contains("\x07")
+    let multi = strip_terminal_controls(dirty, true)
+    assert multi == "red ok\nclean"
+}
+
+test "logs hide heartbeats, show tool name and path without edit contents, and never print opaque even with --raw" {
+    let hb = harness.agents.Event { cursor: 1u64, kind: .Heartbeat, at_ms: 100u64, agent: "coder" }
+    assert format_log_event(hb, LogFormatOptions { raw: false, as_json: false }) is .None
+    assert format_log_event(hb, LogFormatOptions { raw: true, as_json: false }) is .Some(_)
+
+    let patch_calls = "[{\"id\":\"c1\",\"name\":\"apply_patch\",\"args\":\"{\\\"path\\\":\\\"src/app.ts\\\",\\\"edits\\\":[{\\\"before\\\":\\\"SECRET_OLD\\\",\\\"after\\\":\\\"SECRET_NEW\\\"}]}\"},{\"id\":\"c2\",\"name\":\"search\",\"args\":\"{\\\"query\\\":\\\"SECRET_QUERY\\\"}\"}]"
+    let tool_ev = harness.agents.Event {
+        cursor: 2u64,
+        kind: .ToolIntent,
+        at_ms: 200u64,
+        agent: "\x1b[31mcoder\x1b[0m",
+        data: patch_calls,
+    }
+    let .Some(summary_line) = format_log_event(tool_ev, LogFormatOptions {}) else { assert false; return }
+    assert summary_line.contains("agent=coder")
+    assert !summary_line.contains("\x1b")
+    assert summary_line.contains("apply_patch(path=src/app.ts)")
+    assert summary_line.contains("search")
+    assert !summary_line.contains("SECRET_OLD")
+    assert !summary_line.contains("SECRET_NEW")
+    assert !summary_line.contains("SECRET_QUERY")
+
+    let reply_data = "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"text\":\"done\",\"finish\":\"Stop\",\"usage\":{\"input\":10,\"output\":5,\"cached_input\":2},\"opaque\":{\"provider\":\"anthropic\",\"data\":\"TOP_SECRET_SIGNATURE\"}}"
+    let reply_ev = harness.agents.Event {
+        cursor: 3u64,
+        kind: .ModelReply,
+        at_ms: 300u64,
+        agent: "coder",
+        data: reply_data,
+    }
+    let .Some(short_reply) = format_log_event(reply_ev, LogFormatOptions {}) else { assert false; return }
+    assert short_reply.contains("provider=anthropic")
+    assert short_reply.contains("tokens=10in/5out")
+    assert !short_reply.contains("TOP_SECRET_SIGNATURE")
+
+    // Even under --raw (text and JSON), opaque provider data is NEVER printed.
+    let .Some(raw_reply) = format_log_event(reply_ev, LogFormatOptions { raw: true, as_json: false }) else { assert false; return }
+    assert !raw_reply.contains("TOP_SECRET_SIGNATURE")
+    assert !raw_reply.contains("\"opaque\"")
+    let .Some(raw_json) = format_log_event(reply_ev, LogFormatOptions { raw: true, as_json: true }) else { assert false; return }
+    assert !raw_json.contains("TOP_SECRET_SIGNATURE")
+    assert !raw_json.contains("opaque")
+}
+
+test "config file validation accepts valid config and rejects bad fields clearly" {
+    let good = "{\"default_agent\":\"coder\",\"strategy\":\"cheapest\",\"budget_usd\":\"0.25\",\"max_turns\":8,\"sandbox\":{\"kind\":\"docker\",\"image\":\"node:22-alpine\"},\"providers\":[{\"vendor\":\"openai-direct\",\"model\":\"gpt-4o-mini\",\"input_micros_per_m\":150000,\"output_micros_per_m\":600000},{\"vendor\":\"ollama\",\"model\":\"llama3.2\"}],\"agents\":[{\"name\":\"coder\",\"model\":\"gpt-4o-mini\",\"tools\":[\"read\",\"list\",\"write_file\",\"apply_patch\",\"search\",\"exec\"]}]}"
+    let cfg = parse_config_json(good)?
+    assert cfg.providers.len() == 2u64
+    assert cfg.agents.len() == 1u64
+    let tools = parse_tool_names(cfg.agents[0u64].tools)?
+    assert tools.len() == 6u64
+    assert tools[3u64] == .Edit
+    assert tools[4u64] == .Search
+
+    // Unknown field rejected
+    assert (try parse_config_json("{\"bogus\":true}")) is .Err(_)
+    // Unknown vendor rejected
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"not-a-vendor\"}]}")) is .Err(_)
+    // OpenRouter without upstream rejected
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"openrouter\"}]}")) is .Err(_)
+    // Partial price card rejected
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"ollama\",\"input_micros_per_m\":100}]}")) is .Err(_)
+    // Invalid strategy rejected
+    assert (try parse_config_json("{\"strategy\":\"random\"}")) is .Err(_)
+    // Writable local sandbox without explicit allow_unisolated rejected
+    assert (try parse_config_json("{\"sandbox\":{\"kind\":\"local\",\"dir\":\"/tmp\",\"read_only\":false,\"allow_unisolated\":false}}")) is .Err(_)
+    // Non-loopback plaintext HTTP base_url rejected
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"openai-compatible\",\"base_url\":\"http://evil.example.com/v1\"}]}")) is .Err(_)
+    // Duplicate agent rejected
+    assert (try parse_config_json("{\"agents\":[{\"name\":\"a\"},{\"name\":\"a\"}]}")) is .Err(_)
+    // Unknown default_agent rejected
+    assert (try parse_config_json("{\"default_agent\":\"ghost\",\"agents\":[{\"name\":\"a\"}]}")) is .Err(_)
+}
+
+test "CLI argument parser handles repeatable --provider, flags, and subcommands" {
+    let cmd = parse_cli_args([
+        "run",
+        "--provider", "groq/llama-3.3-70b-versatile",
+        "--provider=openai-direct/gpt-4o-mini",
+        "--model", "custom-m",
+        "--sandbox", "docker",
+        "--budget", "0.10",
+        "--max-turns", "6",
+        "--strategy", "cheapest",
+        "--id", "run-42",
+        "--json",
+        "Fix the bug",
+    ])?
+    let .Run { args } = cmd else { assert false; return }
+    assert args.task == "Fix the bug"
+    assert args.providers.len() == 2u64
+    assert args.model == .Some("custom-m")
+    assert args.sandbox == .Some("docker")
+    assert args.budget == .Some("0.10")
+    assert args.max_turns == .Some(6u64)
+    assert args.strategy == .Some("cheapest")
+    assert args.run_id == .Some("run-42")
+    assert args.json
+
+    let p0 = parse_provider_flag("openai-direct/gpt-4o-mini@http://127.0.0.1:9999/v1")?
+    assert p0.vendor == "openai-direct"
+    assert p0.model == "gpt-4o-mini"
+    assert p0.base_url == .Some("http://127.0.0.1:9999/v1")
+
+    assert (try parse_cli_args(["run"])) is .Err(_)
+    assert (try parse_cli_args(["run", "--max-turns", "nope", "hi"])) is .Err(_)
+    assert (try parse_cli_args(["logs"])) is .Err(_)
+    assert (try parse_cli_args(["steer", "run-1"])) is .Err(_)
+    assert (try parse_cli_args(["unknown-cmd"])) is .Err(_)
+}
+
+test "ps and stop explain Interrupted, Cancelled (up-to cost), and Ambiguous statuses in plain words" {
+    let runs: Vec<harness.agents.RunInfo> = [
+        harness.agents.RunInfo { id: "r-int", agent: "coder", status: .Interrupted, turns: 2u64 },
+        harness.agents.RunInfo { id: "r-can", agent: "coder", status: .Cancelled, turns: 1u64, cost_micros: 1000u64 },
+        harness.agents.RunInfo { id: "r-amb", agent: "coder", status: .Ambiguous, turns: 1u64, cost_micros: 420u64 },
+        harness.agents.RunInfo { id: "r-ok", agent: "coder", status: .Completed, turns: 1u64, cost_micros: 100u64 },
+    ]
+    let text = format_ps_output(runs, false)
+    assert text.contains("r-int")
+    assert text.contains("agentred resume r-int")
+    assert text.contains("r-can")
+    assert text.contains("up to $0.001000")
+    assert text.contains("reservation")
+    assert text.contains("r-amb")
+    assert text.contains("AMBIGUOUS")
+    assert text.contains("side effect or paid call has an unknown result")
+
+    let json = format_ps_output(runs, true)
+    assert json.contains("r-amb")
+    assert json.contains("up to $0.001000")
+
+    let stop_msg = stop_queued_explanation()
+    assert stop_msg.contains("Cancelled")
+    assert stop_msg.contains("up to")
+    assert stop_msg.contains("Ambiguous")
+}
+
+test "CLI ps and logs format real Runner + Control.Live + Journal.Memory events" {
+    let agent = harness.agents.Agent { name: "coder", instructions: "Be concise.", model: "demo" }
+    let runner = harness.agents.Runner { agents: [move agent] }
+    let reply = harness.agents.ModelReply {
+        provider: "script",
+        model: "demo",
+        text: "All fixed.",
+        cost_micros: .Some(125u64),
+        usage: harness.agents.Usage { input: 20u64, output: 5u64, cached_input: 0u64 },
+        opaque: .Some(harness.agents.Opaque { provider: "script", data: "PRIVATE_OPAQUE_BLOB" }),
+    }
+    provide {
+        harness.agents.Journal.Memory,
+        harness.agents.Control.Live,
+        std.sys.Clock.Fixed,
+        harness.agents.Sandbox.Disabled,
+        harness.agents.Toolbox.None,
+        std.tasks.Tasks.Deterministic,
+        harness.agents.Model.Script([move reply]),
+    } {
+        let out = runner.run("cli-mem-1", "Say hi")
+        assert out.reason == .Final
+        let list = harness.agents.Control.list()?
+        let ps_out = format_ps_output(list, false)
+        assert ps_out.contains("cli-mem-1")
+        assert ps_out.contains("Completed")
+        assert ps_out.contains("$0.000125")
+
+        let events = harness.agents.Control.events("cli-mem-1", 0u64)?
+        assert events.len() >= 3u64
+        let saw_reply = false
+        for ev in events {
+            if format_log_event(ev, LogFormatOptions { raw: true, as_json: false }) is .Some(line) {
+                assert !line.contains("PRIVATE_OPAQUE_BLOB")
+                if ev.kind == .ModelReply { saw_reply = true }
+            }
+        }
+        assert saw_reply
+    }
+}
+
+test "doctor reports all 16 providers and 8 sandboxes without leaking secret values" {
+    provide { std.sys.Host } {
+        let report = collect_doctor_report(DoctorArgs { db: .Some("/tmp/agentred-doc-test.sqlite") })
+        assert report.providers.len() == 16u64
+        assert report.sandboxes.len() == 8u64
+        let text = format_doctor_text(report)
+        assert text.contains("openai-direct")
+        assert text.contains("anthropic")
+        assert text.contains("google")
+        assert text.contains("docker")
+        assert text.contains("boat")
+        assert text.contains("daytona")
+        assert text.contains("fly")
+        assert text.contains("NOT ISOLATED")
+        assert text.contains("e2b")
+        assert text.contains("vercel")
+        assert text.contains("modal")
+    }
+}
+
+layer MemSandbox(files: std.sync.Shared<std.sync.Mutex<Map<str, str>>>): harness.agents.Sandbox {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        std.sync.Shared.with_mutex(files) { m =>
+            match m.get_view(path) {
+                .Some(s) => s.to_owned(),
+                .None => fail .Failed { message: "missing" },
+            }
+        }
+    }
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        std.sync.Shared.with_mutex(files) { mut m =>
+            m.insert(path.clone(), text.clone())
+        }
+    }
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        std.sync.Shared.with_mutex(files) { m =>
+            let out: Vec<str> = []
+            for k in m.keys_view() { out.push(k.clone()) }
+            out.sort()
+            move out
+        }
+    }
+    fn exec(_cmd: str, _args: [str], _timeout_ms: u64, _max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        harness.agents.ExecResult { exit_code: 0i64, stdout: "", stderr: "" }
+    }
+    fn close() {}
+}
+
+test "workspace sync copies project skipping .git, .env*, .gitignore, returns diff, and only writes host on --apply" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-sync-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let root = dir.path()
+
+        // Create host project tree with normal files + secrets/VCS/ignored/binary files.
+        std.sys.Fs.create_dir("$root/src")?
+        std.sys.Fs.create_dir("$root/.git")?
+        std.sys.Fs.create_dir("$root/build")?
+        std.sys.Fs.write_atomic("$root/src/app.ts", std.bytes.of_str("const v = 1;\nexport default v;\n"))?
+        std.sys.Fs.write_atomic("$root/README.md", std.bytes.of_str("# Demo\n"))?
+        std.sys.Fs.write_atomic("$root/.gitignore", std.bytes.of_str("build/\n*.log\n"))?
+        std.sys.Fs.write_atomic("$root/.git/config", std.bytes.of_str("[core]\n"))?
+        std.sys.Fs.write_atomic("$root/.env", std.bytes.of_str("OPENAI_API_KEY=sk-secret\n"))?
+        std.sys.Fs.write_atomic("$root/.env.local", std.bytes.of_str("DB_PASS=secret\n"))?
+        std.sys.Fs.write_atomic("$root/build/out.js", std.bytes.of_str("console.log(1);\n"))?
+        std.sys.Fs.write_atomic("$root/debug.log", std.bytes.of_str("log line\n"))?
+        let bad_utf8: Vec<u8> = [0x00u8, 0xffu8, 0xfeu8]
+        std.sys.Fs.write_atomic("$root/binary.bin", bad_utf8)?
+
+        // 1. Run WITHOUT --apply: host files MUST stay untouched; diff reports exact changes.
+        let sb_files = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move sb_files)
+
+        let patch_call = harness.agents.ToolCall {
+            id: "t1",
+            name: "apply_patch",
+            args: "{\"path\":\"src/app.ts\",\"edits\":[{\"before\":\"const v = 1;\",\"after\":\"const v = 2;\"}]}",
+        }
+        let add_call = harness.agents.ToolCall {
+            id: "t2",
+            name: "write_file",
+            args: "{\"path\":\"notes.txt\",\"text\":\"added in sandbox\\n\"}",
+        }
+        let turn1 = harness.agents.ModelReply {
+            provider: "script",
+            model: "demo",
+            text: "",
+            calls: [move patch_call, move add_call],
+            finish: .Tools,
+        }
+        let turn2 = harness.agents.ModelReply {
+            provider: "script",
+            model: "demo",
+            text: "Updated app and added notes.",
+            finish: .Stop,
+        }
+        let agent = harness.agents.Agent {
+            name: "coder",
+            instructions: "Edit code.",
+            model: "demo",
+            tools: [.Read, .List, .Write, .Edit],
+        }
+        let runner = harness.agents.Runner { agents: [move agent] }
+
+        provide {
+            harness.agents.Journal.Memory,
+            harness.agents.Control.Live,
+            harness.agents.Toolbox.None,
+            std.tasks.Tasks.Deterministic,
+            MemSandbox(sb_files),
+            harness.agents.Model.Script([turn1.clone(), turn2.clone()]),
+        } {
+            let res = run_isolated_with_workspace_sync(runner.clone(), "sync-no-apply", "bump v", false, root, false)?
+            assert res.outcome.reason == .Final
+            assert !res.applied
+            assert res.changed_files == 2u64
+            assert res.diff_text.contains("--- a/src/app.ts")
+            assert res.diff_text.contains("-const v = 1;")
+            assert res.diff_text.contains("+const v = 2;")
+            assert res.diff_text.contains("+++ b/notes.txt")
+
+            // Verify .git, .env*, ignored, and binary files NEVER entered the sandbox!
+            std.sync.Shared.with_mutex(sb_files) { m =>
+                assert m.contains("src/app.ts")
+                assert m.contains("README.md")
+                assert !m.contains(".git/config")
+                assert !m.contains(".env")
+                assert !m.contains(".env.local")
+                assert !m.contains("build/out.js")
+                assert !m.contains("debug.log")
+                assert !m.contains("binary.bin")
+            }
+        }
+
+        // Host files MUST be 100% untouched without --apply!
+        assert std.sys.Fs.read_text("$root/src/app.ts")? == "const v = 1;\nexport default v;\n"
+        assert (try std.sys.Fs.lstat("$root/notes.txt")) is .Err(_)
+
+        // 2. Run WITH --apply: changes ARE written back to host, while .env/.git stay intact.
+        let sb_files2 = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move sb_files2)
+        provide {
+            harness.agents.Journal.Memory,
+            harness.agents.Control.Live,
+            harness.agents.Toolbox.None,
+            std.tasks.Tasks.Deterministic,
+            MemSandbox(sb_files2),
+            harness.agents.Model.Script([move turn1, move turn2]),
+        } {
+            let res2 = run_isolated_with_workspace_sync(runner, "sync-with-apply", "bump v", false, root, true)?
+            assert res2.outcome.reason == .Final
+            assert res2.applied
+            assert res2.changed_files == 2u64
+        }
+
+        assert std.sys.Fs.read_text("$root/src/app.ts")? == "const v = 2;\nexport default v;\n"
+        assert std.sys.Fs.read_text("$root/notes.txt")? == "added in sandbox\n"
+        assert std.sys.Fs.read_text("$root/.env")? == "OPENAI_API_KEY=sk-secret\n"
+        assert std.sys.Fs.read_text("$root/.git/config")? == "[core]\n"
+    }
+}
+
+priv fn run_ok(cwd: str, program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    match try std.sys.run_bytes(cmd, 65536u64) {
+        .Ok(out) => out.status == (.Code { code: 0u8 }),
+        .Err(_) => false,
+    }
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+}
+
+test "apply writes nothing when any host file changed, already exists, or was removed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-conflict-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let root = dir.path()
+        put("$root/a.txt", "a1\n")?
+        put("$root/b.txt", "b1\n")?
+        put("$root/gone.txt", "g1\n")?
+        put("$root/.gitignore", "kept.log\n")?
+        put("$root/kept.log", "private\n")?
+        let snap = snapshot_host_workspace(root)?
+        let files = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move files)
+        provide { MemSandbox(files) } {
+            sync_snapshot_into_sandbox(snap)?
+            harness.agents.Sandbox.write("a.txt", "a2\n")?
+            harness.agents.Sandbox.write("b.txt", "b2\n")?
+            harness.agents.Sandbox.write("gone.txt", "g2\n")?
+            harness.agents.Sandbox.write("new/n.txt", "n\n")?
+            let diff = collect_sandbox_diff(snap)?
+            assert diff.changes.len() == 4u64
+
+            // The user edits one file and removes another while the agent works.
+            put("$root/b.txt", "mine\n")?
+            std.sys.Fs.remove("$root/gone.txt")?
+            let res = try apply_workspace_diff(root, diff)
+            assert res is .Err(.Runtime { message }) && message.contains("b.txt") && message.contains("gone.txt") && !message.contains("a.txt")
+            assert std.sys.Fs.read_text("$root/a.txt")? == "a1\n"
+            assert std.sys.Fs.read_text("$root/b.txt")? == "mine\n"
+            assert !std.sys.Fs.exists("$root/new")?
+
+            // A new file never replaces a host file that was left out of the sandbox.
+            let clash = WorkspaceDiff { changes: [.Added { path: "kept.log", content: "x" }], unified_diff: "", notes: [] }
+            assert (try apply_workspace_diff(root, clash)) is .Err(.Runtime { .. })
+            assert std.sys.Fs.read_text("$root/kept.log")? == "private\n"
+        }
+    }
+}
+
+test "git decides what is ignored, credential files stay out, and new ignored files are left out of the diff" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-git-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let root = dir.path()
+        assert run_ok(root, "git", ["init", "-q"])
+        std.sys.Fs.create_dir("$root/pkg")?
+        put("$root/.gitignore", "*.log\n!keep.log\n")?
+        put("$root/pkg/.gitignore", "secret.txt\nout/\n")?
+        put("$root/pkg/secret.txt", "s\n")?
+        put("$root/pkg/main.txt", "m\n")?
+        put("$root/keep.log", "k\n")?
+        put("$root/drop.log", "d\n")?
+        put("$root/.netrc", "password x\n")?
+        put("$root/server.pem", "key\n")?
+        let snap = snapshot_host_workspace("$root/")?
+        assert snap.from_git
+        assert sorted_paths(snap) == [".gitignore", "keep.log", "pkg/.gitignore", "pkg/main.txt"]
+
+        let files = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move files)
+        provide { MemSandbox(files) } {
+            sync_snapshot_into_sandbox(snap)?
+            harness.agents.Sandbox.write("pkg/out/built.js", "b\n")?
+            harness.agents.Sandbox.write("pkg/new.txt", "n\n")?
+            let diff = collect_sandbox_diff(snap)?
+            assert diff.changes == [.Added { path: "pkg/new.txt", content: "n\n" }]
+            assert diff.notes.len() == 1u64
+        }
+    }
+}
+
+test "the printed patch is accepted by git apply and matches --apply, which keeps the executable bit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-patch-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let top = dir.path()
+        let before: Vec<(str, str)> = [
+            ("mid.txt", "1\n2\n3\n4\n5\n6\n7\n8\n9\n"), ("tabs.mk", "all:\n\techo hi\n"), ("crlf.txt", "a\r\nb\r\n"),
+            ("addnl.txt", "x\ny"), ("dropnl.txt", "x\ny\n"), ("nonl.txt", "p\nq"), ("fill.txt", ""),
+            ("empty.txt", "z\n"), ("del.txt", "bye\n"), ("grow.txt", "one\n"), ("run.sh", "#!/bin/sh\necho 1\n"),
+        ]
+        let after: Vec<(str, str)> = [
+            ("mid.txt", "1\n2\n3\n4\nfive\n6\n7\n8\n9\n"), ("tabs.mk", "all:\n\techo bye\n"), ("crlf.txt", "a\r\nc\r\n"),
+            ("addnl.txt", "x\ny\n"), ("dropnl.txt", "x\ny"), ("nonl.txt", "P\nq"), ("fill.txt", "now\nfull\n"),
+            ("empty.txt", ""), ("grow.txt", "one\ntwo"), ("run.sh", "#!/bin/sh\necho 2\n"),
+            ("new dir/new.txt", "fresh"), ("blank.txt", ""),
+        ]
+        for side in ["applied", "patched"] {
+            std.sys.Fs.create_dir("$top/$side")?
+            for (path, text) in before { put("$top/$side/$path", text)? }
+            assert run_ok("$top/$side", "chmod", ["755", "run.sh"])
+        }
+        let snap = snapshot_host_workspace("$top/applied")?
+        let files = std.sync.Shared.new_mutex(Map.new<str, str>())
+        defer std.sync.Shared.release_mutex(move files)
+        std.sync.Shared.with_mutex(files) { mut m =>
+            for (path, text) in after { m.insert(path.clone(), text.clone()) }
+        }
+        provide { MemSandbox(files) } {
+            let diff = collect_sandbox_diff(snap)?
+            assert diff.changes.len() == 13u64
+            put("$top/change.patch", diff.unified_diff)?
+            assert run_ok("$top/patched", "git", ["apply", "$top/change.patch"])
+            apply_workspace_diff("$top/applied", diff)?
+        }
+        for (path, text) in after {
+            assert std.sys.Fs.read_text("$top/applied/$path")? == text
+        }
+        // Same names, bytes and permissions either way.
+        assert run_ok(top, "diff", ["-r", "applied", "patched"])
+        assert run_ok(top, "test", ["-x", "applied/run.sh"])
+        assert !std.sys.Fs.exists("$top/applied/del.txt")?
+    }
+}
+
+test "upload archives unpack with the system tar, including long paths and scripts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-tar-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let root = dir.path()
+        let long = "${std.text.repeat("d", 90u64)}/${std.text.repeat("f", 60u64)}.txt"
+        let buf = std.bytes.Bytes.with_capacity(4096u64)
+        assert push_tar_entry(mut buf, "bin/run.sh", "#!/bin/sh\nexit 0\n", FileMeta { executable: true, mtime_secs: 1700000000u64 })
+        assert push_tar_entry(mut buf, long, std.text.repeat("é", 700u64), FileMeta {})
+        assert push_tar_entry(mut buf, "empty", "", FileMeta {})
+        assert !push_tar_entry(mut buf, std.text.repeat("x", 140u64), "", FileMeta {})
+        push_padded(mut buf, "", 1024u64)
+        std.sys.Fs.write_atomic("$root/a.tar", buf.view_of())?
+        assert run_ok(root, "tar", ["-xf", "a.tar"])
+        assert run_ok(root, "$root/bin/run.sh", [])
+        assert std.sys.Fs.read_text("$root/$long")? == std.text.repeat("é", 700u64)
+        assert std.sys.Fs.read_text("$root/empty")? == ""
+    }
+}
+
+test "continuing a run whose isolated sandbox is gone is refused, but only after it used tools" {
+    provide {
+        harness.agents.Journal.Memory, harness.agents.Control.Live, std.sys.Clock.Fixed,
+    } {
+        refuse_lost_sandbox("fresh", .Docker)?
+        let lease = harness.agents.Control.acquire("r1", "coder", 60000u64)?
+        refuse_lost_sandbox("r1", .Docker)?
+        harness.agents.Control.commit(lease, harness.agents.Event { kind: .ToolIntent, data: "{}" })?
+        assert (try refuse_lost_sandbox("r1", .Docker)) is .Err(.Config { .. })
+        refuse_lost_sandbox("r1", .LocalUnisolated)?
+    }
+}

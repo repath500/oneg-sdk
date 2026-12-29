@@ -96,7 +96,7 @@ function validateGuest({ cpuKind = "shared", cpus = 1, memoryMB }) {
  *
  * Every run gets its own Firecracker machine with no services, no restarts and
  * `auto_destroy`. Its main process is a bounded `sleep`, so an abandoned machine
- * destroys itself. Before the first create, the driver installs a network policy
+ * destroys itself. Before each create, the driver installs a network policy
  * on the app that covers its own machines; `enforceNetworkPolicy: false` skips
  * that and leaves outbound networking open.
  *
@@ -162,11 +162,9 @@ export function createFlySandboxDriver(options) {
   const appUrl = `${baseUrl}/apps/${appName}`;
   const machineUrl = (id) => `${appUrl}/machines/${encodeURIComponent(id)}`;
 
-  let policyReady = false;
-
   /** Upserts the policy, so that a weakened one from elsewhere is reset. */
   async function ensureNetworkPolicy(signal) {
-    if (policyReady || !enforceNetworkPolicy) return;
+    if (!enforceNetworkPolicy) return;
     try {
       const listed = (await request("GET", `${appUrl}/network_policies/`, { signal })) ?? [];
       const policies = Array.isArray(listed) ? listed : listed.network_policies ?? listed.policies;
@@ -181,7 +179,6 @@ export function createFlySandboxDriver(options) {
           rules: POLICY_RULES,
         },
       });
-      policyReady = true;
     } catch (err) {
       if (err?.code === "ABORTED" || err?.code === "TIMEOUT" || extractStatusCode(err) === 401) throw err;
       throw policyError(

@@ -82,40 +82,18 @@ function sanitizeErrorCode(code) {
   return 'tool_error'
 }
 
-/**
- * Builds an external tool registry from custom tools, optional GitHub access,
- * and zero or more MCP servers. If connecting a later MCP server fails (or a
- * tool name collides), all previously connected servers are closed before
- * rejecting.
- */
-export async function createExternalToolRegistry(options = {}) {
-  if (!isPlainObject(options)) {
-    throw new TypeError('options must be a plain object')
-  }
-  const {
-    custom = [],
-    github,
-    mcpServers = [],
-    maxResultBytes: rawMaxResultBytes,
-  } = options
-
-  const maxResultBytes = validatePositiveInt(rawMaxResultBytes, 'maxResultBytes', {
+function validateMaxResultBytes(rawMaxResultBytes) {
+  return validatePositiveInt(rawMaxResultBytes, 'maxResultBytes', {
     min: 128,
     max: 4 * 1024 * 1024,
     fallback: DEFAULT_MAX_RESULT_BYTES,
   })
+}
 
-  if (!Array.isArray(custom)) {
-    throw new TypeError('custom must be an array of tool definitions')
-  }
-  if (!Array.isArray(mcpServers)) {
-    throw new TypeError('mcpServers must be an array of MCP server configs')
-  }
-
+function createRegistryCore(maxResultBytes) {
   const secrets = []
   const entries = new Map()
   const definitions = []
-  const clients = []
 
   function register({ name, description, parameters, execute }) {
     if (RESERVED_BUILTIN_TOOLS.has(name)) {
@@ -140,6 +118,177 @@ export async function createExternalToolRegistry(options = {}) {
       },
     }))
   }
+
+  function build(clients = []) {
+    const frozenDefinitions = Object.freeze(definitions)
+    const readOnlyNames = createReadOnlySet(entries.keys())
+    let closed = false
+    let closePromise = null
+
+    return {
+      definitions: frozenDefinitions,
+      names: readOnlyNames,
+      has(name) {
+        return entries.has(name)
+      },
+      async execute(name, args = {}, ctx = {}) {
+        if (closed) {
+          return { error: 'REGISTRY_CLOSED', message: 'External tool registry is closed' }
+        }
+        if (typeof name !== 'string' || !entries.has(name)) {
+          return {
+            error: 'UNKNOWN_TOOL',
+            message: `Unknown external tool '${truncateUtf8(String(name ?? ''), 64)}'`,
+          }
+        }
+        if (args !== undefined && args !== null && !isPlainObject(args)) {
+          return {
+            error: 'INVALID_ARGUMENT',
+            message: 'Tool arguments must be a plain object',
+          }
+        }
+
+        const executeFn = entries.get(name)
+        try {
+          const raw = await executeFn(args ?? {}, { ...ctx, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs })
+          const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw === undefined ? null : raw)
+          return boundJsonResult(redactSecrets(serialized, secrets), maxResultBytes)
+        } catch (err) {
+          const code = err instanceof ToolError ? sanitizeErrorCode(err.code) : 'tool_error'
+          const rawMessage = err instanceof Error ? err.message : String(err ?? 'Tool execution failed')
+          const safeMessage = redactSecrets(
+            truncateUtf8(rawMessage || 'Tool execution failed', MAX_ERROR_MESSAGE_BYTES),
+            secrets
+          )
+          return { error: code, message: safeMessage }
+        }
+      },
+      close() {
+        if (closePromise) return closePromise
+        closed = true
+        closePromise = Promise.allSettled(clients.map((client) => client.close())).then(() => {})
+        return closePromise
+      },
+    }
+  }
+
+  return { secrets, register, build }
+}
+
+/**
+ * Builds a synchronous external tool registry from custom tools only. Useful
+ * for host modules that register a tool while constructing a route.
+ */
+export function createCustomToolRegistry(custom = [], options = {}) {
+  if (!isPlainObject(options)) {
+    throw new TypeError('options must be a plain object')
+  }
+  const { maxResultBytes: rawMaxResultBytes } = options
+  const maxResultBytes = validateMaxResultBytes(rawMaxResultBytes)
+  if (!Array.isArray(custom)) {
+    throw new TypeError('custom must be an array of tool definitions')
+  }
+  const core = createRegistryCore(maxResultBytes)
+  for (const rawTool of custom) {
+    core.register(validateCustomTool(rawTool))
+  }
+  return core.build([])
+}
+
+/**
+ * Combines registries into one. Tool names must be unique across them. The
+ * combined registry's close() closes every part once.
+ */
+export function combineToolRegistries(...registries) {
+  const active = registries.filter((registry) => registry !== undefined && registry !== null)
+  if (active.length === 0) return null
+  if (active.length === 1) return active[0]
+  for (const registry of active) {
+    if (
+      typeof registry.has !== 'function' ||
+      typeof registry.execute !== 'function' ||
+      !Array.isArray(registry.definitions) ||
+      !(registry.names instanceof Set)
+    ) {
+      throw new TypeError('Expected tool registries')
+    }
+  }
+
+  const byName = new Map()
+  const definitions = []
+  for (const registry of active) {
+    for (const name of registry.names) {
+      if (byName.has(name)) {
+        throw new ToolError('DUPLICATE_TOOL_NAME', `Duplicate external tool name '${name}'`)
+      }
+      byName.set(name, registry)
+    }
+    definitions.push(...registry.definitions)
+  }
+
+  const frozenDefinitions = Object.freeze(definitions)
+  const readOnlyNames = createReadOnlySet(byName.keys())
+  let closePromise = null
+
+  return {
+    definitions: frozenDefinitions,
+    names: readOnlyNames,
+    has(name) {
+      return byName.has(name)
+    },
+    async execute(name, args = {}, ctx = {}) {
+      const registry = byName.get(name)
+      if (!registry) {
+        return {
+          error: 'UNKNOWN_TOOL',
+          message: `Unknown external tool '${truncateUtf8(String(name ?? ''), 64)}'`,
+        }
+      }
+      return registry.execute(name, args, ctx)
+    },
+    close() {
+      if (closePromise) return closePromise
+      closePromise = Promise.allSettled(active.map((registry) => {
+        try {
+          return Promise.resolve(registry.close?.())
+        } catch (err) {
+          return Promise.reject(err)
+        }
+      })).then(() => {})
+      return closePromise
+    },
+  }
+}
+
+/**
+ * Builds an external tool registry from custom tools, optional GitHub access,
+ * and zero or more MCP servers. If connecting a later MCP server fails (or a
+ * tool name collides), all previously connected servers are closed before
+ * rejecting.
+ */
+export async function createExternalToolRegistry(options = {}) {
+  if (!isPlainObject(options)) {
+    throw new TypeError('options must be a plain object')
+  }
+  const {
+    custom = [],
+    github,
+    mcpServers = [],
+    maxResultBytes: rawMaxResultBytes,
+  } = options
+
+  const maxResultBytes = validateMaxResultBytes(rawMaxResultBytes)
+
+  if (!Array.isArray(custom)) {
+    throw new TypeError('custom must be an array of tool definitions')
+  }
+  if (!Array.isArray(mcpServers)) {
+    throw new TypeError('mcpServers must be an array of MCP server configs')
+  }
+
+  const core = createRegistryCore(maxResultBytes)
+  const { secrets, register } = core
+  const clients = []
 
   // 1. Validate and register custom tools first (fail fast before spawning MCP servers).
   for (const rawTool of custom) {
@@ -216,54 +365,5 @@ export async function createExternalToolRegistry(options = {}) {
     throw err
   }
 
-  const frozenDefinitions = Object.freeze(definitions)
-  const readOnlyNames = createReadOnlySet(entries.keys())
-  let closed = false
-  let closePromise = null
-
-  return {
-    definitions: frozenDefinitions,
-    names: readOnlyNames,
-    has(name) {
-      return entries.has(name)
-    },
-    async execute(name, args = {}, ctx = {}) {
-      if (closed) {
-        return { error: 'REGISTRY_CLOSED', message: 'External tool registry is closed' }
-      }
-      if (typeof name !== 'string' || !entries.has(name)) {
-        return {
-          error: 'UNKNOWN_TOOL',
-          message: `Unknown external tool '${truncateUtf8(String(name ?? ''), 64)}'`,
-        }
-      }
-      if (args !== undefined && args !== null && !isPlainObject(args)) {
-        return {
-          error: 'INVALID_ARGUMENT',
-          message: 'Tool arguments must be a plain object',
-        }
-      }
-
-      const executeFn = entries.get(name)
-      try {
-        const raw = await executeFn(args ?? {}, { ...ctx, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs })
-        const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw === undefined ? null : raw)
-        return boundJsonResult(redactSecrets(serialized, secrets), maxResultBytes)
-      } catch (err) {
-        const code = err instanceof ToolError ? sanitizeErrorCode(err.code) : 'tool_error'
-        const rawMessage = err instanceof Error ? err.message : String(err ?? 'Tool execution failed')
-        const safeMessage = redactSecrets(
-          truncateUtf8(rawMessage || 'Tool execution failed', MAX_ERROR_MESSAGE_BYTES),
-          secrets
-        )
-        return { error: code, message: safeMessage }
-      }
-    },
-    close() {
-      if (closePromise) return closePromise
-      closed = true
-      closePromise = Promise.allSettled(clients.map((client) => client.close())).then(() => {})
-      return closePromise
-    },
-  }
+  return core.build(clients)
 }

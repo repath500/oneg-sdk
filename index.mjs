@@ -49,6 +49,9 @@ export {
   critiqueCode,
   aider,
   goose,
+  hermes,
+  openclaw,
+  pi,
   amp,
   createCustomHarness
 } from './external/index.mjs'
@@ -57,6 +60,8 @@ export {
   createGitHubApi,
   createGitHubTools,
   createExternalToolRegistry,
+  createCustomToolRegistry,
+  combineToolRegistries,
   RESERVED_BUILTIN_TOOLS,
   MCP_PROTOCOL_VERSION,
   ToolError
@@ -71,3 +76,14 @@ export {
   resolveSandboxConfigFromEnv
 } from './agent/index.mjs'
 export { createMcpServerHandler, startMcpServer } from './agent/mcp-server.mjs'
+export {
+  SKILL_ROOTS,
+  SKILL_FILE,
+  SKILL_TOOL,
+  parseSkillFile,
+  createSkillCatalog,
+  buildSkills,
+  createSkillTool,
+  readSkillFiles,
+  splitSkillFiles
+} from './host/skills.mjs'

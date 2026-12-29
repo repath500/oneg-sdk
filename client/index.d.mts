@@ -12,6 +12,8 @@ export interface ClientOptions {
   baseUrl: string;
   /** Optional Bearer token sent in the `Authorization` header. */
   token?: string;
+  /** Allow sending `token` over plain `http:` to non-loopback hosts (default `false`). */
+  allowInsecureHttp?: boolean;
   /** Optional custom `fetch` implementation (defaults to `globalThis.fetch`). */
   fetch?: FetchLike;
   /** Optional static headers included on every request. */
@@ -223,6 +225,8 @@ export interface VerificationResult {
   status?: VerificationStatus;
   suite?: string;
   required?: boolean;
+  /** 'fresh': in a second sandbox the agent never touched. 'reuse': in the agent's own sandbox, which is weaker. */
+  mode?: "fresh" | "reuse";
   [key: string]: unknown;
 }
 

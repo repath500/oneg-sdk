@@ -1,7 +1,6 @@
-import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { createTelemetry } from './otel.mjs'
-import { createStore } from './store.mjs'
+import { createStore, openDatabase } from './store.mjs'
 import { emit, error, id, reply, summary, transport } from './transport.mjs'
 import { registerRoute, registerTemplate } from './workspace.mjs'
 import { bootDevGuest, dispatch, finish, prepare, replayEdits, reportTools, settle } from './worker.mjs'
@@ -34,6 +33,11 @@ function keepTurns(facts, { atFactIndex, atStep }) {
   const kept = ends.findLast(end => atStep !== undefined ? end.turns <= atStep : end.count <= (atFactIndex ?? Infinity))
   return { facts: facts.slice(0, kept?.count ?? 0), turns: kept?.turns ?? 0 }
 }
+// Routes made from templates stay in memory while a plan or a run may still need them.
+const MAX_TEMPLATE_ROUTES = 1000
+const MAX_TEMPLATE_BYTES = 256 * 1024 * 1024
+const PLAN_MS = 300_000
+
 const progress = run => run && ({ ...summary(run), generation: run.generation, pending: run.pending })
 
 // A trusted process registers complete routes and/or reusable policy templates.
@@ -58,10 +62,12 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
   }
   if (!['NORMAL', 'FULL'].includes(synchronous)) throw new TypeError("Expected synchronous 'NORMAL' or 'FULL'")
   const telemetry = createTelemetry(exporter)
+  // hash -> { bytes, until }, oldest first.
+  const fromTemplate = new Map()
   const active = new Map()
   const devGuests = new Map()
   const subscribers = new Map()
-  const db = new DatabaseSync(database)
+  const db = openDatabase(database)
   db.exec(`
     PRAGMA busy_timeout = 3000;
     PRAGMA journal_mode = WAL;
@@ -142,6 +148,29 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     }
     telemetry.record({ run, events, facts: telemetry.captureContent ? read(runId).facts : [] })
   }
+  // False when the host already holds as many routes as it may.
+  function remember(route) {
+    const now = Date.now()
+    const known = fromTemplate.get(route.hash)
+    fromTemplate.delete(route.hash)
+    const bytes = known?.bytes ?? Object.entries(route.source).reduce((sum, [file, text]) => sum + 2 * (file.length + text.length), 0)
+    const held = () => [...fromTemplate.values()].reduce((sum, entry) => sum + entry.bytes, bytes)
+    if (fromTemplate.size >= MAX_TEMPLATE_ROUTES || held() > MAX_TEMPLATE_BYTES) {
+      const inUse = new Set(store.openDigests())
+      for (const [hash, { until }] of fromTemplate) {
+        if (until > now || inUse.has(hash)) continue
+        fromTemplate.delete(hash)
+        byHash.delete(hash)
+      }
+      if (fromTemplate.size >= MAX_TEMPLATE_ROUTES || held() > MAX_TEMPLATE_BYTES) {
+        if (known) fromTemplate.set(route.hash, known)
+        return !!known
+      }
+    }
+    fromTemplate.set(route.hash, { bytes, until: now + PLAN_MS })
+    byHash.set(route.hash, route)
+    return true
+  }
   function resolveSpecRoute(spec) {
     const exact = catalog.find(entry => isDeepStrictEqual(entry.spec, spec))
     if (exact) return exact
@@ -150,10 +179,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
         if (tmpl.id !== spec.template) continue
         let materialized
         try { materialized = tmpl.materialize(spec) } catch { return null }
-        if (materialized) {
-          byHash.set(materialized.hash, materialized)
-          return materialized
-        }
+        if (materialized) return remember(materialized) ? materialized : null
       }
     }
     return null
@@ -173,7 +199,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     const route = resolveSpecRoute(spec)
     if (!route) return reject('ROUTE_NOT_REGISTERED')
     const planId = id('plan')
-    stmtInsertPlan.run(planId, route.hash, Date.now() + 300000)
+    stmtInsertPlan.run(planId, route.hash, Date.now() + PLAN_MS)
     return getPlan(planId)
   }
   function insert(route, planId, key, extra = {}, modelCalls = 0) {

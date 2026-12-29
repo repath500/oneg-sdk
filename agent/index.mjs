@@ -1,8 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import path from 'node:path'
 import { createClient } from '../client/index.mjs'
 import { launch } from '../host/launch.mjs'
 import { createProvider } from '../providers/index.mjs'
+import { validateSchema } from '../providers/json-schema.mjs'
 import { oneg, parseModelFor, parseModelString } from '../oneg.mjs'
+import { autoSandboxes, configuredSandboxes } from '../sandboxes/auto.mjs'
 import {
   DEFAULT_SANDBOX_TIER,
   SANDBOX_TIERS,
@@ -174,7 +179,7 @@ const HARNESS_CATALOG = Object.freeze([
   {
     id: 'critique-code',
     kind: 'external',
-    notes: 'CritiqueCode (@critiquedotsh/harness) author + controller-owned review & verified repair loop (requires shell: enabled)'
+    notes: 'CritiqueCode (@critiquedotsh/harness) author that plans, edits and must pass the workspace tests (requires shell: enabled and a test script)'
   },
   {
     id: 'aider',
@@ -192,6 +197,21 @@ const HARNESS_CATALOG = Object.freeze([
     notes: 'Amp CLI adapter (requires explicit shell: enabled and Amp-compatible relay)'
   },
   {
+    id: 'hermes',
+    kind: 'external',
+    notes: 'Hermes Agent by Nous Research (one-shot mode, host-side relay)'
+  },
+  {
+    id: 'openclaw',
+    kind: 'external',
+    notes: 'OpenClaw CLI (agent exec without its gateway, host-side relay)'
+  },
+  {
+    id: 'pi',
+    kind: 'external',
+    notes: 'Pi coding agent CLI (JSON mode, host-side relay)'
+  },
+  {
     id: 'custom',
     kind: 'external',
     notes: 'Bring any coding CLI via createCustomHarness({ id, buildInvocation, parseOutput })'
@@ -201,7 +221,7 @@ const HARNESS_CATALOG = Object.freeze([
 const SANDBOX_ENV_HINTS = Object.freeze({
   boat: {
     envVars: ['BOAT_API_KEY'],
-    isolation: 'MicroVM with confirmed delete. Requests a deny-all network policy, but outbound traffic was not blocked when tested on 28 December 2026',
+    isolation: 'MicroVM with confirmed delete. The driver returns a VM only once Boat reports the deny-all network policy as enforced',
     nativeSizes: ['small', 'default', 'large', 'xlarge']
   },
   vercel: {
@@ -286,15 +306,7 @@ export function detectEnvironment(env = process.env) {
       lmstudio: has('LMSTUDIO_BASE_URL'),
       'openai-compatible': has('OPENAI_COMPATIBLE_API_KEY') && has('OPENAI_BASE_URL')
     },
-    sandboxes: {
-      boat: has('BOAT_API_KEY'),
-      vercel: (has('VERCEL_TOKEN') || has('VERCEL_OIDC_TOKEN')) && has('VERCEL_PROJECT_ID'),
-      e2b: has('E2B_API_KEY'),
-      daytona: has('DAYTONA_API_KEY'),
-      fly: has('FLY_API_TOKEN') && has('FLY_APP_NAME'),
-      modal: has('MODAL_TOKEN_ID') && has('MODAL_TOKEN_SECRET') && has('MODAL_BASE_URL'),
-      docker: true
-    },
+    sandboxes: configuredSandboxes(env),
     integrations: {
       github: has('GITHUB_TOKEN') || has('GH_TOKEN'),
       remoteServer: !!settingFrom(env, 'URL')
@@ -416,11 +428,9 @@ export function resolveProviderConfigFromEnv(providerArg, env = process.env, def
 
 export function resolveSandboxConfigFromEnv(sandboxArg, env = process.env, defaults = {}, specInput = undefined) {
   if (typeof sandboxArg?.create === 'function') return sandboxArg
-  const detected = detectEnvironment(env).sandboxes
   let id = typeof sandboxArg === 'string' ? sandboxArg : sandboxArg?.id
   if (!id || id === 'auto') {
-    const order = defaults.sandboxOrder ?? ['boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker']
-    const available = order.filter(candidate => detected[candidate])
+    const available = autoSandboxes(env, defaults.sandboxOrder)
     if (available.length === 0) {
       throw new Error(
         'No sandbox provider configured. Set BOAT_API_KEY, E2B_API_KEY, VERCEL_TOKEN+VERCEL_PROJECT_ID, DAYTONA_API_KEY, FLY_API_TOKEN+FLY_APP_NAME, MODAL_TOKEN_ID+MODAL_TOKEN_SECRET+MODAL_BASE_URL, or ensure Docker is available.'
@@ -536,6 +546,25 @@ function summarizeRunResult(result, meta = {}) {
   }
 }
 
+const PROVIDER_IDS = ['auto', ...PROVIDER_CATALOG.map(({ id }) => id)]
+const SANDBOX_IDS = ['auto', 'boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker']
+const TIER_IDS = ['micro', 'small', 'medium', 'large', 'xlarge']
+
+// What a caller may ask of a sandbox. `ci` and `environment` are missing: on Boat they
+// decide whether outbound traffic is blocked, which is for the operator to say.
+const SANDBOX_SPEC_PROPERTIES = {
+  tier: { type: 'string', enum: TIER_IDS },
+  vcpus: { type: 'number', exclusiveMinimum: 0 },
+  memoryMB: { type: 'integer', minimum: 1 },
+  diskGB: { type: 'number', exclusiveMinimum: 0 },
+  timeoutMs: { type: 'integer', minimum: 1 },
+  region: { type: 'string' },
+  image: { type: 'string' },
+  template: { type: 'string' },
+  pidsLimit: { type: 'integer', minimum: 1 },
+  gpu: { type: 'boolean' }
+}
+
 export const AGENT_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'cloud_agent_capabilities',
@@ -557,7 +586,9 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         tier: { type: 'string', enum: ['micro', 'small', 'medium', 'large', 'xlarge'] },
         spec: {
           type: 'object',
-          description: 'Optional fine-grained spec ({ vcpus, memoryMB, diskGB, timeoutMs, region, image, template, ci, pidsLimit, gpu }).'
+          properties: SANDBOX_SPEC_PROPERTIES,
+          additionalProperties: false,
+          description: 'Optional fine-grained spec ({ vcpus, memoryMB, diskGB, timeoutMs, region, image, template, pidsLimit, gpu }).'
         },
         provider: {
           type: 'string',
@@ -586,19 +617,20 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         git: {
           type: 'object',
           properties: {
-            cwd: { type: 'string', description: 'Absolute path to a local git repository.' },
+            cwd: { type: 'string', description: 'Absolute path to a local git repository, inside a folder that the server may read (ONEG_GIT_ROOTS).' },
             commit: { type: 'string', description: 'Pinned git commit or ref (default HEAD).' },
             repoPath: { type: 'string', description: 'Alias for cwd.' },
             ref: { type: 'string', description: 'Alias for commit.' },
             paths: { type: 'array', items: { type: 'string' }, description: 'Optional subset of file paths.' },
             maxFiles: { type: 'integer', minimum: 1, maximum: 500 }
-          }
+          },
+          additionalProperties: false
         },
         github: {
           type: 'object',
           properties: {
-            allowedRepos: { type: 'array', items: { type: 'string' }, description: 'Repo allowlist such as ["owner/repo"] or ["owner/*"].' },
-            allowWrite: { type: 'boolean', description: 'Allow creating comments, branches, and pull requests (default false).' }
+            allowedRepos: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Which repositories the agent may read, such as ["owner/repo"] or ["owner/*"]. The server must allow each one (ONEG_REPOS).' },
+            allowWrite: { type: 'boolean', description: 'Allow creating comments, branches, and pull requests (default false). The server must allow it for each repository (ONEG_PR_REPOS).' }
           },
           required: ['allowedRepos'],
           additionalProperties: false
@@ -614,30 +646,12 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         },
         provider: {
           type: 'string',
-          enum: [
-            'auto',
-            'openrouter',
-            'openai-direct',
-            'openai-responses',
-            'anthropic',
-            'google',
-            'vercel-gateway',
-            'groq',
-            'together',
-            'deepseek',
-            'xai',
-            'fireworks',
-            'mistral',
-            'cerebras',
-            'ollama',
-            'lmstudio',
-            'openai-compatible'
-          ],
+          enum: PROVIDER_IDS,
           description: 'Model provider ID or "auto" to pick from configured environment credentials.'
         },
         sandbox: {
           type: 'string',
-          enum: ['auto', 'boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker'],
+          enum: SANDBOX_IDS,
           description: 'Sandbox provider ID or "auto" to pick from configured environment credentials.'
         },
         sandboxTier: {
@@ -647,6 +661,8 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         },
         sandboxSpec: {
           type: 'object',
+          properties: SANDBOX_SPEC_PROPERTIES,
+          additionalProperties: false,
           description: 'Optional fine-grained sandbox resource overrides (vcpus, memoryMB, diskGB, timeoutMs, image, region).'
         },
         verify: {
@@ -671,9 +687,10 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         maxCalls: { type: 'integer', minimum: 1, maximum: 200, description: 'Max model calls (default 24).' },
         maxRepairRounds: { type: 'integer', minimum: 0, maximum: 3, description: 'Verification repair retries (default 1).' },
         wallSeconds: { type: 'integer', minimum: 10, maximum: 3600, description: 'Wall-clock timeout in seconds (default 300).' },
+        skills: { type: 'boolean', description: 'Discover SKILL.md folders in the workspace and let the agent load them with a skill tool (default true).' },
         multiTool: { type: 'boolean', description: 'Allow parallel/multi-tool calls per turn (default true).' },
         allowCreate: { type: 'boolean', description: 'Allow creating new files (default true).' },
-        repo: { type: 'string', description: 'GitHub repository "owner/repo" to work on inside the sandbox, for code too large to inline. Use instead of files or git.' },
+        repo: { type: 'string', description: 'GitHub repository "owner/repo" to work on inside the sandbox, for code too large to inline. Use instead of files or git. A private one must be allowed by the server (ONEG_REPOS).' },
         ref: { type: 'string', description: 'Branch, tag or commit of repo.' },
         readOnly: { type: 'boolean', description: 'Only investigate and answer. Removes every tool that edits files and uses no sandbox for files or git.' },
         schema: { type: 'object', description: 'JSON Schema that the final answer must fit. The answer is returned as data.' },
@@ -695,8 +712,8 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         atStep: { type: 'integer', minimum: 0, description: 'How many model turns to keep (default all).' },
         hint: { type: 'string', description: 'Guidance the agent reads before it goes on.' },
         model: { type: 'string' },
-        provider: { type: 'string' },
-        sandbox: { type: 'string' },
+        provider: { type: 'string', enum: PROVIDER_IDS },
+        sandbox: { type: 'string', enum: SANDBOX_IDS },
         wait: { type: 'boolean', description: 'If true, wait for the result.' },
         idempotencyKey: { type: 'string' }
       },
@@ -706,7 +723,7 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
   {
     name: 'cloud_agent_pr',
     description:
-      'Run an agent on a GitHub repository, then push its changes to a new branch and open a pull request. Waits for the result. Nothing is pushed when the run fails or changes nothing. Needs GITHUB_TOKEN on the server.',
+      'Run an agent on a GitHub repository, then push its changes to a new branch and open a pull request. Waits for the result. Nothing is pushed when the run fails, changes nothing or changes CI configuration. Needs GITHUB_TOKEN on the server, which must allow the repository (ONEG_PR_REPOS).',
     inputSchema: {
       type: 'object',
       required: ['task', 'repo'],
@@ -718,8 +735,8 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         draft: { type: 'boolean', description: 'Open as a draft (default true).' },
         test: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Command argv that must pass, such as ["npm", "test"].' },
         model: { type: 'string' },
-        provider: { type: 'string' },
-        sandbox: { type: 'string' },
+        provider: { type: 'string', enum: PROVIDER_IDS },
+        sandbox: { type: 'string', enum: SANDBOX_IDS },
         sandboxTier: { type: 'string', enum: ['micro', 'small', 'medium', 'large', 'xlarge'] },
         maxCalls: { type: 'integer', minimum: 1, maximum: 200 },
         wallSeconds: { type: 'integer', minimum: 10, maximum: 3600 }
@@ -792,6 +809,42 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
   }
 ])
 
+const SCHEMAS = new Map(AGENT_TOOL_DEFINITIONS.map(({ name, inputSchema }) => [name, inputSchema]))
+
+const refuse = (code, message) => { throw Object.assign(new Error(message), { code }) }
+
+// A model fills these in, so nothing outside the published schema gets through. An object
+// where an ID belongs could otherwise carry a base URL or the path of a program to start.
+function checkArguments(name, args) {
+  const schema = SCHEMAS.get(name)
+  if (!schema) throw new Error(`Unknown tool '${String(name)}'`)
+  if (!isPlainObject(args)) refuse('INVALID_ARGUMENT', `${name} requires an arguments object`)
+  const given = Object.fromEntries(Object.entries(args).filter(([, value]) => value !== undefined))
+  const { valid, errors } = validateSchema(schema, given)
+  if (!valid) refuse('INVALID_ARGUMENT', `Invalid arguments for ${name}: ${errors.map(error => error.replace(/^result/, 'arguments')).join('; ')}`)
+  return given
+}
+
+/** 'owner/*' covers every repository of an owner, and is itself covered only by 'owner/*'. */
+function covers(allowed, repo) {
+  const name = String(repo).toLowerCase()
+  return allowed.some(entry => [name, name.replace(/\/[^/]*$/, '/*')].includes(entry.toLowerCase()))
+}
+
+/** The real path of a folder inside one of `roots`, or an error that says how to allow it. */
+function allowedFolder(folder, roots) {
+  const real = place => { try { return realpathSync(place) } catch { return null } }
+  const found = typeof folder === 'string' && path.isAbsolute(folder) ? real(folder) : null
+  const inside = root => root !== null && (found === root || found.startsWith(root.endsWith(path.sep) ? root : root + path.sep))
+  if (!found || !roots.map(real).some(inside)) {
+    refuse('PATH_NOT_ALLOWED', 'git.cwd must be the absolute path of a folder that this server may read. ONEG_GIT_ROOTS lists them; without it, only the folder the server was started in')
+  }
+  return found
+}
+
+// A server started at / or in the home folder was not pointed at a project.
+const startFolder = () => [path.parse(process.cwd()).root, homedir()].includes(process.cwd()) ? [] : [process.cwd()]
+
 export function createAgentToolset(options = {}) {
   const {
     env = process.env,
@@ -804,6 +857,11 @@ export function createAgentToolset(options = {}) {
     sandboxCatalog,
     resolveSandboxExtra
   } = options
+
+  // The server's token is the operator's, so the operator says where a caller may use it.
+  const writableRepos = [...defaults.allowedPrRepos ?? [], ...(defaults.github?.allowWrite ? defaults.github.allowedRepos : [])]
+  const readableRepos = [...defaults.allowedRepos ?? [], ...defaults.github?.allowedRepos ?? [], ...writableRepos]
+  const gitRoots = defaults.gitRoots ?? startFolder()
 
   const activeClient =
     remoteClient ??
@@ -869,7 +927,6 @@ export function createAgentToolset(options = {}) {
   }
 
   async function runLaunch(args, signal, fork) {
-    if (!isPlainObject(args)) throw new Error('cloud_agent_launch requires an arguments object')
     const key = typeof args.idempotencyKey === 'string' && args.idempotencyKey ? args.idempotencyKey : null
     while (key && launching.has(key)) await launching.get(key)
     if (key && byIdempotencyKey.has(key)) {
@@ -921,27 +978,30 @@ export function createAgentToolset(options = {}) {
 
     const normalizedGit = args.git
       ? {
-          cwd: args.git.cwd ?? args.git.repoPath,
+          cwd: allowedFolder(args.git.cwd ?? args.git.repoPath, gitRoots),
           commit: args.git.commit ?? args.git.ref ?? 'HEAD',
           ...(args.git.paths ? { paths: args.git.paths } : {}),
           ...(args.git.maxFiles ? { maxFiles: args.git.maxFiles } : {})
         }
       : undefined
 
+    const ghToken = (env?.GITHUB_TOKEN || env?.GH_TOKEN)?.trim()
     let githubConfig = defaults.github
     if (args.github) {
-      const ghToken = (env?.GITHUB_TOKEN || env?.GH_TOKEN)?.trim()
-      if (!ghToken) {
+      if (!ghToken && !githubConfig) {
         throw new Error('GitHub tools requested, but GITHUB_TOKEN / GH_TOKEN is not set in the server environment')
       }
-      githubConfig = {
-        token: ghToken,
-        allowedRepos: args.github.allowedRepos,
-        allowWrite: Boolean(args.github.allowWrite)
+      const { allowedRepos, allowWrite = false } = args.github
+      const refused = allowedRepos.find(repo => !covers(allowWrite ? writableRepos : readableRepos, repo))
+      if (refused !== undefined) {
+        refuse('REPO_NOT_ALLOWED', `${allowWrite ? 'Writing to' : 'Reading'} '${refused}' is not allowed. The server lists the repositories that are in ${allowWrite ? 'ONEG_PR_REPOS' : 'ONEG_REPOS'}`)
       }
+      githubConfig = { token: ghToken, ...githubConfig, allowedRepos, allowWrite }
     }
 
     const inSandbox = args.repo !== undefined
+    // Any other repository is fetched without the token, so only a public one works.
+    const repoToken = inSandbox && covers(readableRepos, args.repo) ? ghToken : undefined
     const readOnly = Boolean(args.readOnly)
     if (inSandbox && (args.files || args.git)) throw new Error('Pass repo, files or git, not more than one')
     if (readOnly && (args.verify || args.execCommands?.length)) throw new Error('A readOnly run takes no verify and no execCommands')
@@ -953,7 +1013,7 @@ export function createAgentToolset(options = {}) {
         : defaults.exec
           ? defaults.exec
           : undefined
-    const verifyMode = readOnly ? 'none' : args.verifyMode ?? defaults.verifyMode ?? (hasVerify ? (execPolicy || inSandbox ? 'reuse' : 'fresh') : 'none')
+    const verifyMode = readOnly ? 'none' : args.verifyMode ?? defaults.verifyMode ?? (hasVerify ? 'fresh' : 'none')
     const prewarm = args.prewarm ?? defaults.prewarm ?? true
 
     const launchOptions = {
@@ -971,14 +1031,15 @@ export function createAgentToolset(options = {}) {
       prewarmSandbox: Boolean(prewarm) && (inSandbox || Boolean(execPolicy) || verifyMode === 'reuse'),
       ...(inSandbox && {
         workspaceMode: 'sandbox', repo: args.repo, ...(args.ref !== undefined && { ref: args.ref }),
-        ...((env?.GITHUB_TOKEN || env?.GH_TOKEN)?.trim() && { repoToken: (env.GITHUB_TOKEN || env.GH_TOKEN).trim() })
+        ...(repoToken && { repoToken })
       }),
       ...(readOnly && { readOnly }),
       ...(args.schema && { schema: args.schema }),
       ...(defaults.hooks && { hooks: defaults.hooks }),
       ...(defaults.telemetry && { telemetry: defaults.telemetry }),
       ...(fork && { fork }),
-      enhancedTools: true, compactLarge: true, concisePrompt: true, promptCache: true, repoMap: true, syncMode: 'delta',
+      enhancedTools: true, compactLarge: true, concisePrompt: true, promptCache: true, repoMap: true,
+      skills: args.skills ?? defaults.skills ?? 'auto', syncMode: 'delta',
       ...(githubConfig ? { github: githubConfig } : {}),
       ...(defaults.mcpServers ? { mcpServers: defaults.mcpServers } : {}),
       ...(defaults.tools ? { tools: defaults.tools } : {}),
@@ -1008,6 +1069,11 @@ export function createAgentToolset(options = {}) {
     try {
       job = await launchFn(launchOptions)
       if (key) byIdempotencyKey.set(key, job.id)
+    } catch (error) {
+      if (error?.code === 'FETCH_FAILED' && ghToken && !repoToken) {
+        error.message += `. The server's token was not used, because ONEG_REPOS does not list '${args.repo}'`
+      }
+      throw error
     } finally {
       if (key) launching.delete(key)
       settled()
@@ -1096,11 +1162,9 @@ export function createAgentToolset(options = {}) {
   }
 
   async function runPullRequest(args, signal) {
-    if (!isPlainObject(args)) throw new Error('cloud_agent_pr requires an arguments object')
     const { task, repo, base, title, draft, test, maxCalls, wallSeconds, sandboxTier } = args
-    const allowed = defaults.allowedPrRepos
-    if (allowed && !allowed.some(name => name.toLowerCase() === String(repo).toLowerCase())) {
-      throw new Error(`Pull requests on '${repo}' are not allowed. ONEG_PR_REPOS lists the ones that are`)
+    if (!covers(writableRepos, repo)) {
+      refuse('REPO_NOT_ALLOWED', `Pull requests on '${repo}' are not allowed. ONEG_PR_REPOS lists the repositories that are`)
     }
     const { model, provider: providerConfig } = chooseEngine(args)
     const tier = sandboxTier ?? defaults.sandboxTier
@@ -1112,6 +1176,7 @@ export function createAgentToolset(options = {}) {
       sandbox: sandboxConfig.create ? sandboxConfig : createSandboxDriver({ ...sandboxConfig, ...(tier && { tier }) }),
       ...(defaults.pricing && { pricing: defaults.pricing }), ...(defaults.hooks && { hooks: defaults.hooks }),
       ...(defaults.telemetry && { telemetry: defaults.telemetry }),
+      ...(defaults.allowCiChanges && { allowCiChanges: true }),
       ...(maxCalls && { maxCalls }), ...(wallSeconds && { wallSeconds })
     })
     return result
@@ -1221,8 +1286,9 @@ export function createAgentToolset(options = {}) {
     return entry.job.cancel()
   }
 
-  async function execute(name, args = {}, ctx = {}) {
+  async function execute(name, input = {}, ctx = {}) {
     try {
+      const args = checkArguments(name, input)
       switch (name) {
         case 'cloud_agent_capabilities':
           return getCapabilities({ env, sandboxCatalog })

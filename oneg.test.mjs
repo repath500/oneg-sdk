@@ -186,6 +186,7 @@ test('oneg() reuses prewarmed dev VM for fast verification (1 VM total, 0 readba
       provider,
       sandbox,
       test: 'node --version',
+      verifyMode: 'reuse',
       budget: 0.05,
       prewarm: true,
       onExecOutput: e => execChunks.push(e.chunk)

@@ -122,6 +122,9 @@ test('resolver lists the added cloud candidates up to 200 calls', () => {
   assert.equal(resolveChoice(choice).nativeCandidate, true)
   assert.equal(resolveChoice({ ...choice, maxCalls: 201 }).nativeCandidate, false)
   assert.equal(resolveChoice({ ...choice, harness: 'claude-code' }).externalCandidate, true)
+  for (const harness of ['critique-code', 'hermes', 'openclaw', 'pi']) {
+    assert.equal(resolveChoice({ ...choice, sandbox: 'boat', provider: 'openrouter', harness }).externalCandidate, true, harness)
+  }
 })
 
 test('native bridge carries multi-megabyte histories and refuses larger input', () => {

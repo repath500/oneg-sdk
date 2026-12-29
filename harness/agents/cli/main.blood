@@ -1,0 +1,1062 @@
+/// Entry point for the standalone `agentred` CLI binary (`harness.agents.cli.main`).
+///
+/// Wires:
+/// - `run` / `resume` -> `harness.agents.Runner.stream` + `Journal.SQLite` + `Control.Live`
+///   + `Toolbox.None` + `ModelRouter` (over `http.Client.Reactor`) + chosen `Sandbox`
+/// - `ps` -> `Control.list()` (plain guidance for `Interrupted` and `Ambiguous`)
+/// - `logs <id>` -> `Control.events(id, after)` (safe summaries, hides Heartbeat by default,
+///   strips `"opaque"` even with `--raw`, strips all terminal controls)
+/// - `steer <id> "<text>"` / `stop <id>` -> `Control.send(id, command)`
+/// - `doctor` -> local diagnostics without printing any secret values
+namespace harness.agents.cli
+
+@derive(std.Json)
+struct StartedPayload {
+    runner: harness.agents.Runner
+    input: str
+}
+
+@derive(std.Json)
+struct RunJsonOutput {
+    id: str
+    status: str
+    reason: str
+    text: str
+    agent: str
+    turns: u64
+    usage: harness.agents.Usage
+    cost_micros: u64
+    guidance: str = ""
+    diff: str = ""
+    applied: bool = false
+    changed_files: u64 = 0u64
+    workspace_error: Option<str> = .None
+}
+
+@derive(std.Json)
+struct PsJsonRow {
+    id: str
+    status: str
+    agent: str
+    turns: u64
+    usage: harness.agents.Usage
+    cost_micros: u64
+    last_ms: u64
+    guidance: str = ""
+}
+
+@derive(std.Json)
+struct LogJsonRow {
+    cursor: u64
+    at_ms: u64
+    agent: str
+    kind: str
+    summary: str
+    data: Option<str> = .None
+}
+
+@derive(std.Json)
+struct CommandJsonResult {
+    id: str
+    command: str
+    cursor: u64
+    status: str = "Queued"
+    cost_label: str = ""
+    note: str = ""
+}
+
+struct PreparedExecution {
+    db_path: str
+    run_id: str
+    task: str
+    runner: harness.agents.Runner
+    router_cfg: harness.agents.providers.RouterConfig
+    reactor_cfg: http.ClientReactorConfig
+    sandbox_kind: harness.agents.sandboxes.SandboxBackendKind
+    sandbox_cfg: SandboxFileConfig
+    apply_changes: bool
+    stream_to_stdout: bool
+    as_json: bool
+}
+
+priv fn write_stdout(text: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(text))) is .Err(err) {
+        std.sys.Stdio.eprintln("stdout write error: $err")
+    }
+}
+
+priv fn write_stderr_line(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(strip_terminal_controls(text))
+}
+
+/// Formats run cost, prefixing `"up to "` when the run was `Cancelled`
+/// because a cancelled in-flight model call keeps its full reservation.
+pub fn format_run_cost(st: harness.agents.Status, cost_micros: u64) -> str {
+    let base = format_usd_micros(cost_micros)
+    if st == .Cancelled {
+        "up to $base"
+    } else {
+        move base
+    }
+}
+
+/// Returns actionable guidance for `Interrupted`, `Cancelled`, and `Ambiguous` statuses.
+pub fn status_guidance(id: str, st: harness.agents.Status, cost_micros: u64 = 0u64) -> str {
+    let safe_id = strip_terminal_controls(id)
+    match st {
+        .Interrupted => "interrupted (lease expired) — inspect 'agentred logs $safe_id' and resume with 'agentred resume $safe_id'",
+        .Cancelled => "cancelled — cost is ${format_run_cost(.Cancelled, cost_micros)} (includes any in-flight call reservation the provider may still bill)",
+        .Ambiguous => "AMBIGUOUS — a side effect or paid call has an unknown result (for example, stopped during exec or process died mid-call); inspect 'agentred logs $safe_id' before retrying",
+        _ => "",
+    }
+}
+
+priv fn is_loopback_http(url: str) -> bool {
+    url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost")
+}
+
+priv fn reactor_config_for(
+    routes: [harness.agents.providers.ProviderRoute],
+    sandbox_url: Option<str>,
+) -> http.ClientReactorConfig {
+    let need_loopback = false
+    for r in routes {
+        if r.base_url is .Some(u) && is_loopback_http(u) { need_loopback = true }
+        if harness.agents.providers.lookup_vendor(r.vendor) is .Some(p) {
+            if is_loopback_http(p.base_url) { need_loopback = true }
+        }
+    }
+    if sandbox_url is .Some(u) && is_loopback_http(u) { need_loopback = true }
+    let cfg = http.ClientReactorConfig.default()
+    if need_loopback {
+        cfg = cfg.with_allow_http(true).with_allow_private_ips(true)
+    }
+    move cfg
+}
+
+priv fn resolve_db_path(flag_db: Option<str>, cfg: AgentRedConfig) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if flag_db is .Some(p) {
+        if p.trim().len() == 0u64 { fail .Usage { message: "--db path must be non-empty" } }
+        return p.trim().clone()
+    }
+    if cfg.db_path is .Some(p) && p.trim().len() > 0u64 {
+        return p.trim().clone()
+    }
+    resolve_default_db_path()?
+}
+
+priv fn load_optional_config(path_opt: Option<str>) -> AgentRedConfig needs { std.sys.Fs } fails { CliError } {
+    match path_opt {
+        .Some(p) => load_config_file(p)?,
+        .None => AgentRedConfig {},
+    }
+}
+
+priv fn generate_run_id() -> str needs { std.sys.Clock, std.sys.Random } {
+    let ms = std.num.max(std.sys.Clock.wall().ns, 0i64).to_u64() / 1000000u64
+    let raw = match try std.sys.Random.bytes(4u64) {
+        .Ok(b) => move b,
+        .Err(_) => [],
+    }
+    let r: u64 = if raw.len() >= 4u64 {
+        (raw[0u64].to_u64() << 24u64) | (raw[1u64].to_u64() << 16u64) | (raw[2u64].to_u64() << 8u64) | raw[3u64].to_u64()
+    } else {
+        0u64
+    }
+    let suffix = r % 1000000u64
+    "run-$ms-$suffix"
+}
+
+priv fn require_env_secret(var_name: str, backend: str) -> std.Redacted<str> needs { std.sys.Env } fails { CliError } {
+    match std.sys.Env.var(var_name) {
+        .Some(v) if v.trim().len() > 0u64 => std.Redacted.new(v.trim().clone()),
+        _ => fail .Config { message: "$backend sandbox requires environment variable $var_name to be set" },
+    }
+}
+
+priv fn default_tools_for_sandbox(kind: harness.agents.sandboxes.SandboxBackendKind, read_only: bool) -> Vec<harness.agents.Tool> {
+    match kind {
+        .Disabled => [],
+        .LocalUnisolated => if read_only { [.Read, .List, .Search] } else { [.Read, .List, .Write, .Edit, .Search, .Exec] },
+        _ => [.Read, .List, .Write, .Edit, .Search, .Exec],
+    }
+}
+
+priv fn resolve_provider_entries(flag_providers: [str], cfg: AgentRedConfig) -> Vec<ProviderConfigEntry> fails { CliError } {
+    if flag_providers.len() > 0u64 {
+        let out: Vec<ProviderConfigEntry> = []
+        for spec in flag_providers {
+            out.push(parse_provider_flag(spec)?)
+        }
+        return move out
+    }
+    cfg.providers.clone()
+}
+
+priv fn resolve_default_model(flag_model: Option<str>, entries: [ProviderConfigEntry]) -> str {
+    if flag_model is .Some(m) && m.trim().len() > 0u64 {
+        return m.trim().clone()
+    }
+    for e in entries {
+        if e.model.trim().len() > 0u64 { return e.model.trim().clone() }
+    }
+    ""
+}
+
+priv fn build_runner_from_settings(
+    cfg: AgentRedConfig,
+    flag_agent: Option<str>,
+    flag_model: Option<str>,
+    flag_budget: Option<str>,
+    flag_max_turns: Option<u64>,
+    sandbox_kind: harness.agents.sandboxes.SandboxBackendKind,
+    sandbox_read_only: bool,
+    entries: [ProviderConfigEntry],
+) -> harness.agents.Runner fails { CliError } {
+    let default_model = resolve_default_model(flag_model, entries)
+    let limits = harness.agents.Limits {}
+    if flag_max_turns is .Some(t) {
+        if t == 0u64 || t > harness.MAX_CALLS_CEILING {
+            fail .Usage { message: "--max-turns must be between 1 and ${harness.MAX_CALLS_CEILING}" }
+        }
+        limits.turns = t
+    } else if cfg.max_turns is .Some(t) {
+        limits.turns = t
+    }
+    if cfg.max_output_tokens is .Some(m) {
+        limits.max_output_tokens = m
+    }
+    let budget_str: Option<str> = match flag_budget {
+        .Some(b) => .Some(b.clone()),
+        .None => cfg.budget_usd.clone(),
+    }
+    if budget_str is .Some(b) {
+        limits.usd_micros = .Some(parse_usd_micros(b)?)
+    }
+
+    let agents: Vec<harness.agents.Agent> = []
+    if cfg.agents.len() > 0u64 {
+        let selected_name = match flag_agent {
+            .Some(n) => n.clone(),
+            .None => cfg.default_agent.clone(),
+        }
+        let primary_idx: u64 = 0u64
+        if selected_name.len() > 0u64 {
+            let found = for i in 0u64..cfg.agents.len() {
+                if cfg.agents[i].name == selected_name {
+                    primary_idx = i
+                    break true
+                }
+            } else { false }
+            if !found {
+                fail .Config { message: "agent '${strip_terminal_controls(selected_name)}' not found in config" }
+            }
+        }
+        // Place primary agent at index 0 because Runner starts at agents[0].
+        let order: Vec<u64> = [primary_idx]
+        for i in 0u64..cfg.agents.len() {
+            if i != primary_idx { order.push(i) }
+        }
+        for idx in order {
+            let ac = cfg.agents[idx]
+            let mdl = if idx == primary_idx && flag_model is .Some(m) && m.trim().len() > 0u64 {
+                m.trim().clone()
+            } else if ac.model.trim().len() > 0u64 {
+                ac.model.trim().clone()
+            } else {
+                default_model.clone()
+            }
+            if mdl.len() == 0u64 {
+                fail .Config { message: "agent '${strip_terminal_controls(ac.name)}' has no model: pass --model or --provider vendor/model" }
+            }
+            let tools = if ac.tools.len() > 0u64 {
+                parse_tool_names(ac.tools)?
+            } else {
+                default_tools_for_sandbox(sandbox_kind, sandbox_read_only)
+            }
+            agents.push(harness.agents.Agent {
+                name: ac.name.clone(),
+                instructions: ac.instructions.clone(),
+                model: move mdl,
+                tools: move tools,
+                handoffs: ac.handoffs.clone(),
+                children: ac.children.clone(),
+            })
+        }
+    } else {
+        if default_model.len() == 0u64 {
+            fail .Usage { message: "no model specified: pass --model <name> or --provider vendor/model" }
+        }
+        let name = match flag_agent {
+            .Some(n) if n.trim().len() > 0u64 => n.trim().clone(),
+            _ => "default",
+        }
+        agents.push(harness.agents.Agent {
+            name: move name,
+            instructions: "You are a concise, accurate coding agent.",
+            model: move default_model,
+            tools: default_tools_for_sandbox(sandbox_kind, sandbox_read_only),
+        })
+    }
+
+    harness.agents.Runner { agents: move agents, limits }
+}
+
+priv fn prepare_run(args: RunArgs) -> PreparedExecution needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    let entries = resolve_provider_entries(args.providers, cfg)?
+    let strategy = parse_strategy(match args.strategy { .Some(s) => s, .None => cfg.strategy })?
+    let stream = !args.no_stream
+    let router_cfg = build_router_config(entries, strategy, stream)?
+
+    let sb_cfg = cfg.sandbox.clone()
+    if args.sandbox is .Some(sk) { sb_cfg.kind = sk.clone() }
+    if args.sandbox_dir is .Some(sd) { sb_cfg.dir = sd.clone() }
+    if args.allow_unisolated {
+        sb_cfg.allow_unisolated = true
+        sb_cfg.read_only = false
+    }
+    let .Some(sb_kind) = harness.agents.sandboxes.SandboxBackendKind.from_name(sb_cfg.kind) else {
+        fail .Usage { message: "unknown --sandbox '${strip_terminal_controls(sb_cfg.kind)}' (expected none, docker, boat, daytona, fly, local)" }
+    }
+
+    let runner = build_runner_from_settings(
+        cfg, args.agent, args.model, args.budget, args.max_turns,
+        sb_kind, sb_cfg.read_only, entries,
+    )?
+    let run_id = match args.run_id {
+        .Some(id) if id.trim().len() > 0u64 => id.trim().clone(),
+        _ => generate_run_id(),
+    }
+    let reactor_cfg = reactor_config_for(router_cfg.routes, sb_cfg.base_url)
+
+    PreparedExecution {
+        db_path: move db_path,
+        run_id: move run_id,
+        task: args.task.clone(),
+        runner: move runner,
+        router_cfg: move router_cfg,
+        reactor_cfg: move reactor_cfg,
+        sandbox_kind: sb_kind,
+        sandbox_cfg: move sb_cfg,
+        apply_changes: args.apply,
+        stream_to_stdout: stream && !args.json,
+        as_json: args.json,
+    }
+}
+
+priv fn prepare_resume(args: ResumeArgs) -> PreparedExecution needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    let entries = resolve_provider_entries(args.providers, cfg)?
+    let strategy = parse_strategy(match args.strategy { .Some(s) => s, .None => cfg.strategy })?
+    let stream = !args.no_stream
+    let router_cfg = build_router_config(entries, strategy, stream)?
+
+    let sb_cfg = cfg.sandbox.clone()
+    if args.sandbox is .Some(sk) { sb_cfg.kind = sk.clone() }
+    if args.sandbox_dir is .Some(sd) { sb_cfg.dir = sd.clone() }
+    if args.allow_unisolated {
+        sb_cfg.allow_unisolated = true
+        sb_cfg.read_only = false
+    }
+    let .Some(sb_kind) = harness.agents.sandboxes.SandboxBackendKind.from_name(sb_cfg.kind) else {
+        fail .Usage { message: "unknown --sandbox '${strip_terminal_controls(sb_cfg.kind)}'" }
+    }
+
+    // Inspect the recorded Started event first so config mismatches fail clearly.
+    let recorded_runner: Option<harness.agents.Runner> = provide {
+        harness.agents.Journal.SQLite(db_path.clone()),
+        harness.agents.Control.Live,
+    } {
+        let events = match try harness.agents.Control.events(args.id, 0u64) {
+            .Ok(ev) => move ev,
+            .Err(err) => fail .Runtime { message: "could not read journal for '${strip_terminal_controls(args.id)}': $err" },
+        }
+        if events.len() == 0u64 {
+            fail .Runtime { message: "run '${strip_terminal_controls(args.id)}' not found in journal" }
+        }
+        let found: Option<harness.agents.Runner> = .None
+        for ev in events {
+            if ev.kind == .Started {
+                if (try std.json.decode<StartedPayload>(ev.data)) is .Ok(sp) {
+                    found = .Some(sp.runner.clone())
+                }
+                break
+            }
+        }
+        move found
+    }
+
+    let has_runner_override = args.config is .Some(_) || args.model is .Some(_) || args.budget is .Some(_)
+        || args.max_turns is .Some(_) || args.agent is .Some(_) || args.sandbox is .Some(_)
+    let runner = match recorded_runner {
+        .Some(saved) => {
+            if has_runner_override {
+                let built = build_runner_from_settings(
+                    cfg, args.agent, args.model, args.budget, args.max_turns,
+                    sb_kind, sb_cfg.read_only, entries,
+                )?
+                if std.json.encode(built) != std.json.encode(saved) {
+                    fail .Config {
+                        message: "cannot resume '${strip_terminal_controls(args.id)}': runner configuration changed (agents, model, tools, or limits differ from the original run; pass matching config/flags or omit overriding flags)",
+                    }
+                }
+                move built
+            } else {
+                move saved
+            }
+        }
+        .None => build_runner_from_settings(
+            cfg, args.agent, args.model, args.budget, args.max_turns,
+            sb_kind, sb_cfg.read_only, entries,
+        )?,
+    }
+    let reactor_cfg = reactor_config_for(router_cfg.routes, sb_cfg.base_url)
+
+    PreparedExecution {
+        db_path: move db_path,
+        run_id: args.id.clone(),
+        task: "",
+        runner: move runner,
+        router_cfg: move router_cfg,
+        reactor_cfg: move reactor_cfg,
+        sandbox_kind: sb_kind,
+        sandbox_cfg: move sb_cfg,
+        apply_changes: args.apply,
+        stream_to_stdout: stream && !args.json,
+        as_json: args.json,
+    }
+}
+
+priv fn run_with_live_streaming(
+    runner: harness.agents.Runner,
+    run_id: str,
+    task: str,
+    stream_to_stdout: bool,
+) -> (harness.agents.Outcome, bool)
+    needs { harness.agents.Control, harness.agents.Model, harness.agents.Sandbox, harness.agents.Toolbox, std.tasks.Tasks, std.sys.Stdio } {
+    if !stream_to_stdout {
+        return (runner.run(run_id, task), false)
+    }
+    let deltas = std.sync.Channel.new<str>(256u64)
+    defer std.sync.Channel.release(move deltas)
+    let streamed = std.sync.Atomic.new<bool>(false)
+    let outcome = scope {
+        let printer = fork {
+            loop {
+                match try deltas.recv() {
+                    .Ok(chunk) => {
+                        if chunk.len() > 0u64 {
+                            streamed.store(true, .Release)
+                            write_stdout(strip_terminal_controls(chunk, true))
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+        let out = runner.stream(run_id, task, deltas)
+        std.sync.Channel.close(deltas)
+        std.tasks.Task.join_ok(move printer)
+        move out
+    }
+    let did_stream = std.sync.Atomic.into_inner(move streamed)
+    (move outcome, did_stream)
+}
+
+priv fn close_sandbox_checked() needs { harness.agents.Sandbox, std.sys.Stdio } {
+    if (try harness.agents.Sandbox.close()) is .Err(err) {
+        write_stderr_line("WARNING: sandbox teardown reported an error: ${strip_terminal_controls("$err")}")
+    }
+}
+
+struct ExecutionResult {
+    outcome: harness.agents.Outcome
+    streamed: bool
+    diff_text: str = ""
+    changed_files: u64 = 0u64
+    applied: bool = false
+    /// Set when changes could not be collected or applied; the run then exits non-zero.
+    workspace_error: Option<str> = .None
+}
+
+/// An isolated sandbox is destroyed when its run ends, so a journal that already
+/// holds tool calls describes edits a new sandbox does not have. Refuse those
+/// instead of letting the agent continue against the wrong files.
+pub fn refuse_lost_sandbox(run_id: str, kind: harness.agents.sandboxes.SandboxBackendKind)
+    needs { harness.agents.Control } fails { CliError } {
+    if kind is .Disabled | .LocalUnisolated { return }
+    let events = match try harness.agents.Control.events(run_id, 0u64) {
+        .Ok(evs) => evs.clone(),
+        .Err(.Missing) => return,
+        .Err(err) => fail .Runtime { message: "could not read journal for '${strip_terminal_controls(run_id)}': $err" },
+    }
+    for ev in events {
+        if ev.kind == .ToolIntent {
+            fail .Config { message: "cannot continue '${strip_terminal_controls(run_id)}': it already ran tools in an isolated sandbox that no longer exists; start a new run (its history is in 'agentred logs')" }
+        }
+    }
+}
+
+/// Runs `runner` inside the active isolated sandbox, syncing the host project
+/// folder in (skipping `.git`, `.env*`, and ignored paths), returning changes as
+/// a unified diff, and applying them to the host ONLY if `apply_changes` is true.
+pub fn run_isolated_with_workspace_sync(
+    runner: harness.agents.Runner,
+    run_id: str,
+    task: str,
+    stream_to_stdout: bool,
+    workspace_dir: str,
+    apply_changes: bool,
+) -> ExecutionResult
+    needs { harness.agents.Control, harness.agents.Model, harness.agents.Sandbox, harness.agents.Toolbox, std.tasks.Tasks, std.sys.Stdio, std.sys.Fs, std.sys.Process }
+    fails { CliError } {
+    if workspace_dir.len() == 0u64 {
+        let (out, streamed) = run_with_live_streaming(runner, run_id, task, stream_to_stdout)
+        return ExecutionResult { outcome: move out, streamed }
+    }
+    let snap = snapshot_host_workspace(workspace_dir)?
+    sync_snapshot_into_sandbox(snap)?
+    let (out, streamed) = run_with_live_streaming(runner, run_id, task, stream_to_stdout)
+    let res = ExecutionResult { outcome: move out, streamed }
+    let diff = match try collect_sandbox_diff(snap) {
+        .Ok(d) => move d,
+        .Err(err) => {
+            res.workspace_error = .Some("could not collect sandbox changes: ${format_cli_error(err)}")
+            return move res
+        }
+    }
+    for note in diff.notes { write_stderr_line("[agentred] note: $note") }
+    res.changed_files = diff.changes.len()
+    if apply_changes && res.changed_files > 0u64 && res.outcome.reason == .Final {
+        match try apply_workspace_diff(snap.root, diff) {
+            .Ok(_) => res.applied = true,
+            // Keep the patch: the sandbox is about to be destroyed.
+            .Err(err) => res.workspace_error = .Some(match err {
+                .Usage { message } | .Config { message } | .Runtime { message } => message.clone(),
+            }),
+        }
+    }
+    res.diff_text = move diff.unified_diff
+    move res
+}
+
+priv fn execute_runner_in_sandbox(
+    runner: harness.agents.Runner,
+    run_id: str,
+    task: str,
+    stream_to_stdout: bool,
+    sandbox_kind: harness.agents.sandboxes.SandboxBackendKind,
+    sb_cfg: SandboxFileConfig,
+    apply_changes: bool,
+) -> ExecutionResult
+    needs {
+        harness.agents.Control, harness.agents.Model, harness.agents.Toolbox,
+        http.Client, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock
+    }
+    fails { CliError } {
+    refuse_lost_sandbox(run_id, sandbox_kind)?
+    let ttl_secs = harness.agents.sandboxes.derive_sandbox_ttl_secs(runner.limits.turns, runner.limits.timeout_ms)
+    match sandbox_kind {
+        .Disabled => {
+            provide { harness.agents.Sandbox.Disabled } {
+                let (out, streamed) = run_with_live_streaming(runner, run_id, task, stream_to_stdout)
+                return ExecutionResult { outcome: move out, streamed }
+            }
+        }
+        .LocalUnisolated => {
+            if sb_cfg.dir.len() == 0u64 {
+                fail .Usage { message: "--sandbox local requires --workspace <dir> (or --sandbox-dir / sandbox.dir)" }
+            }
+            let local_cfg = harness.agents.sandboxes.LocalConfig {
+                root: sb_cfg.dir.clone(),
+                read_only: sb_cfg.read_only,
+                acknowledge_not_isolated: sb_cfg.allow_unisolated,
+            }
+            let handle = match try harness.agents.sandboxes.LocalHandle.open(local_cfg) {
+                .Ok(h) => move h,
+                .Err(err) => fail .Runtime { message: "failed to open local sandbox: ${strip_terminal_controls("$err")}" },
+            }
+            write_stderr_line("WARNING: ${handle.label()} (isolated=${handle.is_isolated()}, root=${sb_cfg.dir}, read_only=${sb_cfg.read_only})")
+            defer handle.release()
+            provide { harness.agents.sandboxes.LocalSandbox(handle) } {
+                defer close_sandbox_checked()
+                let (out, streamed) = run_with_live_streaming(runner, run_id, task, stream_to_stdout)
+                return ExecutionResult { outcome: move out, streamed }
+            }
+        }
+        .Docker => {
+            let sync_dir = if sb_cfg.dir.len() > 0u64 { sb_cfg.dir.clone() } else { "." }
+            let dcfg = harness.agents.sandboxes.DockerConfig {
+                run_id: run_id.clone(),
+                image: sb_cfg.image.clone(),
+                memory: sb_cfg.memory.clone(),
+                cpus: sb_cfg.cpus.clone(),
+                pids_limit: sb_cfg.pids_limit,
+                ttl_secs,
+            }
+            provide { harness.agents.sandboxes.DockerExec.Live } {
+                let handle = match try harness.agents.sandboxes.DockerHandle.open(dcfg) {
+                    .Ok(h) => move h,
+                    .Err(err) => fail .Runtime { message: "failed to start docker sandbox: ${strip_terminal_controls("$err")}" },
+                }
+                defer handle.release()
+                provide { harness.agents.sandboxes.DockerSandbox(handle) } {
+                    defer close_sandbox_checked()
+                    return run_isolated_with_workspace_sync(runner, run_id, task, stream_to_stdout, sync_dir, apply_changes)?
+                }
+            }
+        }
+        .Boat => {
+            let api_key = require_env_secret("BOAT_API_KEY", "boat")?
+            let bcfg = harness.agents.sandboxes.BoatConfig {
+                run_id: run_id.clone(),
+                api_key: move api_key,
+                base_url: match sb_cfg.base_url { .Some(u) => u.clone(), .None => harness.agents.sandboxes.DEFAULT_BOAT_BASE_URL },
+                size: sb_cfg.size.clone(),
+                ttl_secs,
+            }
+            let handle = match try harness.agents.sandboxes.BoatHandle.open(bcfg) {
+                .Ok(h) => move h,
+                .Err(err) => fail .Runtime { message: "failed to create Boat sandbox: ${strip_terminal_controls("$err")}" },
+            }
+            defer handle.release()
+            provide { harness.agents.sandboxes.BoatSandbox(handle) } {
+                defer close_sandbox_checked()
+                return run_isolated_with_workspace_sync(runner, run_id, task, stream_to_stdout, sb_cfg.dir, apply_changes)?
+            }
+        }
+        .Daytona => {
+            let api_key = require_env_secret("DAYTONA_API_KEY", "daytona")?
+            let ttl_minutes = (ttl_secs + 59u64) / 60u64
+            let dcfg = harness.agents.sandboxes.DaytonaConfig {
+                run_id: run_id.clone(),
+                api_key: move api_key,
+                base_url: match sb_cfg.base_url { .Some(u) => u.clone(), .None => harness.agents.sandboxes.DEFAULT_DAYTONA_BASE_URL },
+                ttl_minutes,
+            }
+            let handle = match try harness.agents.sandboxes.DaytonaHandle.open(dcfg) {
+                .Ok(h) => move h,
+                .Err(err) => fail .Runtime { message: "failed to create Daytona sandbox: ${strip_terminal_controls("$err")}" },
+            }
+            defer handle.release()
+            provide { harness.agents.sandboxes.DaytonaSandbox(handle) } {
+                defer close_sandbox_checked()
+                return run_isolated_with_workspace_sync(runner, run_id, task, stream_to_stdout, sb_cfg.dir, apply_changes)?
+            }
+        }
+        .Fly => {
+            let api_token = require_env_secret("FLY_API_TOKEN", "fly")?
+            let app = if sb_cfg.app_name.len() > 0u64 {
+                sb_cfg.app_name.clone()
+            } else {
+                match std.sys.Env.var("FLY_APP_NAME") {
+                    .Some(a) => a.trim().clone(),
+                    .None => "",
+                }
+            }
+            let fcfg = harness.agents.sandboxes.FlyConfig {
+                run_id: run_id.clone(),
+                api_token: move api_token,
+                app_name: move app,
+                base_url: match sb_cfg.base_url { .Some(u) => u.clone(), .None => harness.agents.sandboxes.DEFAULT_FLY_BASE_URL },
+                image: sb_cfg.image.clone(),
+                ttl_secs,
+            }
+            let handle = match try harness.agents.sandboxes.FlyHandle.open(fcfg) {
+                .Ok(h) => move h,
+                .Err(err) => fail .Runtime { message: "failed to create Fly sandbox: ${strip_terminal_controls("$err")}" },
+            }
+            defer handle.release()
+            provide { harness.agents.sandboxes.FlySandbox(handle) } {
+                defer close_sandbox_checked()
+                return run_isolated_with_workspace_sync(runner, run_id, task, stream_to_stdout, sb_cfg.dir, apply_changes)?
+            }
+        }
+    }
+}
+
+priv fn print_run_outcome(res: ExecutionResult, as_json: bool, apply_changes: bool) needs { std.sys.Stdio } {
+    let out = res.outcome
+    let guidance = status_guidance(out.info.id, out.info.status, out.info.cost_micros)
+    if as_json {
+        let payload = RunJsonOutput {
+            id: strip_terminal_controls(out.info.id),
+            status: plain_name("${out.info.status}"),
+            reason: strip_terminal_controls(plain_name("${out.reason}")),
+            text: strip_terminal_controls(out.text, true),
+            agent: strip_terminal_controls(out.info.agent),
+            turns: out.info.turns,
+            usage: out.info.usage,
+            cost_micros: out.info.cost_micros,
+            guidance: move guidance,
+            diff: res.diff_text.clone(),
+            applied: res.applied,
+            changed_files: res.changed_files,
+            workspace_error: res.workspace_error.clone(),
+        }
+        write_stdout("${std.json.encode(payload)}\n")
+        return
+    }
+    if res.streamed {
+        if out.text.len() > 0u64 && !out.text.ends_with("\n") {
+            write_stdout("\n")
+        }
+    } else if out.text.len() > 0u64 {
+        let clean = strip_terminal_controls(out.text, true)
+        write_stdout(clean)
+        if !clean.ends_with("\n") { write_stdout("\n") }
+    }
+    if res.diff_text.len() > 0u64 {
+        write_stdout("\n--- SANDBOX DIFF ---\n")
+        write_stdout(strip_terminal_controls(res.diff_text, true, true))
+    }
+    let id_s = strip_terminal_controls(out.info.id)
+    let cost_s = format_run_cost(out.info.status, out.info.cost_micros)
+    write_stderr_line("[agentred] id=$id_s status=${plain_name("${out.info.status}")} reason=${strip_terminal_controls(plain_name("${out.reason}"))} turns=${out.info.turns} tokens=${out.info.usage.input}in/${out.info.usage.output}out cost=$cost_s")
+    if res.changed_files > 0u64 {
+        if res.applied {
+            write_stderr_line("[agentred] applied ${res.changed_files} changed file(s) to host workspace (--apply)")
+        } else if apply_changes {
+            write_stderr_line("[agentred] ${res.changed_files} file(s) changed in sandbox and NOT applied; the diff above is the only copy")
+        } else {
+            write_stderr_line("[agentred] ${res.changed_files} file(s) changed in sandbox (host files untouched; pass --apply to write changes)")
+        }
+    }
+    if guidance.len() > 0u64 {
+        write_stderr_line("[agentred] $guidance")
+    }
+}
+
+/// Formats `Control.list()` rows for `agentred ps` (testable against any `Control` layer).
+pub fn format_ps_output(runs: [harness.agents.RunInfo], as_json: bool) -> str {
+    if as_json {
+        let rows: Vec<PsJsonRow> = []
+        for r in runs {
+            rows.push(PsJsonRow {
+                id: strip_terminal_controls(r.id),
+                status: plain_name("${r.status}"),
+                agent: strip_terminal_controls(r.agent),
+                turns: r.turns,
+                usage: r.usage,
+                cost_micros: r.cost_micros,
+                last_ms: r.last_ms,
+                guidance: status_guidance(r.id, r.status, r.cost_micros),
+            })
+        }
+        return "${std.json.encode(rows)}\n"
+    }
+    if runs.len() == 0u64 {
+        return "No runs recorded.\n"
+    }
+    let out = "ID\tSTATUS\tAGENT\tTURNS\tTOKENS\tCOST\n"
+    for r in runs {
+        let id_s = strip_terminal_controls(r.id)
+        let ag_s = strip_terminal_controls(r.agent)
+        let cost_s = format_run_cost(r.status, r.cost_micros)
+        out.push("$id_s\t${plain_name("${r.status}")}\t$ag_s\t${r.turns}\t${r.usage.input}in/${r.usage.output}out\t$cost_s\n")
+        let note = status_guidance(r.id, r.status, r.cost_micros)
+        if note.len() > 0u64 {
+            out.push("  -> $note\n")
+        }
+    }
+    move out
+}
+
+priv fn cmd_ps(args: PsArgs) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    let runs = provide {
+        harness.agents.Journal.SQLite(db_path),
+        harness.agents.Control.Live,
+    } {
+        match try harness.agents.Control.list() {
+            .Ok(list) => move list,
+            .Err(err) => fail .Runtime { message: "failed to list runs: $err" },
+        }
+    }
+    write_stdout(format_ps_output(runs, args.json))
+}
+
+@derive(Copy, Eq)
+pub struct LogFormatOptions {
+    pub raw: bool = false
+    pub as_json: bool = false
+}
+
+/// Formats one journal event line for `agentred logs`. Returns `.None` for hidden
+/// events (such as `Heartbeat` when `raw == false`).
+pub fn format_log_event(ev: harness.agents.Event, opts: LogFormatOptions) -> Option<str> {
+    if !opts.raw && ev.kind == .Heartbeat {
+        return .None
+    }
+    if opts.as_json {
+        let row = LogJsonRow {
+            cursor: ev.cursor,
+            at_ms: ev.at_ms,
+            agent: strip_terminal_controls(ev.agent),
+            kind: plain_name("${ev.kind}"),
+            summary: summarize_event(ev, false),
+            data: if opts.raw { .Some(redact_opaque_json(ev.data)) } else { .None },
+        }
+        return .Some("${std.json.encode(row)}\n")
+    }
+    .Some("${summarize_event(ev, opts.raw)}\n")
+}
+
+priv fn cmd_logs(args: LogsArgs) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    provide {
+        harness.agents.Journal.SQLite(db_path),
+        harness.agents.Control.Live,
+    } {
+        let cursor = args.after
+        let saw_any = false
+        loop {
+            let events = match try harness.agents.Control.events(args.id, cursor) {
+                .Ok(ev) => move ev,
+                .Err(err) => fail .Runtime { message: "failed to read logs for '${strip_terminal_controls(args.id)}': $err" },
+            }
+            let finished = false
+            for ev in events {
+                saw_any = true
+                cursor = ev.cursor
+                if ev.kind == .Finished { finished = true }
+                if format_log_event(ev, LogFormatOptions { raw: args.raw, as_json: args.json }) is .Some(line) {
+                    write_stdout(line)
+                }
+            }
+            if !args.follow {
+                if !saw_any && args.after == 0u64 {
+                    fail .Runtime { message: "no events found for run '${strip_terminal_controls(args.id)}'" }
+                }
+                break
+            }
+            if finished { break }
+            if (try std.tasks.sleep(std.time.millis(250i64))) is .Err(_) { break }
+        }
+    }
+}
+
+pub fn stop_queued_explanation() -> str {
+    "stop request queued; stopping during a model call ends as Cancelled (cost shown as 'up to' the reservation), while stopping during an exec ends as Ambiguous"
+}
+
+priv fn cmd_steer(args: SteerArgs) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    let cursor = provide {
+        harness.agents.Journal.SQLite(db_path),
+        harness.agents.Control.Live,
+    } {
+        match try harness.agents.Control.send(args.id, .Steer { text: args.text.clone() }) {
+            .Ok(c) => c,
+            .Err(.Missing) => fail .Runtime { message: "run '${strip_terminal_controls(args.id)}' not found" },
+            .Err(.Closed) => fail .Runtime { message: "run '${strip_terminal_controls(args.id)}' is already finished" },
+            .Err(err) => fail .Runtime { message: "failed to send steer to '${strip_terminal_controls(args.id)}': $err" },
+        }
+    }
+    if args.json {
+        let res = CommandJsonResult {
+            id: strip_terminal_controls(args.id),
+            command: "steer",
+            cursor,
+            status: "Queued",
+        }
+        write_stdout("${std.json.encode(res)}\n")
+    } else {
+        write_stdout("queued steer for ${strip_terminal_controls(args.id)} at cursor #$cursor\n")
+    }
+}
+
+priv fn cmd_stop(args: StopArgs) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { CliError } {
+    let cfg = load_optional_config(args.config)?
+    let db_path = resolve_db_path(args.db, cfg)?
+    let (cursor, final_info) = provide {
+        harness.agents.Journal.SQLite(db_path),
+        harness.agents.Control.Live,
+    } {
+        let c = match try harness.agents.Control.send(args.id, .Stop) {
+            .Ok(n) => n,
+            .Err(.Missing) => fail .Runtime { message: "run '${strip_terminal_controls(args.id)}' not found" },
+            .Err(.Closed) => fail .Runtime { message: "run '${strip_terminal_controls(args.id)}' is already finished" },
+            .Err(err) => fail .Runtime { message: "failed to send stop to '${strip_terminal_controls(args.id)}': $err" },
+        }
+        // A live stop normally takes effect within ~0.5s; poll briefly up to ~1.5s
+        // to report the final status, otherwise report that stop is queued.
+        let done: Option<harness.agents.RunInfo> = .None
+        for _i in 0u64..15u64 {
+            if (try harness.agents.Control.events(args.id, c)) is .Ok(evs) {
+                for ev in evs {
+                    if ev.kind == .Finished && ev.info is .Some(inf) {
+                        done = .Some(inf.clone())
+                        break
+                    }
+                }
+            }
+            if done is .Some(_) { break }
+            if (try std.tasks.sleep(std.time.millis(100i64))) is .Err(_) { break }
+        }
+        (c, move done)
+    }
+
+    let safe_id = strip_terminal_controls(args.id)
+    match final_info {
+        .Some(info) => {
+            let cost_s = format_run_cost(info.status, info.cost_micros)
+            let note = status_guidance(args.id, info.status, info.cost_micros)
+            if args.json {
+                let res = CommandJsonResult {
+                    id: move safe_id,
+                    command: "stop",
+                    cursor,
+                    status: plain_name("${info.status}"),
+                    cost_label: move cost_s,
+                    note: move note,
+                }
+                write_stdout("${std.json.encode(res)}\n")
+            } else {
+                write_stdout("stopped $safe_id (cursor #$cursor): status=${plain_name("${info.status}")} cost=$cost_s\n")
+                if note.len() > 0u64 {
+                    write_stdout("  -> $note\n")
+                }
+            }
+        }
+        .None => {
+            let note = stop_queued_explanation()
+            if args.json {
+                let res = CommandJsonResult {
+                    id: move safe_id,
+                    command: "stop",
+                    cursor,
+                    status: "Queued",
+                    note: move note,
+                }
+                write_stdout("${std.json.encode(res)}\n")
+            } else {
+                write_stdout("queued stop for $safe_id at cursor #$cursor\n  -> $note\n")
+            }
+        }
+    }
+}
+
+priv fn cmd_doctor(args: DoctorArgs) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let report = collect_doctor_report(args)
+    if args.json {
+        write_stdout("${std.json.encode(report)}\n")
+    } else {
+        write_stdout(format_doctor_text(report))
+    }
+    if !report.config_valid {
+        fail .Config { message: report.config_note }
+    }
+}
+
+priv fn format_cli_error(err: CliError) -> str {
+    match err {
+        .Usage { message } => "usage error: $message",
+        .Config { message } => "config error: $message",
+        .Runtime { message } => "error: $message",
+    }
+}
+
+/// Prints the outcome, then fails when the run or its workspace step did not complete.
+priv fn finish_run(res: ExecutionResult, as_json: bool, apply_changes: bool) needs { std.sys.Stdio } fails { CliError } {
+    print_run_outcome(res, as_json, apply_changes)
+    let info = res.outcome.info
+    if res.outcome.reason != .Final {
+        fail .Runtime { message: "run '${strip_terminal_controls(info.id)}' ended with ${plain_name("${info.status}")} (${strip_terminal_controls(plain_name("${res.outcome.reason}"))})" }
+    }
+    if res.workspace_error is .Some(message) { fail .Runtime { message: message.clone() } }
+}
+
+/// 2 when the command itself was wrong, 1 when it was understood but failed.
+priv fn exit_code(err: CliError) -> u8 {
+    match err { .Usage { .. } => 2u8, _ => 1u8 }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        let raw_args = std.os.args()
+        let cmd = match try parse_cli_args(raw_args) {
+            .Ok(c) => move c,
+            .Err(err) => {
+                write_stderr_line(format_cli_error(err))
+                std.sys.Process.exit(exit_code(err))
+                return
+            }
+        }
+        let res: Result<(), CliError> = try {
+            match move cmd {
+                .Help => write_stdout(usage_text()),
+                .Version => write_stdout("agentred $AGENTRED_VERSION\n"),
+                .Run { args } => {
+                    let prep = prepare_run(args)?
+                    let router = match try harness.agents.providers.RouterHandle.new_from_env(move prep.router_cfg) {
+                        .Ok(h) => move h,
+                        .Err(err) => fail CliError.Config { message: "provider setup failed: ${strip_terminal_controls("$err")}" },
+                    }
+                    defer router.release()
+                    let exec_res = provide {
+                        std.tasks.PoolTasks,
+                        http.DnsLookup,
+                        http.Client.Reactor(prep.reactor_cfg),
+                        harness.agents.Journal.SQLite(prep.db_path),
+                        harness.agents.Control.Live,
+                        harness.agents.Toolbox.None,
+                        harness.agents.providers.ModelRouter(router),
+                    } {
+                        execute_runner_in_sandbox(
+                            prep.runner, prep.run_id, prep.task,
+                            prep.stream_to_stdout, prep.sandbox_kind, prep.sandbox_cfg, prep.apply_changes,
+                        )?
+                    }
+                    finish_run(exec_res, prep.as_json, prep.apply_changes)?
+                }
+                .Resume { args } => {
+                    let prep = prepare_resume(args)?
+                    let router = match try harness.agents.providers.RouterHandle.new_from_env(move prep.router_cfg) {
+                        .Ok(h) => move h,
+                        .Err(err) => fail CliError.Config { message: "provider setup failed: ${strip_terminal_controls("$err")}" },
+                    }
+                    defer router.release()
+                    let exec_res = provide {
+                        std.tasks.PoolTasks,
+                        http.DnsLookup,
+                        http.Client.Reactor(prep.reactor_cfg),
+                        harness.agents.Journal.SQLite(prep.db_path),
+                        harness.agents.Control.Live,
+                        harness.agents.Toolbox.None,
+                        harness.agents.providers.ModelRouter(router),
+                    } {
+                        execute_runner_in_sandbox(
+                            prep.runner, prep.run_id, "",
+                            prep.stream_to_stdout, prep.sandbox_kind, prep.sandbox_cfg, prep.apply_changes,
+                        )?
+                    }
+                    finish_run(exec_res, prep.as_json, prep.apply_changes)?
+                }
+                .Ps { args } => cmd_ps(args)?,
+                .Logs { args } => {
+                    provide { std.tasks.PoolTasks } {
+                        cmd_logs(args)?
+                    }
+                }
+                .Steer { args } => cmd_steer(args)?,
+                .Stop { args } => {
+                    provide { std.tasks.PoolTasks } {
+                        cmd_stop(args)?
+                    }
+                }
+                .Doctor { args } => cmd_doctor(args)?,
+            }
+        }
+        if res is .Err(err) {
+            write_stderr_line(format_cli_error(err))
+            std.sys.Process.exit(exit_code(err))
+        }
+    }
+}

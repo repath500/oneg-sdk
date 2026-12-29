@@ -1,0 +1,4 @@
+Workspace {
+    members: [".", "agents/reducer"]
+    toolchain: "0.0.25"
+}

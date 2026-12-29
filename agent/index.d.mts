@@ -64,8 +64,14 @@ export interface AgentToolsetDefaults {
   pricing?: Pricing
   hooks?: Hooks
   telemetry?: TelemetryOptions
-  /** Repositories cloud_agent_pr may use. Without it, any that the token can write to. */
+  /** Repositories the server's GitHub token may read for a caller: 'owner/repo' or 'owner/*'. None without it. */
+  allowedRepos?: string[]
+  /** Repositories cloud_agent_pr and GitHub write tools may change. None without it. */
   allowedPrRepos?: string[]
+  /** Folders whose Git repositories a caller may load. The server's own working folder without it. */
+  gitRoots?: string[]
+  /** Let cloud_agent_pr change workflows and other CI configuration. */
+  allowCiChanges?: boolean
 }
 
 export interface AgentToolset {

@@ -1,3 +1,4 @@
+import { noRedirect } from "./redirect.mjs";
 /**
  * Zero-dependency server-side SDK client for the Cloud Agent v1 HTTP API.
  *
@@ -5,6 +6,7 @@
  */
 
 const HEADER_CONTROL_CHARS = /[\r\n]/;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 /**
  * Structured error thrown for API errors, protocol violations, event cursor
@@ -120,9 +122,10 @@ function assertSafeInteger(value, name, min) {
 
 /**
  * @param {unknown} baseUrl
+ * @param {{ hasToken?: boolean, allowInsecureHttp?: boolean }} [opts]
  * @returns {string}
  */
-function normalizeBaseUrl(baseUrl) {
+function normalizeBaseUrl(baseUrl, { hasToken = false, allowInsecureHttp = false } = {}) {
   const raw = assertNonEmptyString(baseUrl, "baseUrl").trim();
   let parsed;
   try {
@@ -133,8 +136,19 @@ function normalizeBaseUrl(baseUrl) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new TypeError(`baseUrl must use http: or https: protocol, got ${parsed.protocol}`);
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.username || parsed.password) throw new TypeError("baseUrl must not include credentials");
+  if (parsed.search || parsed.hash || raw.includes("?") || raw.includes("#")) {
     throw new TypeError("baseUrl must not include query parameters or a hash fragment");
+  }
+  if (
+    hasToken &&
+    parsed.protocol === "http:" &&
+    !allowInsecureHttp &&
+    !LOOPBACK_HOSTS.has(parsed.hostname)
+  ) {
+    throw new TypeError(
+      "baseUrl must use https: when token is configured (http: is allowed only for loopback hosts unless allowInsecureHttp: true is set)"
+    );
   }
   return parsed.href.replace(/\/+$/, "");
 }
@@ -648,6 +662,7 @@ function validateRunSummary(item, status, requestId) {
  * @param {{
  *   baseUrl: string,
  *   token?: string,
+ *   allowInsecureHttp?: boolean,
  *   fetch?: typeof globalThis.fetch,
  *   headers?: Record<string, string>,
  *   timeoutMs?: number
@@ -658,9 +673,16 @@ export function createClient(options) {
     throw new TypeError("createClient(options) requires an options object");
   }
 
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
+  if (options.allowInsecureHttp !== undefined && typeof options.allowInsecureHttp !== "boolean") {
+    throw new TypeError("allowInsecureHttp must be a boolean");
+  }
+  const allowInsecureHttp = options.allowInsecureHttp === true;
   const token =
     options.token !== undefined ? assertHeaderSafeString(options.token, "token") : undefined;
+  const baseUrl = normalizeBaseUrl(options.baseUrl, {
+    hasToken: token !== undefined || Object.keys(options.headers ?? {}).some((key) => /^(authorization|cookie|x-api-key|cf-access-client-secret)$/i.test(key)),
+    allowInsecureHttp,
+  });
 
   const fetchImpl = options.fetch ?? globalThis.fetch;
   if (typeof fetchImpl !== "function") {
@@ -771,6 +793,7 @@ export function createClient(options) {
           method: req.method,
           headers,
           body: req.body !== undefined ? JSON.stringify(req.body) : undefined,
+          redirect: noRedirect(),
           signal: effectiveSignal,
         });
       } catch (err) {
@@ -1427,7 +1450,12 @@ export function createClient(options) {
 
         let response;
         try {
-          response = await fetchImpl(url, { method: "GET", headers, signal });
+          response = await fetchImpl(url, {
+            method: "GET",
+            headers,
+            redirect: noRedirect(),
+            signal,
+          });
         } catch (err) {
           if (signal?.aborted) {
             throw createAbortError(signal);

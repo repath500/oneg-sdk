@@ -1,0 +1,218 @@
+/// Local-directory sandbox backend implementing `harness.agents.Sandbox`.
+///
+/// WARNING: **NOT ISOLATED**. Commands and file operations execute directly on
+/// the local host directory. Intended only for read-only inspection or
+/// explicitly trusted local workspaces.
+namespace harness.agents.sandboxes
+
+pub const LOCAL_NOT_ISOLATED_LABEL: str = "NOT ISOLATED (local host directory)"
+
+pub struct LocalConfig {
+    pub root: str
+    /// When true (default), `write` and `exec` are refused with `SandboxError.Denied`.
+    pub read_only: bool = true
+    /// Must be explicitly set to `true` to allow `write` or `exec` when `read_only` is false.
+    pub acknowledge_not_isolated: bool = false
+}
+
+struct LocalState {
+    root: str
+    read_only: bool
+    closed: bool
+}
+
+/// Shareable handle to a local-directory backend (explicitly NOT isolated).
+pub struct LocalHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<LocalState>>
+}
+
+pub fn LocalHandle.open(cfg: LocalConfig) -> LocalHandle needs { std.sys.Fs } fails { harness.agents.SandboxError } {
+    if cfg.root.len() == 0u64 {
+        fail .Failed { message: "local sandbox requires a non-empty root directory" }
+    }
+    if !cfg.read_only && !cfg.acknowledge_not_isolated {
+        fail .Denied
+    }
+    let st = match try std.sys.Fs.lstat(cfg.root) {
+        .Ok(s) => s,
+        .Err(_) => fail .Failed { message: "local sandbox root does not exist" },
+    }
+    if st.kind == .Symlink { fail .Denied }
+    if st.kind != .Dir { fail .Failed { message: "local sandbox root is not a directory" } }
+
+    let end = cfg.root.len()
+    while end > 1u64 && cfg.root.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    let clean_root = cfg.root[0u64..end].clone()
+    let inner = LocalState { root: move clean_root, read_only: cfg.read_only, closed: false }
+    LocalHandle { state: std.sync.Shared.new_mutex(move inner) }
+}
+
+pub fn LocalHandle.is_isolated(_h: LocalHandle) -> bool { false }
+
+pub fn LocalHandle.label(_h: LocalHandle) -> str { LOCAL_NOT_ISOLATED_LABEL }
+
+pub fn LocalHandle.release(move h: LocalHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+priv fn LocalHandle.snapshot(h: LocalHandle) -> (str, bool) fails { harness.agents.SandboxError } {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.closed { fail .Closed }
+        (st.root.clone(), st.read_only)
+    }
+}
+
+priv fn assert_safe_local_path(root: str, segs: [str], for_read: bool) needs { std.sys.Fs } fails { harness.agents.SandboxError } {
+    let cur = root.clone()
+    for i in 0u64..segs.len() {
+        cur.push("/")
+        cur.push(segs[i])
+        let is_leaf = i + 1u64 == segs.len()
+        match try std.sys.Fs.lstat(cur) {
+            .Err(_) => {
+                if for_read { fail .Failed { message: "file not found" } }
+                return
+            }
+            .Ok(st) => {
+                if st.kind == .Symlink { fail .Denied }
+                if !is_leaf {
+                    if st.kind != .Dir { fail .Denied }
+                } else {
+                    if st.kind != .File { fail .Denied }
+                    if for_read && st.len > MAX_FILE_BYTES {
+                        fail .Failed { message: "file exceeds max file byte limit" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_local_parents(root: str, segs: [str]) needs { std.sys.Fs } fails { harness.agents.SandboxError } {
+    if segs.len() <= 1u64 { return }
+    let cur = root.clone()
+    for i in 0u64..(segs.len() - 1u64) {
+        cur.push("/")
+        cur.push(segs[i])
+        match try std.sys.Fs.lstat(cur) {
+            .Ok(st) => {
+                if st.kind == .Symlink || st.kind != .Dir { fail .Denied }
+            }
+            .Err(_) => {
+                if (try std.sys.Fs.create_dir(cur)) is .Err(_) {
+                    fail .Failed { message: "failed to create parent directory" }
+                }
+            }
+        }
+    }
+}
+
+priv fn walk_local_dir(root: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { harness.agents.SandboxError } {
+    let dir_path = if rel_prefix.len() == 0u64 { root.clone() } else { "$root/$rel_prefix" }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => move es,
+        .Err(_) => fail .Failed { message: "failed to list directory" },
+    }
+    for entry in entries {
+        let name = entry.name
+        if name == "." || name == ".." || name == ".git" { continue }
+        let child_rel = if rel_prefix.len() == 0u64 { name.clone() } else { "$rel_prefix/$name" }
+        let child_abs = "$root/$child_rel"
+        match try std.sys.Fs.lstat(child_abs) {
+            .Ok(st) => {
+                if st.kind == .Symlink { continue }
+                if st.kind == .Dir {
+                    walk_local_dir(root, child_rel, mut out)?
+                } else if st.kind == .File {
+                    out.push(move child_rel)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Local host directory `Sandbox` layer. Explicitly **NOT ISOLATED**.
+pub layer LocalSandbox(handle: LocalHandle): harness.agents.Sandbox needs { std.sys.Fs, std.sys.Process } {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        let (root, _) = handle.snapshot()?
+        let segs = validate_rel_path(path)?
+        assert_safe_local_path(root, segs, true)?
+        let abs = "$root/$path"
+        let bytes = match try std.sys.Fs.read_regular_bounded_nofollow(abs, MAX_FILE_BYTES) {
+            .Ok(b) => move b,
+            .Err(_) => fail .Failed { message: "failed to read local file" },
+        }
+        match try bytes.to_str() {
+            .Ok(s) => s,
+            .Err(_) => fail .Failed { message: "local file is not valid UTF-8" },
+        }
+    }
+
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        let (root, ro) = handle.snapshot()?
+        if ro { fail .Denied }
+        if text.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        let segs = validate_rel_path(path)?
+        assert_safe_local_path(root, segs, false)?
+        ensure_local_parents(root, segs)?
+        let abs = "$root/$path"
+        if (try std.sys.Fs.write_atomic(abs, std.bytes.of_str(text))) is .Err(_) {
+            fail .Failed { message: "failed to write local file" }
+        }
+    }
+
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        let (root, _) = handle.snapshot()?
+        let out: Vec<str> = []
+        walk_local_dir(root, "", mut out)?
+        out.sort()
+        move out
+    }
+
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        let (root, ro) = handle.snapshot()?
+        if ro { fail .Denied }
+        validate_exec_cmd(cmd, args)?
+        let c = std.sys.command(cmd)
+        for a in args { std.sys.arg(mut c, a) }
+        std.sys.in_dir(mut c, root)
+        let eff_timeout = if timeout_ms == 0u64 { DEFAULT_EXEC_TIMEOUT_MS } else { timeout_ms }
+        std.sys.timeout(mut c, eff_timeout * 1000000u64)
+        let eff_max = if max_bytes == 0u64 { DEFAULT_OUTPUT_MAX_BYTES } else { max_bytes }
+        let read_cap = if eff_max < 16777216u64 { eff_max + 4096u64 } else { eff_max }
+        let res = match try std.sys.run_bytes(c, read_cap) {
+            .Ok(r) => move r,
+            .Err(err) => {
+                if err.kind is .Other { code } && code == std.os.ECANCELED {
+                    fail .Ambiguous
+                }
+                fail .Failed { message: "failed to execute local command" }
+            }
+        }
+        if res.timed_out { fail .Timeout }
+        let raw_out = std.text.from_utf8_lossy(res.stdout)
+        let raw_err = std.text.from_utf8_lossy(res.stderr)
+        let (stdout_t, trunc_o) = truncate_utf8_tail(raw_out, eff_max)
+        let (stderr_t, trunc_e) = truncate_utf8_tail(raw_err, eff_max)
+        let code = match res.status {
+            .Code { code } => code.to_i64(),
+            .Signal { number } => 128i64 + number.to_i64(),
+            .Unknown => 1i64,
+        }
+        harness.agents.ExecResult {
+            exit_code: code,
+            stdout: move stdout_t,
+            stderr: move stderr_t,
+            truncated: res.truncated || trunc_o || trunc_e,
+        }
+    }
+
+    fn close() fails { harness.agents.SandboxError } {
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}

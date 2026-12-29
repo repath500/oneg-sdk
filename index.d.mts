@@ -1,3 +1,4 @@
+/// <reference lib="esnext.disposable" />
 export * from './client/index.mjs'
 import type { FetchLike, FinishedRunResult, RunEvent, RunHandle, RunRecord, RunSpec } from './client/index.mjs'
 import type { ExternalHarness } from './external/index.mjs'
@@ -18,6 +19,9 @@ export {
   critiqueCode,
   aider,
   goose,
+  hermes,
+  openclaw,
+  pi,
   amp,
   createCustomHarness
 } from './external/index.mjs'
@@ -48,6 +52,8 @@ export {
   createGitHubApi,
   createGitHubTools,
   createExternalToolRegistry,
+  createCustomToolRegistry,
+  combineToolRegistries,
   RESERVED_BUILTIN_TOOLS,
   MCP_PROTOCOL_VERSION,
   ToolError
@@ -277,9 +283,9 @@ export interface SandboxDriver {
 
 export declare function createSandboxDriver(options:
   | { id: 'e2b', credentials: { apiKey: string, domain?: string }, template?: string, cpuCount?: number, memoryMB?: number, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
-  | { id: 'vercel', credentials: { token: string, projectId: string, teamId?: string, baseUrl?: string }, image?: string, region?: string, resources?: { vcpus: number }, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
+  | { id: 'vercel', credentials: { token: string, projectId: string, teamId: string, baseUrl?: string }, snapshotId?: string, image?: string, region?: string, resources?: { vcpus: number }, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'docker', image?: string, memory?: string, cpus?: string, pidsLimit?: number, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
-  | { id: 'boat', credentials: { apiKey: string, baseUrl?: string }, size?: 'small' | 'default' | 'large' | 'xlarge', ttlSeconds?: number, ci?: boolean, environment?: string, enforceNetworkPolicy?: boolean, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
+  | { id: 'boat', credentials: { apiKey: string, baseUrl?: string }, size?: 'small' | 'default' | 'large' | 'xlarge', ttlSeconds?: number, ci?: boolean, environment?: string, /** Saved snapshot to start from. */ from?: string, enforceNetworkPolicy?: boolean, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'daytona', credentials: { apiKey: string, baseUrl?: string }, image?: string, snapshot?: string, cpu?: number, memoryGB?: number, diskGB?: number, target?: string, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'fly', credentials: { apiToken: string, appName: string, baseUrl?: string }, image?: string, cpuKind?: 'shared' | 'performance', cpus?: number, memoryMB?: number, region?: string, enforceNetworkPolicy?: boolean, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
   | { id: 'modal', credentials: { tokenId: string, tokenSecret: string, baseUrl?: string }, image?: string, cpu?: number, memoryMB?: number, transport?: (request: { method: string, path: string, query: Record<string, string>, body?: unknown, signal: AbortSignal }) => Promise<{ status: number, body?: unknown }>, workspaceBaseDir?: string, tier?: SandboxTierName, spec?: SandboxTierSpec, strictSpec?: boolean }
@@ -371,6 +377,63 @@ export declare function buildSpans(
   journal: { run: Record<string, any>, events: readonly any[], facts?: readonly any[] }, options?: { captureContent?: boolean }
 ): OtlpSpan[]
 
+/** A skill found in a workspace, as listed in the repo map. */
+export interface SkillSummary {
+  readonly name: string
+  readonly description: string
+  /** Path of its SKILL.md. */
+  readonly path: string
+  /** Folder that holds its SKILL.md and supporting files. */
+  readonly dir: string
+}
+
+export interface SkillSupportingFile {
+  readonly path: string
+  readonly bytes: number
+}
+
+/** One skill, loaded by the skill tool. */
+export interface SkillRecord extends SkillSummary {
+  readonly body: string
+  readonly files: readonly SkillSupportingFile[]
+  readFile(path: string): { text: string, truncated: boolean, bytes: number } | undefined
+}
+
+export interface SkillCatalog {
+  readonly list: readonly SkillSummary[]
+  get(name: string): SkillRecord | undefined
+}
+
+export declare const SKILL_ROOTS: readonly string[]
+export declare const SKILL_FILE: string
+export declare const SKILL_TOOL: string
+export declare function parseSkillFile(text: string): { frontmatter: Record<string, string>, body: string } | null
+export declare function createSkillCatalog(options: {
+  paths: Iterable<string>
+  read(path: string, maxBytes: number): { text: string, truncated?: boolean } | undefined
+  size(path: string): number
+  roots?: readonly string[]
+  maxSkills?: number
+  maxSkillBytes?: number
+  maxDepth?: number
+  maxFiles?: number
+  maxReadBytes?: number
+}): SkillCatalog
+export declare function buildSkills(files: Files, options?: {
+  roots?: readonly string[]
+  maxSkills?: number
+  maxSkillBytes?: number
+  maxDepth?: number
+  maxFiles?: number
+  maxReadBytes?: number
+}): SkillCatalog
+export declare function splitSkillFiles(files: Files): { files: Files, skillFiles: Files }
+export declare function readSkillFiles(dir: string, options?: { skip?: (rel: string) => boolean }): Files
+export declare function createSkillTool(catalog: SkillCatalog, options?: {
+  index?: boolean
+  maxBodyBytes?: number
+}): ToolDefinitionEntry
+
 /** A repository or folder, ready to be put into any number of sandboxes. It holds no credential. */
 export interface WorkspaceSource {
   readonly mode: 'sandbox'
@@ -381,7 +444,8 @@ export interface WorkspaceSource {
   readonly bytes: number
   /** Files left out: unsafe names, very large files, links that lead outside, and untracked secrets. */
   readonly skippedFiles: readonly string[]
-  repoMap(task?: string): string
+  skills(): SkillCatalog
+  repoMap(task?: string, skills?: readonly SkillSummary[]): string
   open(guest: Sandbox, options?: { signal?: AbortSignal }): Promise<void>
 }
 export declare function prepareWorkspaceSource(options: {
@@ -414,7 +478,7 @@ export interface WorkspaceChanges {
 }
 
 export declare function buildRepoMap(files: Files, options?: {
-  task?: string, maxBytes?: number, includeInstructions?: boolean, sizes?: Record<string, number>
+  task?: string, maxBytes?: number, includeInstructions?: boolean, sizes?: Record<string, number>, skills?: readonly SkillSummary[]
 }): string
 
 /** Throws unless validateSchema() can enforce every keyword of the schema. */
@@ -485,6 +549,10 @@ export interface Route {
   promptCache?: boolean
   /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
   repoMap?: boolean
+  /** Discovers SKILL.md folders and gives the agent a skill tool. Default false here, on in oneg(). */
+  skills?: boolean | 'auto'
+  /** More skill folders, path to text, for a run whose files are not in a sandbox. */
+  skillFiles?: Files
   /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
   syncMode?: SyncMode
   /** Removes every tool that edits. Needs verifyMode 'none', writable [] and no exec. */
@@ -514,8 +582,13 @@ export interface PolicyTemplate {
   harness?: ExternalHarness
   exec?: ExecPolicy
   toolRegistry?: ExternalToolRegistry
+  /** The check for every request. Required unless allowCallerCommand is set or verifyMode is 'none'. */
   recipe?: Command
   allowedRepositories?: string[]
+  /** Models a request may ask for besides `model`. */
+  allowedModels?: string[]
+  /** Let a request bring its own check command when there is no recipe. Default false. */
+  allowCallerCommand?: boolean
   finalOnly?: boolean
   stream?: boolean
   parallelReads?: boolean
@@ -540,6 +613,8 @@ export interface PolicyTemplate {
   promptCache?: boolean
   /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
   repoMap?: boolean
+  /** Discovers SKILL.md folders and gives the agent a skill tool. Default false here, on in oneg(). */
+  skills?: boolean | 'auto'
   /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
   syncMode?: SyncMode
   readOnly?: boolean
@@ -659,6 +734,10 @@ export interface LaunchOptions {
   promptCache?: boolean
   /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
   repoMap?: boolean
+  /** Discovers SKILL.md folders and gives the agent a skill tool. Default false here, on in oneg(). */
+  skills?: boolean | 'auto'
+  /** More skill folders, path to text, for a run whose files are not in a sandbox. */
+  skillFiles?: Files
   /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
   syncMode?: SyncMode
   synchronous?: 'NORMAL' | 'FULL'

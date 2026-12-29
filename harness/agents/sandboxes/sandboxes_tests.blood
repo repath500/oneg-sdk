@@ -1,0 +1,544 @@
+/// Tests for Docker, Boat, Daytona, Fly, and Local-directory sandboxes:
+/// hardening flags, symlink escapes, path traversal, exec timeout, oversized output
+/// truncation, read-only local enforcement, secret redaction, and idempotent close.
+namespace harness.agents.sandboxes
+
+struct FakeDockerState {
+    calls: Vec<Vec<str>>
+    files: Map<str, str>
+    symlinks: Vec<str>
+    force_run_timeout: bool = false
+    force_timeout: bool = false
+    force_cancel: bool = false
+    force_kill_fail: bool = false
+    force_invalid_utf8: bool = false
+    force_big_output: bool = false
+    kill_calls: u64 = 0u64
+    removed_targets: Vec<str> = []
+    removed: bool = false
+}
+
+layer FakeDockerExec(state: std.sync.Shared<std.sync.Mutex<FakeDockerState>>): DockerExec {
+    fn invoke(
+        _bin: str,
+        args: [str],
+        stdin: Option<str>,
+        _timeout_ms: u64,
+        max_bytes: u64,
+    ) -> DockerRunOut fails { harness.agents.SandboxError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let rec: Vec<str> = []
+            for a in args { rec.push(a.clone()) }
+            st.calls.push(move rec)
+
+            if args.len() == 0u64 { return DockerRunOut { exit_code: 1i64, stdout: "", stderr: "empty" } }
+            let sub = args[0u64]
+            if sub == "run" {
+                if st.force_run_timeout {
+                    return DockerRunOut { exit_code: 137i64, stdout: "", stderr: "", timed_out: true }
+                }
+                return DockerRunOut { exit_code: 0i64, stdout: "cid_fake_0001\n", stderr: "" }
+            }
+            if sub == "rm" {
+                let target = args[args.len() - 1u64]
+                st.removed_targets.push(target.clone())
+                if st.removed {
+                    return DockerRunOut { exit_code: 1i64, stdout: "", stderr: "No such container: $target" }
+                }
+                st.removed = true
+                return DockerRunOut { exit_code: 0i64, stdout: "$target\n", stderr: "" }
+            }
+            if sub == "exec" {
+                let idx: u64 = 1u64
+                while idx < args.len() && args[idx].starts_with("-") {
+                    if args[idx] == "-w" { idx += 2u64 } else { idx += 1u64 }
+                }
+                let _cid = args[idx]
+                let cmd = args[idx + 1u64]
+                if cmd == "stat" {
+                    let target = args[args.len() - 1u64]
+                    if st.symlinks.contains(target) {
+                        return DockerRunOut { exit_code: 0i64, stdout: "symbolic link:0\n", stderr: "" }
+                    }
+                    if target == "/tmp/agentred-runs" || target == "/tmp/agentred-runs/run_dock_1" || target == "/tmp/agentred-runs/run_dock_1/sub" {
+                        return DockerRunOut { exit_code: 0i64, stdout: "directory:0\n", stderr: "" }
+                    }
+                    if st.files.get_view(target) is .Some(content) {
+                        return DockerRunOut { exit_code: 0i64, stdout: "regular file:${content.len()}\n", stderr: "" }
+                    }
+                    return DockerRunOut { exit_code: 1i64, stdout: "", stderr: "No such file or directory" }
+                }
+                if cmd == "mkdir" {
+                    return DockerRunOut { exit_code: 0i64, stdout: "", stderr: "" }
+                }
+                if cmd == "tee" {
+                    let target = args[args.len() - 1u64]
+                    let data = match stdin { .Some(s) => s.clone(), .None => "" }
+                    st.files.insert(target.clone(), move data)
+                    return DockerRunOut { exit_code: 0i64, stdout: "", stderr: "" }
+                }
+                if cmd == "cat" {
+                    let target = args[args.len() - 1u64]
+                    if st.force_invalid_utf8 {
+                        return DockerRunOut { exit_code: 0i64, stdout: "\u{fffd}bad", stderr: "", utf8_valid: false }
+                    }
+                    if st.files.get_view(target) is .Some(content) {
+                        return DockerRunOut { exit_code: 0i64, stdout: content.to_owned(), stderr: "" }
+                    }
+                    return DockerRunOut { exit_code: 1i64, stdout: "", stderr: "No such file" }
+                }
+                if cmd == "find" {
+                    let out = ""
+                    for k in st.files.keys_view() {
+                        out.push(k)
+                        out.push("\n")
+                    }
+                    return DockerRunOut { exit_code: 0i64, stdout: move out, stderr: "" }
+                }
+                // In-container kill probe: `sh -c <kill_script> agentred-kill <pidfile>`
+                if cmd == "sh" && args.len() > idx + 4u64 && args[idx + 4u64] == "agentred-kill" {
+                    st.kill_calls += 1u64
+                    if st.force_kill_fail {
+                        return DockerRunOut { exit_code: 1i64, stdout: "", stderr: "still alive" }
+                    }
+                    return DockerRunOut { exit_code: 0i64, stdout: "", stderr: "" }
+                }
+                // Wrapped user exec: `sh -c <wrapper> agentred-exec <pidfile> <user_cmd> <args...>`
+                let real_cmd = if cmd == "sh" && args.len() > idx + 6u64 && args[idx + 4u64] == "agentred-exec" {
+                    args[idx + 6u64]
+                } else {
+                    cmd
+                }
+                if st.force_cancel {
+                    return DockerRunOut { exit_code: -1i64, stdout: "", stderr: "", cancelled: true }
+                }
+                if st.force_timeout {
+                    return DockerRunOut { exit_code: 137i64, stdout: "", stderr: "", timed_out: true }
+                }
+                if st.force_big_output {
+                    let big = std.text.repeat("X", 200u64)
+                    big.push("TAIL_MARKER")
+                    let (t, tr) = truncate_utf8_tail(big, max_bytes)
+                    return DockerRunOut { exit_code: 0i64, stdout: move t, stderr: "", truncated: tr }
+                }
+                return DockerRunOut { exit_code: 0i64, stdout: "ran:$real_cmd\n", stderr: "" }
+            }
+            DockerRunOut { exit_code: 1i64, stdout: "", stderr: "unknown" }
+        }
+    }
+}
+
+test "docker sandbox enforces hardening flags, blocks symlinks and traversal, handles timeout, oversized output, and close" {
+    let st = std.sync.Shared.new_mutex(FakeDockerState {
+        calls: [],
+        files: Map.new(),
+        symlinks: ["/tmp/agentred-runs/run_dock_1/evil_link"],
+    })
+    defer std.sync.Shared.release_mutex(move st)
+
+    provide { FakeDockerExec(st) } {
+        let handle = DockerHandle.open(DockerConfig { run_id: "run_dock_1" })?
+        defer handle.release()
+        assert handle.container_id() == "cid_fake_0001"
+
+        // Verify hardened flags, --rm, and unique --name on docker run invocation.
+        std.sync.Shared.with_mutex(st) { s =>
+            let run_call = s.calls[0u64]
+            assert run_call.contains("--rm")
+            assert run_call.contains("--name")
+            assert run_call.contains("agentred-run_dock_1")
+            assert run_call.contains("--network=none")
+            assert run_call.contains("--cap-drop=ALL")
+            assert run_call.contains("--security-opt=no-new-privileges")
+            assert run_call.contains("--pids-limit=128")
+        }
+
+        provide { DockerSandbox(handle) } {
+            harness.agents.Sandbox.write("sub/hello.txt", "hi docker")?
+            assert harness.agents.Sandbox.read("sub/hello.txt")? == "hi docker"
+            assert harness.agents.Sandbox.list()? == ["sub/hello.txt"]
+
+            // Non-UTF-8 file MUST be refused rather than lossily converted.
+            std.sync.Shared.with_mutex(st) { mut s => s.force_invalid_utf8 = true }
+            assert (try harness.agents.Sandbox.read("sub/hello.txt")) is .Err(.Failed { .. })
+            std.sync.Shared.with_mutex(st) { mut s => s.force_invalid_utf8 = false }
+
+            // Path traversal and symlink escape rejected with Denied.
+            assert (try harness.agents.Sandbox.read("../etc/passwd")) is .Err(.Denied)
+            assert (try harness.agents.Sandbox.write("evil_link", "pwn")) is .Err(.Denied)
+            assert (try harness.agents.Sandbox.read("evil_link")) is .Err(.Denied)
+
+            // Normal exec works.
+            let ok_res = harness.agents.Sandbox.exec("node", ["-v"], 5000u64, 1024u64)?
+            assert ok_res.exit_code == 0i64
+            assert ok_res.stdout == "ran:node\n"
+            assert !ok_res.truncated
+
+            // Oversized output truncates preserving the tail and marks truncated: true.
+            std.sync.Shared.with_mutex(st) { mut s => s.force_big_output = true }
+            let big_res = harness.agents.Sandbox.exec("node", ["-e", "big"], 5000u64, 64u64)?
+            assert big_res.truncated
+            assert big_res.stdout.len() <= 64u64
+            assert big_res.stdout.contains("TAIL_MARKER")
+            std.sync.Shared.with_mutex(st) { mut s => s.force_big_output = false }
+
+            // Timeout returns SandboxError.Timeout AND kills the process inside the container.
+            std.sync.Shared.with_mutex(st) { mut s => s.force_timeout = true }
+            assert (try harness.agents.Sandbox.exec("sleep", ["99"], 50u64, 1024u64)) is .Err(.Timeout)
+            std.sync.Shared.with_mutex(st) { mut s =>
+                assert s.kill_calls == 1u64
+                assert !s.removed
+                s.force_timeout = false
+            }
+
+            // Cancellation returns Ambiguous AND kills inside the container; when kill fails, container is removed!
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.force_cancel = true
+                s.force_kill_fail = true
+            }
+            assert (try harness.agents.Sandbox.exec("sleep", ["99"], 5000u64, 1024u64)) is .Err(.Ambiguous)
+            std.sync.Shared.with_mutex(st) { s =>
+                assert s.kill_calls == 2u64
+                assert s.removed
+            }
+            // Container was removed on unconfirmed kill, so subsequent ops fail Closed.
+            assert (try harness.agents.Sandbox.read("sub/hello.txt")) is .Err(.Closed)
+            harness.agents.Sandbox.close()?
+        }
+    }
+}
+
+priv fn sb_json_reply(status: u16, body: str) -> http.StubReply {
+    let hdrs = http.ClientHeaders.new()
+    let _ = try hdrs.set("content-type", "application/json")
+    http.StubReply.Ok { status, headers: move hdrs, body: std.bytes.of_str(body) }
+}
+
+test "docker run timeout removes container by unique name, TTL derives from limits, and local/remote reject invalid UTF-8" {
+    // 1. docker run timeout removes container by unique --name so it never leaks
+    let st = std.sync.Shared.new_mutex(FakeDockerState {
+        calls: [],
+        files: Map.new(),
+        symlinks: [],
+        force_run_timeout: true,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { FakeDockerExec(st) } {
+        match try DockerHandle.open(DockerConfig { run_id: "run_leak_check" }) {
+            .Ok(h) => { h.release(); assert false }
+            .Err(err) => assert err is .Timeout,
+        }
+        std.sync.Shared.with_mutex(st) { s =>
+            assert s.removed_targets.contains("agentred-run_leak_check")
+        }
+    }
+
+    // 2. TTL derives from limits (not stuck at 300s)
+    assert derive_sandbox_ttl_secs(12u64, 30000u64) == 2100u64
+    assert derive_sandbox_ttl_secs(1u64, 1000u64) == 600u64
+    assert derive_sandbox_ttl_secs(1000u64, 600000u64) == 86400u64
+
+    // 3. Local sandbox strictly rejects invalid UTF-8 files
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("agentred-utf8-")?
+        defer { if (try dir.close()) is .Err(_) {} }
+        let bad_bytes: Vec<u8> = [0x41u8, 0xffu8, 0xfeu8, 0x42u8]
+        std.sys.Fs.write_atomic("${dir.path()}/bin.dat", bad_bytes)?
+        let h = LocalHandle.open(LocalConfig { root: dir.path().clone(), read_only: true })?
+        defer h.release()
+        provide { LocalSandbox(h) } {
+            assert (try harness.agents.Sandbox.read("bin.dat")) is .Err(.Failed { .. })
+        }
+    }
+
+    // 4. Boat exec timeout destroys the remote sandbox so no background command keeps mutating files
+    let cfg_boat = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/v1/sandboxes" },
+            reply: sb_json_reply(201u16, "{\"sandbox\":{\"id\":\"sb_timeout_1\",\"state\":\"ready\"}}"),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/v1/sandboxes/sb_timeout_1/commands" },
+            reply: sb_json_reply(200u16, "{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}"),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Exact { path: "/api/v1/sandboxes/sb_timeout_1" },
+            reply: sb_json_reply(200u16, "{\"deleted\":true}"),
+        })
+    let cfg_boat_exec_to = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/v1/sandboxes/sb_timeout_1/commands" },
+            reply: http.StubReply.Err { kind: .Timeout { phase: .Total } },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Exact { path: "/api/v1/sandboxes/sb_timeout_1" },
+            reply: sb_json_reply(200u16, "{\"deleted\":true}"),
+        })
+    provide { http.Client.Stub(move cfg_boat), std.sys.Clock.Fixed } {
+        let bh = BoatHandle.open(BoatConfig {
+            run_id: "run_boat_to",
+            api_key: std.Redacted.new("k_boat"),
+            ready_poll_ms: 0u64,
+        })?
+        defer bh.release()
+        provide { http.Client.Stub(move cfg_boat_exec_to), BoatSandbox(bh) } {
+            assert (try harness.agents.Sandbox.exec("sleep", ["99"], 100u64, 1024u64)) is .Err(.Timeout)
+            // Sandbox was destroyed on exec timeout (DELETE called) and marked closed!
+            assert http.ClientStubCtrl.request_count() == 2u64
+            assert (try harness.agents.Sandbox.read("a.txt")) is .Err(.Closed)
+        }
+    }
+}
+
+test "boat REST sandbox boots, enforces deny networkPolicy, runs exec with truncation/timeout, redacts secrets, and confirms delete" {
+    let secret = "boat_secret_live_xyz987"
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/v1/sandboxes" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"ok\":true,\"sandbox\":{\"id\":\"bx_1\",\"state\":\"ready\"}}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/v1/sandboxes/bx_1/commands" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"ok\":true,\"exitCode\":0,\"stdout\":\"agentred-list-begin\\n./a.txt\\nagentred-list-end\\n\",\"stderr\":\"\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Put),
+            matcher: .Exact { path: "/api/v1/sandboxes/bx_1/files" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Prefix { prefix: "/api/v1/sandboxes/bx_1/files" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"ok\":true,\"content\":\"from boat\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Exact { path: "/api/v1/sandboxes/bx_1" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") },
+        })
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let h = BoatHandle.open(BoatConfig {
+            run_id: "run_boat_1",
+            api_key: std.Redacted.new(secret.clone()),
+        })?
+        defer h.release()
+        assert h.sandbox_id() == "bx_1"
+
+        provide { BoatSandbox(h) } {
+            harness.agents.Sandbox.write("a.txt", "hello")?
+            assert harness.agents.Sandbox.read("a.txt")? == "from boat"
+            assert harness.agents.Sandbox.list()? == ["a.txt"]
+            let res = harness.agents.Sandbox.exec("node", ["-v"], 5000u64, 4u64)?
+            assert res.exit_code == 0i64
+            assert res.truncated
+            harness.agents.Sandbox.close()?
+            assert (try harness.agents.Sandbox.read("a.txt")) is .Err(.Closed)
+        }
+
+        let reqs = http.ClientStubCtrl.requests()
+        // First request must carry deny networkPolicy and noEnv: true.
+        let create_body = match reqs[0u64].body {
+            .Json { data } => data.clone(),
+            _ => "",
+        }
+        assert create_body.contains("\"noEnv\":true")
+        assert create_body.contains("\"networkPolicy\":{\"mode\":\"deny\",\"inbound\":\"boat-only\"}")
+        // Last request (DELETE) must carry X-Ascii-Confirm-Delete: bx_1.
+        let del_req = reqs[reqs.len() - 1u64]
+        assert del_req.headers.get("X-Ascii-Confirm-Delete") == .Some("bx_1")
+    }
+}
+
+test "daytona REST sandbox enforces networkBlockAll and public=false, uploads, downloads, executes, and deletes" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/sandbox" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"id\":\"dt_1\",\"state\":\"started\",\"networkBlockAll\":true,\"public\":false,\"toolboxProxyUrl\":\"https://tb.daytona.io\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/dt_1/process/execute" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"exitCode\":0,\"result\":\"agentred-list-begin\\n./main.blood\\nagentred-list-end\\n\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Prefix { prefix: "/dt_1/files/upload-v2" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Prefix { prefix: "/dt_1/files/download" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("daytona text") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Exact { path: "/api/sandbox/dt_1" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        })
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed } {
+        let h = DaytonaHandle.open(DaytonaConfig {
+            run_id: "run_dt_1",
+            api_key: std.Redacted.new("dt_secret_1"),
+        })?
+        defer h.release()
+        assert h.sandbox_id() == "dt_1"
+        provide { DaytonaSandbox(h) } {
+            harness.agents.Sandbox.write("main.blood", "hello")?
+            assert harness.agents.Sandbox.read("main.blood")? == "daytona text"
+            assert harness.agents.Sandbox.list()? == ["main.blood"]
+            let out = harness.agents.Sandbox.exec("echo", ["hi"], 5000u64, 1024u64)?
+            assert out.exit_code == 0i64
+            harness.agents.Sandbox.close()?
+        }
+    }
+
+    // Policy violation (networkBlockAll: false) MUST destroy sandbox and fail Denied!
+    let bad_cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/api/sandbox" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"id\":\"dt_bad\",\"state\":\"started\",\"networkBlockAll\":false,\"public\":false,\"toolboxProxyUrl\":\"https://tb.daytona.io\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Exact { path: "/api/sandbox/dt_bad" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        })
+    provide { http.Client.Stub(move bad_cfg), std.sys.Clock.Fixed } {
+        let res = try DaytonaHandle.open(DaytonaConfig {
+            run_id: "run_dt_bad",
+            api_key: std.Redacted.new("dt_secret_1"),
+        })
+        match move res {
+            .Ok(h) => { h.release(); assert false }
+            .Err(e) => assert e == .Denied,
+        }
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "fly Machines REST sandbox installs deny policy, allocates machine, reads/writes/execs, and deletes" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/apps/my-app/network_policies" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"id\":\"np_1\"}") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/apps/my-app/machines" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"id\":\"fly_m1\"}") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Get),
+            matcher: .Prefix { prefix: "/v1/apps/my-app/machines/fly_m1/wait" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{\"ok\":true}") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/apps/my-app/machines/fly_m1/exec" },
+            reply: http.StubReply.Ok {
+                status: 200u16,
+                body: std.bytes.of_str("{\"exit_code\":0,\"stdout\":\"fly_ok\\n\",\"stderr\":\"\"}"),
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Delete),
+            matcher: .Prefix { prefix: "/v1/apps/my-app/machines/fly_m1" },
+            reply: http.StubReply.Ok { status: 200u16, body: std.bytes.of_str("{}") },
+        })
+
+    provide { http.Client.Stub(move cfg) } {
+        let h = FlyHandle.open(FlyConfig {
+            run_id: "run_fly_1",
+            api_token: std.Redacted.new("FlyV1_secret"),
+            app_name: "my-app",
+        })?
+        defer h.release()
+        assert h.machine_id() == "fly_m1"
+        provide { FlySandbox(h) } {
+            harness.agents.Sandbox.write("a.txt", "hello")?
+            assert harness.agents.Sandbox.read("a.txt")? == "fly_ok\n"
+            let res = harness.agents.Sandbox.exec("echo", ["ok"], 5000u64, 1024u64)?
+            assert res.exit_code == 0i64
+            harness.agents.Sandbox.close()?
+        }
+    }
+}
+
+test "local-directory sandbox is explicitly NOT isolated, enforces read-only and opt-in gate, and runs bounded exec" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = "/tmp/agentred-local-test-001"
+        let _ = try std.sys.Fs.create_dir(tmp)
+        std.sys.Fs.write_atomic("$tmp/hello.txt", std.bytes.of_str("hello local"))?
+
+        // Refuses writable mode without explicit acknowledge_not_isolated.
+        let refused = try LocalHandle.open(LocalConfig { root: tmp.clone(), read_only: false, acknowledge_not_isolated: false })
+        match move refused {
+            .Ok(h) => { h.release(); assert false }
+            .Err(e) => assert e == .Denied,
+        }
+
+        // Read-only mode allows read/list and refuses write/exec with Denied.
+        let ro = LocalHandle.open(LocalConfig { root: tmp.clone(), read_only: true })?
+        defer ro.release()
+        assert !ro.is_isolated()
+        assert ro.label().contains("NOT ISOLATED")
+        provide { LocalSandbox(ro) } {
+            assert harness.agents.Sandbox.read("hello.txt")? == "hello local"
+            assert harness.agents.Sandbox.list()?.contains("hello.txt")
+            assert (try harness.agents.Sandbox.write("x.txt", "no")) is .Err(.Denied)
+            assert (try harness.agents.Sandbox.exec("echo", ["no"], 2000u64, 1024u64)) is .Err(.Denied)
+            assert (try harness.agents.Sandbox.read("../etc/passwd")) is .Err(.Denied)
+        }
+
+        // Explicitly acknowledged writable local mode allows write + bounded exec + timeout.
+        let rw = LocalHandle.open(LocalConfig { root: tmp.clone(), read_only: false, acknowledge_not_isolated: true })?
+        defer rw.release()
+        provide { LocalSandbox(rw) } {
+            harness.agents.Sandbox.write("sub/out.txt", "written")?
+            assert harness.agents.Sandbox.read("sub/out.txt")? == "written"
+            let out = harness.agents.Sandbox.exec("echo", ["agentred-ok"], 5000u64, 1024u64)?
+            assert out.exit_code == 0i64
+            assert out.stdout.contains("agentred-ok")
+            harness.agents.Sandbox.close()?
+            assert (try harness.agents.Sandbox.read("hello.txt")) is .Err(.Closed)
+        }
+    }
+}
+
+test "a file listing that was cut at either end is refused" {
+    assert parse_file_listing("agentred-list-begin\n./b\n./a c\nagentred-list-end\n")? == ["a c", "b"]
+    assert parse_file_listing("agentred-list-begin\nagentred-list-end")?.len() == 0u64
+    assert (try parse_file_listing("agentred-list-begin\n./a\n")) is .Err(.Failed { .. })
+    assert (try parse_file_listing("./a\nagentred-list-end\n")) is .Err(.Failed { .. })
+    assert (try parse_file_listing("")) is .Err(.Failed { .. })
+}

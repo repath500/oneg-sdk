@@ -1,0 +1,1 @@
+{"name":"sdk-compare","private":true,"type":"module","dependencies":{"@boatdev/sdk":"^1.17.0","@computesdk/boat":"^1.0.34","@computesdk/vercel":"^1.7.84","@opencoredev/sandbox-sdk":"^1.7.0","@vercel/sandbox":"^3.9.1","computesdk":"^4.2.2"}}

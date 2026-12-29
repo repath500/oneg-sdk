@@ -71,6 +71,16 @@ function excerpt(text, maxBytes) {
   return cut.slice(0, Math.max(cut.lastIndexOf('\n'), 0) || cut.length) + '\n[...]'
 }
 
+// Every name matters more than any one description, so descriptions give way first.
+function skillLines(skills, maxBytes) {
+  const lines = skills.map(({ name, description }) => `${name}: ${description}`)
+  if (lines.reduce((sum, line) => sum + Buffer.byteLength(line) + 1, 0) <= maxBytes - 64) return lines
+  const each = Math.max(48, Math.floor((maxBytes - 64) / lines.length) - 1)
+  return lines.map(line => Buffer.byteLength(line) <= each
+    ? line
+    : Buffer.from(line).subarray(0, each - 3).toString('utf8').replace(/\uFFFD+$/, '') + '...')
+}
+
 // One line a directory. A directory too long for a line is cut, never the whole map.
 function tree(entries) {
   const folders = new Map()
@@ -88,11 +98,21 @@ function tree(entries) {
 
 /**
  * @param {Record<string, string>} files
- * @param {{ task?: string, maxBytes?: number, includeInstructions?: boolean, sizes?: Record<string, number> }} [options]
+ * @param {{
+ *   task?: string,
+ *   maxBytes?: number,
+ *   includeInstructions?: boolean,
+ *   sizes?: Record<string, number>,
+ *   skills?: ReadonlyArray<{ name: string, description: string, path: string }>
+ * }} [options]
  *   `sizes` names files whose text is not at hand, for a workspace too large to load.
+ *   `skills` adds a short index of workspace skills to load with the skill tool.
  * @returns {string} at most `maxBytes` bytes
  */
-export function buildRepoMap(files, { task = '', maxBytes = DEFAULT_MAX_BYTES, includeInstructions = true, sizes } = {}) {
+export function buildRepoMap(
+  files,
+  { task = '', maxBytes = DEFAULT_MAX_BYTES, includeInstructions = true, sizes, skills } = {}
+) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 512 || maxBytes > 65536) {
     throw new RangeError('maxBytes must be an integer between 512 and 65536')
   }
@@ -116,6 +136,10 @@ export function buildRepoMap(files, { task = '', maxBytes = DEFAULT_MAX_BYTES, i
     parts.push(`${title}\n${body}`)
     left -= Buffer.byteLength(parts.at(-1)) + 2
   }
+  if (Array.isArray(skills) && skills.length > 0) {
+    section('Skills (load a matching one with the skill tool before starting its task):', 0.35, room =>
+      fit(skillLines(skills, room), room, 'skills'))
+  }
   const notes = includeInstructions && INSTRUCTION_FILES.find(path => (files[path]?.trim().length ?? 0) > 40)
   if (notes) section(`Project notes from ${notes}:`, 0.3, room => excerpt(files[notes].trim(), room))
   section('Files:', 0.5, room => fit(tree(entries), room, 'folders'))
@@ -126,4 +150,21 @@ export function buildRepoMap(files, { task = '', maxBytes = DEFAULT_MAX_BYTES, i
       fit(ranked.map(({ path, symbols }) => `${path}: ${symbols.join(' ')}`), room, 'files'))
   }
   return parts.join('\n\n')
+}
+
+// Only include complete, explicitly named source files. A partial excerpt can
+// look like the whole file to a model using write_file. Share the map's cap.
+export function withTaskFiles(map, files, task, writable) {
+  const paths = new Set(task.match(/[\w./-]+/g)?.map(token => token.replace(/^\.\//, '').replace(/\.+$/, '')))
+  const header = '\n\nInitial files (JSON, before any tool calls). Use these directly unless changed:'
+  let added = ''
+  for (const path of paths) {
+    if (!Object.hasOwn(files, path) || !/\.(?:[cm]?[jt]sx?|py|go|rs|blood|md)$/.test(path)) continue
+    const text = files[path]
+    if (text.length > 2048) continue
+    const row = '\n' + JSON.stringify({ path, writable: writable.includes(path), text })
+    if (Buffer.byteLength(added + row) <= 2048) added += row
+  }
+  const seeded = map + header + added
+  return added && Buffer.byteLength(seeded) <= DEFAULT_MAX_BYTES ? seeded : map
 }

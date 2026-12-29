@@ -1,12 +1,15 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { launch } from './host/launch.mjs'
+import { readableFiles, skippedMatcher } from './host/local-files.mjs'
 import { cacheReport } from './host/meter.mjs'
 import { preparePullRequest } from './host/pull-request.mjs'
 import { readStoredRun } from './host/store.mjs'
 import { createDelegateTool, validateSubagents } from './host/subagents.mjs'
 import { isSnapshotPath } from './host/workspace.mjs'
+import { readSkillFiles, splitSkillFiles } from './host/skills.mjs'
 import { createProvider, createProviderRouter } from './providers/index.mjs'
+import { autoSandboxes } from './sandboxes/auto.mjs'
 import { createSandboxDriver, createSandboxPool, parseSandboxShorthand } from './sandboxes/index.mjs'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.turbo', '.cache'])
@@ -37,8 +40,6 @@ const AUTO_PROVIDER_ORDER = [
   'groq', 'deepseek', 'together', 'xai', 'fireworks', 'mistral', 'cerebras',
   'vercel-gateway', 'openai-compatible'
 ]
-
-const AUTO_SANDBOX_ORDER = ['boat', 'vercel', 'e2b', 'daytona', 'fly', 'modal', 'docker']
 
 const KNOWN_PROVIDER_PREFIXES = new Set([
   ...Object.keys(PROVIDER_ENV_MAP),
@@ -104,10 +105,15 @@ function splitCommand(cmd) {
 /** Enough to say what is missing without walking a huge folder to its end. */
 const MAX_SKIPPED = 1000
 
+/**
+ * The text files of a folder. In a Git repository, ignored files are left out, and
+ * untracked secrets always are. onSkip gets each of them, and 'name/' for a folder.
+ */
 export function readDirectoryFiles(dirPath, { maxFiles = 500, maxTotalBytes = 4 * 1024 * 1024, include, exclude, onSkip } = {}) {
   const root = path.resolve(dirPath)
   const includeRe = compileGlobs(include)
   const excludeRe = compileGlobs(exclude)
+  const readable = readableFiles(root)
   const files = {}
   let count = 0
   let totalBytes = 0
@@ -123,13 +129,14 @@ export function readDirectoryFiles(dirPath, { maxFiles = 500, maxTotalBytes = 4 
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue
         if (excludeRe && excludeRe.some(re => re.test(rel) || re.test(rel + '/'))) continue
+        if (!readable.folder(rel)) { skip(rel + '/'); continue }
         walk(path.join(absDir, entry.name), rel)
         continue
       }
       if (!entry.isFile()) continue
       if (includeRe && !includeRe.some(re => re.test(rel))) continue
       if (excludeRe && excludeRe.some(re => re.test(rel))) continue
-      if (count >= maxFiles) { skip(rel); continue }
+      if (count >= maxFiles || !readable.file(rel)) { skip(rel); continue }
       const abs = path.join(absDir, entry.name)
       const st = statSync(abs)
       if (st.size > 1024 * 1024 || totalBytes + st.size > maxTotalBytes) { skip(rel); continue }
@@ -184,13 +191,13 @@ function applyFileChanges(targetDir, before = {}, after = {}, { unseen = [], bin
   const deleted = []
   const changed = diffFileSets(before, after)
 
-  const notLoaded = new Set(unseen)
+  const wasSkipped = skippedMatcher(unseen)
   const targets = changed.map(rel => {
     if (!rel || path.isAbsolute(rel) || rel.split('/').some(seg => !seg || seg === '.' || seg === '..')) {
       throw new Error(`Unsafe relative path '${rel}'`)
     }
     const dest = resolveTarget(rootReal, rel)
-    if (notLoaded.has(rel) && !Object.hasOwn(before, rel) && existsSync(dest)) {
+    if (wasSkipped(rel) && !Object.hasOwn(before, rel) && existsSync(dest)) {
       throw new Error(`'${rel}' exists but was not loaded, so the agent did not see what it would replace`)
     }
     return [rel, dest]
@@ -317,16 +324,7 @@ export function resolveSandboxOption(sandboxInput, tierInput, specInput, env = p
   const spec = specInput ?? parsed.spec
 
   if (!id || id === 'auto') {
-    id = AUTO_SANDBOX_ORDER.find(candidate => {
-      if (candidate === 'boat') return Boolean(env?.BOAT_API_KEY?.trim())
-      if (candidate === 'vercel') return Boolean((env?.VERCEL_TOKEN || env?.VERCEL_OIDC_TOKEN)?.trim() && env?.VERCEL_PROJECT_ID?.trim())
-      if (candidate === 'e2b') return Boolean(env?.E2B_API_KEY?.trim())
-      if (candidate === 'daytona') return Boolean(env?.DAYTONA_API_KEY?.trim())
-      if (candidate === 'fly') return Boolean(env?.FLY_API_TOKEN?.trim() && env?.FLY_APP_NAME?.trim())
-      if (candidate === 'modal') return Boolean(env?.MODAL_TOKEN_ID?.trim() && env?.MODAL_TOKEN_SECRET?.trim() && env?.MODAL_BASE_URL?.trim())
-      if (candidate === 'docker') return true
-      return false
-    }) ?? 'docker'
+    id = autoSandboxes(env)[0]
   }
 
   const base = typeof parsed === 'object' ? { ...parsed, id } : { id }
@@ -466,6 +464,8 @@ function buildLaunchSpec(task, options = {}) {
     concisePrompt = true,
     promptCache = true,
     repoMap = true,
+    skills = 'auto',
+    skillFiles: rawSkillFiles,
     syncMode = 'delta',
     maxOutputTokens,
     fork,
@@ -495,6 +495,18 @@ function buildLaunchSpec(task, options = {}) {
       else skippedFiles.push(rel)
     }
   }
+  // A snapshot also refuses .claude/skills and its like, so they travel beside the files.
+  // Taken out here, so that subagents get them too and no result counts them as files.
+  let skillFiles
+  if (skills && !harness && !inSandbox) {
+    const given = files && splitSkillFiles(files)
+    files = given?.files
+    skillFiles = {
+      ...(dir && readSkillFiles(dir, { skip: rel => compileGlobs(exclude)?.some(re => re.test(rel)) })),
+      ...given?.skillFiles,
+      ...rawSkillFiles
+    }
+  }
   const normalizedGit =
     typeof git === 'string' ? { cwd: path.resolve(git), commit: 'HEAD' } : git
 
@@ -511,13 +523,11 @@ function buildLaunchSpec(task, options = {}) {
         ? { allow: [verifyBin] }
         : undefined
 
-  // Speed-first verification defaults:
+  // Verification defaults:
   // - No test/verify requested -> 'none' (0 wasted VMs!)
-  // - test/verify + exec enabled -> 'reuse' (verify inside the warm dev VM, 1 VM total!)
-  // - test/verify without exec -> 'fresh' (1 VM total)
-  const verifyMode =
-    rawVerifyMode ??
-    (!hasVerifyCommand ? 'none' : execPolicy || inSandbox ? 'reuse' : 'fresh')
+  // - test/verify -> 'fresh', because the agent's commands could have changed anything in the
+  //   dev VM, including the test runner. 'reuse' saves that VM for a caller who accepts this.
+  const verifyMode = rawVerifyMode ?? (hasVerifyCommand ? 'fresh' : 'none')
 
   const github = normalizeGitHubOption(rawGithub, env)
   if (github && readOnly) github.allowWrite = false
@@ -536,6 +546,7 @@ function buildLaunchSpec(task, options = {}) {
           // A child without a model of its own uses the parent's, at the parent's price.
           ...(!child.model && { model: rawModel, provider, ...(rawPricing && { pricing: rawPricing }) }),
           sandbox, env, hooks, telemetry, launchFn,
+          ...(skillFiles && { skillFiles }),
           ...child,
           readOnly: readOnly || !!child.readOnly,
           subagents: child.subagents === true ? subagents : child.subagents || undefined,
@@ -591,7 +602,8 @@ function buildLaunchSpec(task, options = {}) {
       ...(idempotencyKey && { idempotencyKey }),
       ...(maxOutputTokens && { maxOutputTokens }),
       ...(fork && { fork }),
-      enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, syncMode,
+      enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, skills: !harness && skills, syncMode,
+      ...(skillFiles && Object.keys(skillFiles).length > 0 && { skillFiles }),
       ...(pricing ? { pricing } : {}),
       modelCalls: maxCalls,
       maxRepairRounds: verifyMode === 'none' ? 0 : maxRepairRounds,
@@ -748,11 +760,11 @@ oneg.fork = async function forkRun(runId, { database, atStep, atFactIndex, hint,
  * Example: `await oneg.pr('Fix the flaky date test', { repo: 'owner/repo', test: 'npm test' })`
  */
 oneg.pr = async function openPullRequest(task, options = {}) {
-  const { repo, base, branch, title, draft = true, token, github, apiBaseUrl, fetch, ...rest } = options
+  const { repo, base, branch, title, draft = true, token, github, allowCiChanges, apiBaseUrl, fetch, ...rest } = options
   const { env = process.env, signal, readOnly, files, dir } = rest
   if (readOnly) throw new TypeError('oneg.pr() needs a run that may edit files')
   const pull = await preparePullRequest({
-    repo, base, branch, title, draft, apiBaseUrl, fetch, signal,
+    repo, base, branch, title, draft, allowCiChanges, apiBaseUrl, fetch, signal,
     token: token ?? firstEnv(env, ['GITHUB_TOKEN', 'GH_TOKEN'])
   })
   const own = files === undefined && dir === undefined && rest.git === undefined

@@ -1,11 +1,15 @@
 ---
 name: oneg-sdk
-description: Set up, configure, and launch fast, efficient cloud coding agents with LeemerLabs ONeg SDK (v0.4.0) and the AgentRed Blood harness: large repositories in the sandbox, pull requests, structured results, read-only runs, forks, subagents, hooks, OpenTelemetry, the oneg CLI, warm VM pools, persistent sessions, multi-provider failover routing, 16 model providers, 7 sandboxes, 7+ harnesses, portable compute tiers, MCP/GitHub tools, and the turnkey MCP server.
+description: Set up and launch cloud coding agents with LeemerLabs ONeg SDK (v0.4.0), which runs AgentRed or another coding harness on your choice of AI provider and sandbox: large repositories in the sandbox, pull requests, structured results, read-only runs, forks, subagents, hooks, OpenTelemetry, the oneg CLI, warm VM pools, persistent sessions, multi-provider failover routing, 16 model providers, 7 sandboxes, 7+ harnesses, portable compute tiers, MCP/GitHub tools, and the turnkey MCP server.
 ---
 
 # ONeg SDK & AgentRed Setup Skill
 
-Use this skill whenever the user wants to install, configure, or launch cloud coding agents with **ONeg SDK** and its native **AgentRed** harness (by LeemerLabs).
+Use this skill whenever the user wants to install, configure, or launch cloud coding agents with **ONeg SDK** (by LeemerLabs). ONeg runs a coding harness on a chosen AI provider and sandbox: its own **AgentRed** harness through `oneg()`, or OpenCode, Codex, Claude Code, Hermes and others through `createSandboxConnector` (see the external harness guide, `external/README.md`).
+
+## Cloudflare Workers
+
+Use `oneg-sdk/workers` with Wrangler's `nodejs_compat` flag. No native build is needed for an external CLI. Call `oneg(task, { harness, sandbox, provider, apiKey, model, files, writable, maxCalls, ctx, signal })` inside the request, reading secrets from bindings. OpenRouter also requires `upstream`. Vercel, Boat, Fly, Daytona and Modal require a preinstalled `sandbox.binary`. E2B can install pinned OpenCode or Codex. For AgentRed or Docker, use `createClient` from `oneg-sdk/client` with a Node Cloud Host. See `WORKERS.md` before using the Node instructions below.
 
 ## 1. Prerequisites & Build
 
@@ -16,7 +20,7 @@ Requirements: **Node.js >= 22.19** (built-in `node:sqlite`), **Git**, **Make**, 
 npm install github:repath500/oneg-sdk
 make -C node_modules/oneg-sdk build
 
-# Or clone locally and run all 562 tests (95 Blood + 467 Node)
+# Or clone locally and run the Blood and Node test suites
 git clone https://github.com/repath500/oneg-sdk.git
 cd oneg-sdk
 make test
@@ -65,8 +69,8 @@ const res = await oneg('Fix the off-by-one bug in paginate.mjs so page 1 starts 
   dir: './src',                              // supports include/exclude globs, or git: '.' or files: { ... }
   model: 'openrouter/tencent/hy4.1-flash',   // or 'anthropic/claude-sonnet-4-6', 'groq/llama-3.3-70b-versatile', 'ollama/qwen2.5-coder'
   sandbox: 'boat:small',                     // or 'vercel:small', 'e2b:medium', 'daytona:large', 'fly:small', 'docker', or oneg.pool(...)
-  test: 'node --test',                       // reuses prewarmed dev VM (1 VM total); omit for 0 VMs! Use verifyMode: 'fresh' for a separate check VM
-  budget: 0.05,                              // hard USD ceiling
+  test: 'node --test',                       // checked in a clean VM; omit for 0 VMs. verifyMode: 'reuse' checks in the agent's own VM: faster, weaker
+  budget: 0.05,                              // USD limit at assumed prices; see "budget" below
   apply: true                                // writes changed files straight back to disk (or call res.apply())
 })
 
@@ -108,10 +112,10 @@ If a command run with `box.exec()` changes files (a formatter, a code generator)
 
 | The user wants | Use |
 | --- | --- |
-| A change in a small folder (up to 500 files, 4 MiB) | `dir: './src'` |
+| A change in a small folder (up to 500 files, 4 MiB) | `dir: './src'`. Files that Git ignores and untracked secrets are left out and named in `res.skippedFiles` |
 | A change in a GitHub repository | `repo: 'owner/name'`, optional `ref` |
 | A large local folder, or one with names like `.github/…` or `app/[id]/…` | `dir: '.', workspaceMode: 'sandbox'` |
-| A pull request | `oneg.pr(task, { repo, … })`: a draft by default. Check `res.pr`, then `res.prError` |
+| A pull request | `oneg.pr(task, { repo, … })`: a draft by default. Check `res.pr`, then `res.prError`. Changes to `.github` and other CI files need `allowCiChanges: true` |
 | An answer and no changes | `readOnly: true`. No sandbox starts |
 | Data in a fixed shape | `schema: { … }` (JSON Schema), then read `res.data` |
 | To retry from the middle of a run | `database: 'runs.sqlite'` on the first run, then `oneg.fork(runId, { database, atStep, model, hint })` |
@@ -166,7 +170,7 @@ const results = await fixer.parallel([
 
 ### Full Control with `launch()` & `await using`
 
-Need streaming, custom pricing cards, external harnesses (`claudeCode`, `critiqueCode`, `aider`, `goose`, `amp`, `createCustomHarness`), or explicit SQLite journal paths? Use `launch()`:
+Need streaming, custom pricing cards, external harnesses (`claudeCode`, `critiqueCode`, `aider`, `goose`, `amp`, `hermes`, `openclaw`, `pi`, `createCustomHarness`), or explicit SQLite journal paths? Use `launch()`:
 
 ```js
 import { launch } from 'oneg-sdk'
@@ -225,7 +229,7 @@ Add the built-in stdio MCP server (`oneg-mcp`) to Claude Code, Codex, Cursor, Op
         "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
         "BOAT_API_KEY": "${BOAT_API_KEY}",
         "ONEG_MODEL": "openrouter/tencent/hy4.1-flash",
-        "ONEG_SANDBOX_TIER": "small"
+        "ONEG_SANDBOX": "boat:small"
       }
     }
   }
@@ -236,7 +240,7 @@ Exposed MCP tools: `cloud_agent_capabilities`, `cloud_agent_select_sandbox`, `cl
 
 - `cloud_agent_launch` also takes `repo`, `ref`, `readOnly` and `schema`.
 - `cloud_agent_fork` can change the model only when `ONEG_DATABASE` names a journal file.
-- `cloud_agent_pr` needs `GITHUB_TOKEN` or `GH_TOKEN`. Set `ONEG_PR_REPOS=owner/a,owner/b` to limit which repositories it may use.
+- `cloud_agent_pr` needs `GITHUB_TOKEN` or `GH_TOKEN`. List the repositories it may change in `ONEG_PR_REPOS=owner/a,owner/b`; without it, none. `ONEG_REPOS` lists the private ones that a launch may read, and `ONEG_GIT_ROOTS` the local folders for `git.cwd`.
 - The older `TURNKEEP_*` names still work.
 
 ## 6. Operational Best Practices
@@ -244,6 +248,8 @@ Exposed MCP tools: `cloud_agent_capabilities`, `cloud_agent_select_sandbox`, `cl
 - **Never print or commit secrets.** Pass API keys only via environment variables or secret files read inside commands.
 - **Know what a budget means:** without `pricing`, `budget` uses assumed prices ($0.15 in, $0.60 out per million tokens). Pass the model's real rates for a limit that holds.
 - **Do not claim live results for v0.4.0:** its new features are tested offline only. Run one small live task before relying on them.
-- **Choose the right sandbox:** Use **Boat** for fastest VM file sync/exec/teardown (`1.96 s` lifecycle median) and **Vercel Sandbox** when strict verified outbound deny-egress is required. Note that Daytona, Fly, and Modal drivers are unit/shell-tested and should be smoke-tested live before production use.
+- **Verify webhooks with `X-Turnkeep-Signature-V2`:** it signs `<X-Turnkeep-Timestamp>.<body>`, so a receiver can refuse a replay. The older `X-Turnkeep-Signature` cannot show one.
+- **Use https:** the client refuses a `token` over `http:` except on loopback. `allowInsecureHttp: true` sends it in the clear.
+- **Choose the right sandbox:** **Boat** and **Vercel Sandbox** both block outbound traffic, and the Boat driver returns a VM only after Boat confirms the block. Boat needs a plan or account with network controls. Note that Daytona, Fly, and Modal drivers are unit/shell-tested and should be smoke-tested live before production use.
 - **Always close handles:** `oneg()` closes automatically; with `launch()`, use `await using job = ...` or `await job.close()` in a `finally` block and check `result.cleanup === 'confirmed'`.
 - **Reproduce benchmarks locally:** `make -C cloud-agent bench` (SDK overhead on a tiny and a 300-file workspace) and `make -C cloud-agent compare` (local durable overhead vs. `libfx`).

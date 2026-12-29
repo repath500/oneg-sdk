@@ -47,7 +47,7 @@ export interface OnegOptions {
   /** Shorthand test/verify command string or argv (e.g. "npm test" or ["node", "--test"]). Auto-enables exec for that runner. */
   test?: string | [string, ...string[]]
   verify?: false | string | Command | [string, ...string[]]
-  /** 'none' skips verification VM (default when no test/verify); 'reuse' verifies in warm dev VM (default when test+exec); 'fresh' boots an isolated check VM. */
+  /** 'none' skips verification VM (default when no test/verify); 'fresh' (default with test/verify) checks in a VM that no agent used; 'reuse' checks in the agent's own dev VM, which saves a boot but trusts what its commands left there. */
   verifyMode?: VerifyMode
   /** Read back every uploaded file before verification command (default false in oneg() for speed). */
   verifyReadback?: boolean
@@ -56,7 +56,11 @@ export interface OnegOptions {
   github?: string | string[] | GitHubToolsConfig
   mcp?: McpServerConfig[]
   tools?: ToolDefinitionEntry[]
-  /** Hard spending ceiling in plain USD (e.g. 0.05 for 5 cents). */
+  /**
+   * Spending limit in USD, such as 0.05, checked before each call. Without `pricing` it assumes
+   * $0.15 per million input tokens and $0.60 per million output tokens, so set `pricing` for
+   * any model that costs more, or the real bill can pass the limit.
+   */
   budget?: number
   pricing?: Pricing
   maxCalls?: number
@@ -106,6 +110,13 @@ export interface OnegOptions {
   concisePrompt?: boolean
   promptCache?: boolean
   repoMap?: boolean
+  /**
+   * Discovers SKILL.md folders and gives the agent a skill tool. On by default, and then a tool
+   * of your own named `skill` wins; `true` makes that an error. Off with an external harness.
+   */
+  skills?: boolean
+  /** More skill folders, path to text, for a run whose files are not in a sandbox. `dir` is read by itself. */
+  skillFiles?: Record<string, string>
   syncMode?: SyncMode
   synchronous?: 'NORMAL' | 'FULL'
   maxOutputTokens?: number
@@ -114,7 +125,7 @@ export interface OnegOptions {
 
 export interface Subagent extends Pick<OnegOptions,
   'model' | 'provider' | 'readOnly' | 'maxCalls' | 'budget' | 'pricing' | 'schema' | 'sandbox' | 'test' | 'exec' |
-  'tools' | 'mcp' | 'github' | 'wallSeconds' | 'maxOutputTokens'> {
+  'tools' | 'mcp' | 'github' | 'wallSeconds' | 'maxOutputTokens' | 'skills'> {
   /** Tells the parent when to use this agent. */
   description?: string
   /** Put before every task. */
@@ -142,6 +153,8 @@ export interface OnegPullRequestOptions extends Omit<OnegOptions, 'readOnly' | '
   draft?: boolean
   /** Default GITHUB_TOKEN or GH_TOKEN. It needs write access to contents and pull requests. */
   token?: string
+  /** Permit changes to .github and other CI configuration. Default false: prError is then CI_CHANGE. */
+  allowCiChanges?: boolean
   apiBaseUrl?: string
   fetch?: typeof fetch
 }

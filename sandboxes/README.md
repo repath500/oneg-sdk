@@ -4,6 +4,8 @@ Node 22 ESM sandbox drivers for **E2B**, **Vercel Sandbox**, local/self-hosted *
 
 The sections below on SDK versions, credentials and security describe E2B and Vercel. [REST drivers](#rest-drivers-daytona-fly-modal) covers Daytona, Fly and Modal, and [Tiers](#tiers-and-shorthand) covers portable sizing for all of them.
 
+On [Cloudflare Workers](../WORKERS.md), all six remote drivers are available. The Vercel driver uses HTTPS with bounded NDJSON command responses. Docker needs a Node host. Boat runs disable monitoring as well as environment inheritance and snapshots because command arguments may contain workspace text.
+
 ## Verified SDK Versions
 
 Both SDKs are **lazily imported** only at `driver.create()` time when no mock `Sandbox` class is injected. Importing `sandboxes/index.mjs` and running mocked unit tests require **zero external npm dependencies**.
@@ -60,7 +62,7 @@ Explicit credentials are **always required**; drivers never silently fall back t
     token: string     // required, non-empty, no control chars (OIDC or PAT)
     teamId: string    // required, non-empty, no control chars
     projectId: string // required, non-empty, no control chars
-    baseUrl?: string  // optional http(s) base URL without credentials, query, or hash
+    baseUrl?: string  // optional https: base URL (http: allowed only on loopback) without credentials, query, or hash
   }
   ```
 
@@ -149,7 +151,7 @@ On Daytona tiers 1 and 2 the organization's network policy takes precedence over
 ### Fly
 
 - **Use a dedicated app with no secrets.** Fly exposes app secrets to every machine in the app.
-- Before its first create, the driver installs a network policy named `oneg-deny-network` on the app, for machines with the metadata `oneg_managed=true`. Fly policies only hold allow rules, so it allows tcp/9 (discard) and thereby denies everything else in both directions. If that fails, `create()` throws `POLICY_NOT_ENFORCED`. `enforceNetworkPolicy: false` skips it and leaves outbound traffic open.
+- Before each create, the driver installs a network policy named `oneg-deny-network` on the app, for machines with the metadata `oneg_managed=true`. Fly policies only hold allow rules, so it allows tcp/9 (discard) and thereby denies everything else in both directions. If that fails, `create()` throws `POLICY_NOT_ENFORCED`. `enforceNetworkPolicy: false` skips it and leaves outbound traffic open.
 - Commands run for at most 600 seconds. Fly also limits the size of an exec response; if you hit `RESPONSE_TOO_LARGE`, lower `limits.maxOutputBytes`.
 
 ### Modal
@@ -190,6 +192,8 @@ Fly moves to performance CPUs when shared ones cannot cover a custom spec. `disk
 - **Daytona, Fly and Modal have not been run against the live services.** Daytona and Fly follow their published OpenAPI specs and docs, and the tests run the real guest commands against mocked HTTP.
 
 - **Symlink TOCTOU**: Pre-flight `getInfo` / `lstat` checks prevent symlink escapes created by prior commands. Because `run()` is awaited synchronously (no host-started background processes), workspace reads/writes happen quiescently between commands; however, if an untrusted command spawns an orphaned background daemon that races to swap a path with a symlink mid-RPC, only guest-kernel `openat2(RESOLVE_BENEATH)` or post-command process freezing eliminates the race completely.
+- **Boat needs a plan or account with network controls.** The driver asks for `deny` and `boat-only`, waits until Boat reports the policy as `enforced`, and otherwise deletes the VM and throws `POLICY_NOT_ENFORCED`. The sizes are `small` 2 vCPU/4 GB, `default` 4/8, `large` 8/16 and `xlarge` 16/32, so the portable `medium` tier uses `small`.
+- **Boat with `ci: true` has open outbound traffic.** Boat takes no network policy for those VMs, so the driver throws `POLICY_NOT_ENFORCED` unless you pass `enforceNetworkPolicy: false`.
 - **Vercel SDK internal log buffering**: In `@vercel/sandbox@5.4.1`, synchronous `Session.runCommand` buffers command output in memory inside the SDK before returning `CommandFinished`; the driver enforces `maxOutputBytes` on the returned `{ stdout, stderr }` strings, whereas E2B additionally disables SDK retention (`retainOutput: false`).
 - **E2B zero-arg execution requires `/usr/bin/env`**: Because `e2b@2.68.0` `commands.run` always appends its first argument to `process.args`, invoking a command with zero arguments uses `/usr/bin/env -- <cmd>` (standard on Linux FHS images; distroless images without `/usr/bin/env` require at least one arg or a template with `env`).
 - **Provider control-plane verification**: Account/plan-level firewall enforcement, actual billing termination, and orphan reconciliation still require live provider verification and an independent reaper outside these stateless drivers (see `docs/cloud-agent-sdk/runtime.md`).

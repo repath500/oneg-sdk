@@ -1,0 +1,239 @@
+namespace harness.agents
+
+pub layer Sandbox.Disabled: Sandbox {
+    fn read(path: str) -> str fails { SandboxError } { fail .Denied }
+    fn write(path: str, text: str) fails { SandboxError } { fail .Denied }
+    fn list() -> Vec<str> fails { SandboxError } { fail .Denied }
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> ExecResult fails { SandboxError } { fail .Denied }
+    fn close() {}
+}
+
+@derive(Eq, std.Json)
+pub enum Tool { Read, List, Write, Edit, Search, Exec, Custom { def: ToolDef, read_only: bool } }
+
+@derive(Show)
+pub enum ToolError { InvalidArguments, Denied, Failed { message: str }, Ambiguous }
+pub shareable service Toolbox default Toolbox.None {
+    fn call(name: str, args: str) -> str fails { ToolError }
+}
+pub layer Toolbox.None: Toolbox {
+    fn call(name: str, args: str) -> str fails { ToolError } { fail .Denied }
+}
+
+pub fn custom<T: std.JsonSchema>(name: str, description: str, read_only: bool) -> Tool {
+    .Custom { def: ToolDef { name: name.clone(), description: description.clone(), schema: T.json_schema().encode() }, read_only }
+}
+
+pub fn arguments<T: std.Json + std.Clone>(json: str) -> T fails { ToolError } {
+    match try std.json.decode<T>(json) {
+        .Ok(input) => input.clone(),
+        .Err(err) => fail .Failed { message: bad_field(err) },
+    }
+}
+
+@derive(Eq, std.Json)
+pub enum Guard { Deny { phrase: str }, MaxBytes { bytes: u64 } }
+
+@derive(std.Json)
+pub struct Agent {
+    pub name: str
+    pub instructions: str
+    pub model: str
+    pub tools: Vec<Tool> = []
+    pub handoffs: Vec<str> = []
+    pub children: Vec<str> = []
+    pub input_guards: Vec<Guard> = []
+    pub output_guards: Vec<Guard> = []
+    pub output_schema: Option<str> = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Limits {
+    pub turns: u64 = 12
+    pub max_tokens: u64 = 1000000
+    pub max_input_tokens: u64 = 32768
+    pub max_output_tokens: u64 = 2048
+    pub usd_micros: Option<u64> = .None
+    pub timeout_ms: u64 = 30000
+    pub max_bytes: u64 = 65536
+}
+
+@derive(std.Json)
+pub struct Runner { pub agents: Vec<Agent>, pub limits: Limits = Limits {} }
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+struct ReadArgs { path: str }
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+struct WriteArgs { path: str, text: str }
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+struct ExecArgs { cmd: str, args: Vec<str> }
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+struct Target { agent: str, input: str }
+
+enum Action {
+    Edit { input: EditArgs }
+    Search { query: str }
+    Custom { call: ToolCall, read_only: bool }
+    Read { path: str }
+    List
+    Write { input: WriteArgs }
+    Exec { input: ExecArgs }
+    Transfer { target: Target, child: bool }
+}
+
+pub fn Tool.definition(t: Tool) -> ToolDef {
+    match t {
+        .Edit => ToolDef { name: "apply_patch", description: "Replace unique nonoverlapping exact spans of the original file in one write", schema: EditArgs.json_schema().encode() },
+        .Search => ToolDef { name: "search", description: "Search literal text in up to 256 files, returning matching lines", schema: SearchArgs.json_schema().encode() },
+        .Custom { def, .. } => def.clone(),
+        .Read => ToolDef { name: "read", description: "Read a workspace file", schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}" },
+        .List => ToolDef { name: "list", description: "List workspace files", schema: "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}" },
+        .Write => ToolDef { name: "write_file", description: "Write a workspace file", schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"}},\"required\":[\"path\",\"text\"],\"additionalProperties\":false}" },
+        .Exec => ToolDef { name: "exec", description: "Execute a program in the sandbox", schema: "{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"cmd\",\"args\"],\"additionalProperties\":false}" },
+    }
+}
+
+fn definitions(a: Agent) -> Vec<ToolDef> {
+    let defs: Vec<ToolDef> = []
+    for t in a.tools { defs.push(t.definition()) }
+    for child in [true, false] {
+        let names = if child { std.json.encode(a.children) } else { std.json.encode(a.handoffs) }
+        if names == "[]" { continue }
+        defs.push(ToolDef {
+            name: if child { "delegate" } else { "handoff" },
+            description: if child { "Ask another agent and receive its answer" } else { "Transfer this task to another agent" },
+            schema: "{\"type\":\"object\",\"properties\":{\"agent\":{\"type\":\"string\",\"enum\":$names},\"input\":{\"type\":\"string\"}},\"required\":[\"agent\",\"input\"],\"additionalProperties\":false}"
+        })
+    }
+    move defs
+}
+
+fn action(a: Agent, call: ToolCall) -> Option<Action> {
+    let .Ok(doc) = try std.json.Doc.parse(call.args) else { return .None }
+    for tool in a.tools {
+        if tool is .Custom { def, read_only } && def.name == call.name {
+            if !valid_output(def.schema, call.args) { return .None }
+            return .Some(.Custom { call: call.clone(), read_only })
+        }
+    }
+    match call.name {
+        "apply_patch" if a.tools.contains(.Edit) => {
+            let .Ok(input) = try doc.decode<EditArgs>() else { return .None }
+            .Some(.Edit { input: move input })
+        },
+        "search" if a.tools.contains(.Search) => {
+            let .Ok(input) = try doc.decode<SearchArgs>() else { return .None }
+            .Some(.Search { query: input.query.clone() })
+        },
+        "read" if a.tools.contains(.Read) => {
+            let .Ok(args) = try doc.decode<ReadArgs>() else { return .None }
+            .Some(.Read { path: args.path.clone() })
+        },
+        "list" if a.tools.contains(.List) && doc.root().is_object() && doc.root().len() == 0 => .Some(.List),
+        "write_file" if a.tools.contains(.Write) => {
+            let .Ok(input) = try doc.decode<WriteArgs>() else { return .None }
+            .Some(.Write { input: move input })
+        },
+        "exec" if a.tools.contains(.Exec) => {
+            let .Ok(input) = try doc.decode<ExecArgs>() else { return .None }
+            .Some(.Exec { input: move input })
+        },
+        "handoff" | "delegate" => {
+            let .Ok(target) = try doc.decode<Target>() else { return .None }
+            let child = call.name == "delegate"
+            if child && !a.children.contains(target.agent) { return .None }
+            if !child && !a.handoffs.contains(target.agent) { return .None }
+            .Some(.Transfer { target: move target, child })
+        },
+        _ => .None,
+    }
+}
+
+@derive(std.Json)
+struct Output { exit_code: i64, stdout: str, stderr: str, truncated: bool }
+
+fn handle(op: Action, limits: Limits) -> str needs { Sandbox, Toolbox } fails { SandboxError } {
+    let text = match op {
+        .Edit { input } => {
+            let old = Sandbox.read(input.path)?
+            let .Some(next) = edited(old, input.edits) else { return error_json("Each before must have one unique, nonoverlapping match") }
+            Sandbox.write(input.path, next)?
+            "edited"
+        },
+        .Search { query } => search(query, limits.max_bytes)?,
+        .Custom { call, .. } => match try Toolbox.call(call.name, call.args) {
+            .Ok(result) => result.clone(),
+            .Err(.Ambiguous) => fail .Ambiguous,
+            .Err(.Failed { message }) => return error_json(message),
+            .Err(err) => return error_json("$err"),
+        },
+        .Read { path } => Sandbox.read(path)?,
+        .List => std.json.encode(Sandbox.list()?),
+        .Write { input } => { Sandbox.write(input.path, input.text)?; "written" },
+        .Exec { input } => {
+            let r = Sandbox.exec(input.cmd, input.args, limits.timeout_ms, limits.max_bytes)?
+            std.json.encode(Output { exit_code: r.exit_code, stdout: r.stdout.clone(), stderr: r.stderr.clone(), truncated: r.truncated })
+        },
+        .Transfer { .. } => fail .Denied,
+    }
+    if text.len() > limits.max_bytes || text.len() > harness.MAX_RESULT_BYTES { return "{\"error\":\"result_too_large\"}" }
+    move text
+}
+
+fn independent(op: Action) -> bool {
+    if op is .Custom { read_only, .. } { return read_only }
+    op is .Read { .. } | .List | .Search { .. }
+}
+
+fn allowed(a: Agent) -> Vec<str> fails { Reason } {
+    let names: Vec<str> = ["handoff", "delegate", "agentred_rejected"]
+    for tool in a.tools {
+        if tool is .Custom { def, .. } {
+            if names.contains(def.name) || harness.Tool.from_name(def.name) is .Some(_) { fail .InvalidConfiguration }
+            names.push(def.name.clone())
+        }
+    }
+    move names
+}
+
+fn error_json(message: str) -> str {
+    let n = std.text.floor_char_boundary(message, std.num.min(message.len(), 512))
+    let safe = std.json.encode(message[0..n].clone())
+    "{\"error\":$safe}"
+}
+
+fn bad_field(err: std.json.Bad) -> str {
+    let field = err.field ?? "arguments"
+    "Invalid $field at byte ${err.at}, expected ${err.expected}"
+}
+
+fn invalid(a: Agent, c: ToolCall) -> str {
+    for def in definitions(a) {
+        if def.name != c.name { continue }
+        if (try std.json.Doc.parse(c.args)) is .Err(err) { return bad_field(err) }
+        if (try std.json.Doc.parse(def.schema)) is .Ok(schema) {
+            let .Ok(args) = try std.json.Doc.parse(c.args) else { return "Invalid arguments" }
+            let root = schema.root()
+            if root.get("required") is .Some(required) {
+                let elems = required.elems()
+                while elems.next(required) is .Some(key) {
+                    if key.as_str() is .Some(name) && args.root().get(name) is .None { return "Missing field $name" }
+                }
+            }
+            if root.get("properties") is .Some(props) {
+                let fields = args.root().fields()
+                while fields.next(args.root()) is .Some(field) {
+                    let name = field.key_str()
+                    let .Some(sub) = props.get(name) else { return "Unknown field $name" }
+                    if !conforms(sub, field.value, 0) { return "Invalid field $name" }
+                }
+            }
+        }
+        return "Invalid arguments for ${c.name}"
+    }
+    "Unavailable tool. Choose one of the declared tools."
+}

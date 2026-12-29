@@ -1,0 +1,594 @@
+/// Anthropic Messages API wire codec (`POST /v1/messages`).
+/// Reference: `cloud-agent/providers/anthropic.mjs`.
+namespace harness.agents.providers
+
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 16000u64
+
+pub struct AnthropicEncodeOpts {
+    pub provider_id: str
+    pub model: str
+    pub stream: bool = true
+}
+
+const ANTHROPIC_CACHE_MARK: str = ",\"cache_control\":{\"type\":\"ephemeral\"}"
+
+priv fn push_anthropic_call(mut out: std.bytes.Bytes, c: harness.agents.ToolCall) {
+    out.push_str("{\"type\":\"tool_use\",")
+    json_push_kv_str(mut out, "id", c.id)
+    out.push_byte(0x2cu8)
+    json_push_kv_str(mut out, "name", c.name)
+    out.push_str(",\"input\":")
+    out.push_str(if is_valid_json_object(c.args) { c.args.clone() } else { "{}" })
+    out.push_byte(0x7du8)
+}
+
+/// Indexes of the last message in each of the final two user turns. Marking both
+/// keeps the previous request's cache entry within the API's 20-block lookback.
+priv fn cache_points(messages: [harness.agents.Message]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = messages.len()
+    while i > 0u64 && out.len() < 2u64 {
+        i -= 1u64
+        if messages[i] is .Assistant { .. } { continue }
+        if i + 1u64 == messages.len() || messages[i + 1u64] is .Assistant { .. } { out.push(i) }
+    }
+    move out
+}
+
+/// Encodes a `ModelRequest` for the Anthropic Messages API.
+/// Requests with tools mark their prefix for caching, because the next turn resends it.
+/// Merges consecutive user/tool messages into one `user` turn as required by Anthropic.
+/// Replays `Message.Assistant.opaque` thinking blocks ONLY when `opaque.provider == opts.provider_id`.
+pub fn encode_anthropic_request(request: harness.agents.ModelRequest, opts: AnthropicEncodeOpts) -> str fails { harness.agents.ModelError } {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x7bu8)
+    json_push_kv_str(mut out, "model", opts.model)
+    out.push_byte(0x2cu8)
+    json_push_kv_bool(mut out, "stream", opts.stream)
+    out.push_byte(0x2cu8)
+    let max_toks = if request.max_output_tokens > 0u64 { request.max_output_tokens } else { ANTHROPIC_DEFAULT_MAX_TOKENS }
+    json_push_kv_u64(mut out, "max_tokens", max_toks)
+
+    let caching = request.tools.len() > 0u64
+    let marks = if caching { cache_points(request.messages) } else { [] }
+    if request.instructions.len() > 0u64 {
+        out.push_str(",\"system\":[{\"type\":\"text\",")
+        json_push_kv_str(mut out, "text", request.instructions)
+        if caching { out.push_str(ANTHROPIC_CACHE_MARK) }
+        out.push_str("}]")
+    }
+    if request.output_schema is .Some(schema) {
+        if !is_valid_json_object(schema) {
+            fail .InvalidRequest { message: "output_schema must be a valid JSON object" }
+        }
+        out.push_str(",\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":")
+        out.push_str(schema)
+        out.push_str("}}")
+    }
+
+    // Group adjacent same-role turns (`user` + `tool` -> `user`, `assistant` -> `assistant`).
+    out.push_str(",\"messages\":[")
+    let open_role = ""
+    let first_turn = true
+    let first_block = true
+
+    for mi in 0u64..request.messages.len() {
+        let msg = request.messages[mi]
+        let target_role = match msg {
+            .Assistant { .. } => "assistant",
+            .User { .. } => "user",
+            .Tool { .. } => "user",
+        }
+        if open_role != target_role {
+            if open_role.len() > 0u64 {
+                out.push_str("]}")
+            }
+            if !first_turn { out.push_byte(0x2cu8) }
+            first_turn = false
+            out.push_str("{\"role\":")
+            std.json.push_str(mut out, target_role)
+            out.push_str(",\"content\":[")
+            open_role = target_role
+            first_block = true
+        }
+
+        match msg {
+            .User { text } => {
+                if !first_block { out.push_byte(0x2cu8) }
+                first_block = false
+                out.push_str("{\"type\":\"text\",")
+                json_push_kv_str(mut out, "text", text)
+                if marks.contains(mi) { out.push_str(ANTHROPIC_CACHE_MARK) }
+                out.push_byte(0x7du8)
+            }
+            .Tool { id, content, .. } => {
+                if !first_block { out.push_byte(0x2cu8) }
+                first_block = false
+                out.push_str("{\"type\":\"tool_result\",")
+                json_push_kv_str(mut out, "tool_use_id", id)
+                out.push_byte(0x2cu8)
+                json_push_kv_str(mut out, "content", content)
+                if marks.contains(mi) { out.push_str(ANTHROPIC_CACHE_MARK) }
+                out.push_byte(0x7du8)
+            }
+            .Assistant { text, calls, opaque } => {
+                // Replay the turn in its original order; only the same provider can read it.
+                let items = native_items(opaque, opts.provider_id)
+                let left = calls.clone()
+                if items is .Some(list) {
+                    for item in list {
+                        match item {
+                            .Raw { json } => {
+                                if !first_block { out.push_byte(0x2cu8) }
+                                first_block = false
+                                out.push_str(json)
+                            }
+                            .Call { id } => {
+                                for k in 0u64..left.len() {
+                                    if left[k].id != id { continue }
+                                    if !first_block { out.push_byte(0x2cu8) }
+                                    first_block = false
+                                    push_anthropic_call(mut out, left[k])
+                                    let _ = try left.remove(k)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } else if text.len() > 0u64 {
+                    if !first_block { out.push_byte(0x2cu8) }
+                    first_block = false
+                    out.push_str("{\"type\":\"text\",")
+                    json_push_kv_str(mut out, "text", text)
+                    out.push_byte(0x7du8)
+                }
+                for c in left {
+                    if !first_block { out.push_byte(0x2cu8) }
+                    first_block = false
+                    push_anthropic_call(mut out, c)
+                }
+            }
+        }
+    }
+    if open_role.len() > 0u64 {
+        out.push_str("]}")
+    }
+    out.push_byte(0x5du8)
+
+    if request.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..request.tools.len() {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            let t = request.tools[i]
+            if !is_valid_json_object(t.schema) {
+                fail .InvalidRequest { message: "tool schema must be a valid JSON object" }
+            }
+            out.push_byte(0x7bu8)
+            json_push_kv_str(mut out, "name", t.name)
+            out.push_byte(0x2cu8)
+            json_push_kv_str(mut out, "description", t.description)
+            out.push_str(",\"input_schema\":")
+            out.push_str(t.schema)
+            out.push_byte(0x7du8)
+        }
+        out.push_str("],\"tool_choice\":{\"type\":\"auto\"}")
+    }
+
+    out.push_byte(0x7du8)
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail .InvalidRequest { message: "failed to encode anthropic request" },
+    }
+}
+
+/// Reasons this codec does not know, `refusal` and `schema_enforcement_failed`
+/// included, mean the output must not be used and no tool may run.
+priv fn map_anthropic_finish(stop_reason: str) -> harness.agents.Finish {
+    match stop_reason {
+        "end_turn" | "stop_sequence" => .Stop,
+        "tool_use" => .Tools,
+        "max_tokens" | "model_context_window_exceeded" => .Length,
+        _ => .Refused,
+    }
+}
+
+priv fn parse_anthropic_usage(u: std.json.DocNode) -> harness.agents.Usage {
+    let base_in = match u.get("input_tokens") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let cache_read = match u.get("cache_read_input_tokens") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let cache_write = match u.get("cache_creation_input_tokens") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let out_toks = match u.get("output_tokens") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    harness.agents.Usage {
+        input: base_in + cache_read + cache_write,
+        cached_input: cache_read,
+        output: out_toks,
+        cache_write,
+    }
+}
+
+/// Decodes a non-streaming Anthropic Messages JSON response strictly.
+pub fn decode_anthropic_response(body: str, provider_id: str, fallback_model: str) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    let doc = parse_json_strict(body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail .InvalidRequest { message: "anthropic response is not an object" }
+    }
+    let rtype = match root.get("type") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if rtype == "error" || root.get("error") is .Some(_) {
+        fail .InvalidRequest { message: "anthropic returned an error payload" }
+    }
+    let model = match root.get("model") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if s.len() > 0u64 => s,
+            _ => fallback_model.clone(),
+        },
+        .None => fallback_model.clone(),
+    }
+    let stop_reason = match root.get("stop_reason") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if stop_reason.len() == 0u64 {
+        fail .InvalidRequest { message: "anthropic response missing stop_reason" }
+    }
+    let usage = match root.get("usage") {
+        .Some(u) if u.is_object() => parse_anthropic_usage(u),
+        _ => harness.agents.Usage {},
+    }
+    let .Some(content) = root.get("content") else {
+        fail .InvalidRequest { message: "anthropic response missing content" }
+    }
+    if !content.is_array() {
+        fail .InvalidRequest { message: "anthropic content is not an array" }
+    }
+
+    let text = ""
+    let calls: Vec<harness.agents.ToolCall> = []
+    let native = NativeTurn.new()
+
+    let elems = content.elems()
+    while elems.next(content) is .Some(block) {
+        let btype = match block.get("type") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        if btype == "text" {
+            if block.get("text") is .Some(tv) {
+                if tv.as_str() is .Some(s) && s.len() > 0u64 {
+                    text.push(s)
+                    // The API rejects empty text blocks on replay.
+                    native.push_raw(block.encode(), false)
+                }
+            }
+        } else if btype == "tool_use" {
+            if calls.len() >= MAX_TOOL_CALLS {
+                fail .InvalidRequest { message: "anthropic returned too many tool calls" }
+            }
+            let id = match block.get("id") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            let name = match block.get("name") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            let args = match block.get("input") {
+                .Some(v) if v.is_object() => v.encode(),
+                _ => fail .InvalidRequest { message: "anthropic tool_use missing object input" },
+            }
+            let call = harness.agents.ToolCall { id: move id, name: move name, args: move args }
+            validate_tool_call(call)?
+            native.push_call(call.id)
+            calls.push(move call)
+        } else if btype == "thinking" || btype == "redacted_thinking" {
+            native.push_raw(block.encode(), true)
+        }
+    }
+
+    harness.agents.ModelReply {
+        text: move text,
+        calls: move calls,
+        finish: map_anthropic_finish(stop_reason),
+        usage,
+        opaque: native.into_opaque(provider_id),
+        cost_micros: .None,
+        provider: provider_id.clone(),
+        model: move model,
+    }
+}
+
+struct AnthropicBlock {
+    kind: str
+    id: str
+    name: str
+    text: str
+    json: str
+    thinking: str
+    signature: str
+    /// Encrypted payload of a `redacted_thinking` block.
+    data: str
+}
+
+/// Streaming accumulator for Anthropic Messages SSE.
+pub struct AnthropicStreamAcc {
+    priv provider_id: str
+    priv fallback_model: str
+    priv started: bool
+    priv done: bool
+    priv model: str
+    priv stop_reason: str
+    priv base_in: u64
+    priv cache_read: u64
+    priv cache_write: u64
+    priv out_toks: u64
+    priv blocks: Vec<AnthropicBlock>
+    priv sent_delta: bool
+}
+
+pub fn AnthropicStreamAcc.new(provider_id: str, fallback_model: str) -> AnthropicStreamAcc {
+    AnthropicStreamAcc {
+        provider_id: provider_id.clone(),
+        fallback_model: fallback_model.clone(),
+        started: false,
+        done: false,
+        model: "",
+        stop_reason: "",
+        base_in: 0u64,
+        cache_read: 0u64,
+        cache_write: 0u64,
+        out_toks: 0u64,
+        blocks: [],
+        sent_delta: false,
+    }
+}
+
+pub fn AnthropicStreamAcc.sent_any_delta(acc: AnthropicStreamAcc) -> bool { acc.sent_delta }
+
+priv fn update_anthropic_usage(mut acc: AnthropicStreamAcc, u: std.json.DocNode) {
+    if u.get("input_tokens") is .Some(v) {
+        if v.as_u64() is .Some(n) { acc.base_in = n }
+    }
+    if u.get("cache_read_input_tokens") is .Some(v) {
+        if v.as_u64() is .Some(n) { acc.cache_read = n }
+    }
+    if u.get("cache_creation_input_tokens") is .Some(v) {
+        if v.as_u64() is .Some(n) { acc.cache_write = n }
+    }
+    if u.get("output_tokens") is .Some(v) {
+        if v.as_u64() is .Some(n) { acc.out_toks = n }
+    }
+}
+
+pub fn AnthropicStreamAcc.on_frame(mut acc: AnthropicStreamAcc, frame: SseFrame, deltas: std.sync.Channel<str>) fails { harness.agents.ModelError } {
+    if acc.done {
+        fail .InvalidRequest { message: "received Anthropic frame after message_stop" }
+    }
+    let doc = parse_json_strict(frame.data)?
+    let root = doc.root()
+    let etype = match root.get("type") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if etype == "error" {
+        fail .InvalidRequest { message: "anthropic stream emitted error event" }
+    }
+    if etype == "ping" { return }
+
+    if etype == "message_start" {
+        if acc.started {
+            fail .InvalidRequest { message: "duplicate anthropic message_start" }
+        }
+        let .Some(msg) = root.get("message") else {
+            fail .InvalidRequest { message: "anthropic message_start missing message" }
+        }
+        acc.started = true
+        if msg.get("model") is .Some(m) {
+            if m.as_str() is .Some(s) { acc.model = move s }
+        }
+        if msg.get("usage") is .Some(u) {
+            if u.is_object() { update_anthropic_usage(mut acc, u) }
+        }
+        return
+    }
+
+    if !acc.started {
+        fail .InvalidRequest { message: "anthropic stream frame arrived before message_start" }
+    }
+
+    if etype == "content_block_start" {
+        let idx = match root.get("index") {
+            .Some(v) => match v.as_u64() { .Some(n) => n, .None => fail .InvalidRequest { message: "bad block index" } },
+            .None => fail .InvalidRequest { message: "missing block index" },
+        }
+        if idx != acc.blocks.len() || acc.blocks.len() >= MAX_TOOL_CALLS + 16u64 {
+            fail .InvalidRequest { message: "out-of-order anthropic content_block_start" }
+        }
+        let .Some(cb) = root.get("content_block") else {
+            fail .InvalidRequest { message: "missing content_block" }
+        }
+        let kind = match cb.get("type") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let id = match cb.get("id") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let name = match cb.get("name") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let text = match cb.get("text") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let thinking = match cb.get("thinking") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let signature = match cb.get("signature") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        let data = match cb.get("data") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        if kind == "text" && text.len() > 0u64 {
+            acc.sent_delta = true
+            let _ = deltas.try_send(text.clone())
+        }
+        acc.blocks.push(AnthropicBlock {
+            kind: move kind,
+            id: move id,
+            name: move name,
+            text: move text,
+            json: "",
+            thinking: move thinking,
+            signature: move signature,
+            data: move data,
+        })
+        return
+    }
+
+    if etype == "content_block_delta" {
+        let idx = match root.get("index") {
+            .Some(v) => match v.as_u64() { .Some(n) => n, .None => fail .InvalidRequest { message: "bad delta index" } },
+            .None => fail .InvalidRequest { message: "missing delta index" },
+        }
+        if idx >= acc.blocks.len() {
+            fail .InvalidRequest { message: "anthropic delta references unknown block" }
+        }
+        let .Some(delta) = root.get("delta") else {
+            fail .InvalidRequest { message: "anthropic content_block_delta missing delta" }
+        }
+        let dtype = match delta.get("type") {
+            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        if dtype == "text_delta" {
+            if acc.blocks[idx].kind != "text" {
+                fail .InvalidRequest { message: "text_delta on non-text block" }
+            }
+            let .Some(tv) = delta.get("text") else { fail .InvalidRequest { message: "text_delta missing text" } }
+            let .Some(s) = tv.as_str() else { fail .InvalidRequest { message: "text_delta text not string" } }
+            if s.len() > 0u64 {
+                acc.blocks[idx].text.push(s)
+                acc.sent_delta = true
+                let _ = deltas.try_send(move s)
+            }
+        } else if dtype == "input_json_delta" {
+            if acc.blocks[idx].kind != "tool_use" {
+                fail .InvalidRequest { message: "input_json_delta on non-tool_use block" }
+            }
+            let .Some(pv) = delta.get("partial_json") else {
+                fail .InvalidRequest { message: "input_json_delta missing partial_json" }
+            }
+            let .Some(s) = pv.as_str() else {
+                fail .InvalidRequest { message: "input_json_delta partial_json not string" }
+            }
+            acc.blocks[idx].json.push(s)
+        } else if dtype == "thinking_delta" {
+            if delta.get("thinking") is .Some(v) {
+                if v.as_str() is .Some(s) { acc.blocks[idx].thinking.push(s) }
+            }
+        } else if dtype == "signature_delta" {
+            if delta.get("signature") is .Some(v) {
+                if v.as_str() is .Some(s) { acc.blocks[idx].signature.push(s) }
+            }
+        }
+        return
+    }
+
+    if etype == "message_delta" {
+        if root.get("delta") is .Some(d) {
+            if d.get("stop_reason") is .Some(sr) {
+                if sr.as_str() is .Some(s) {
+                    if s.len() > 0u64 { acc.stop_reason = move s }
+                }
+            }
+        }
+        if root.get("usage") is .Some(u) {
+            if u.is_object() { update_anthropic_usage(mut acc, u) }
+        }
+        return
+    }
+
+    if etype == "message_stop" {
+        acc.done = true
+    }
+}
+
+pub fn AnthropicStreamAcc.finish(move acc: AnthropicStreamAcc) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    if !acc.done || acc.stop_reason.len() == 0u64 {
+        fail .Ambiguous { message: "anthropic stream terminated before message_stop" }
+    }
+    let text = ""
+    let calls: Vec<harness.agents.ToolCall> = []
+    let native = NativeTurn.new()
+
+    for b in move acc.blocks {
+        if b.kind == "text" {
+            if b.text.len() == 0u64 { continue }
+            text.push(b.text)
+            let raw = std.bytes.Bytes.with_capacity(b.text.len() + 32u64)
+            raw.push_str("{\"type\":\"text\",")
+            json_push_kv_str(mut raw, "text", b.text)
+            raw.push_byte(0x7du8)
+            if (try raw.to_str()) is .Ok(json) { native.push_raw(json, false) }
+        } else if b.kind == "tool_use" {
+            let args = if b.json.len() == 0u64 { "{}" } else { move b.json }
+            let call = harness.agents.ToolCall { id: move b.id, name: move b.name, args: move args }
+            validate_tool_call(call)?
+            native.push_call(call.id)
+            calls.push(move call)
+        } else if b.kind == "thinking" || b.kind == "redacted_thinking" {
+            let raw = std.bytes.Bytes.with_capacity(b.thinking.len() + b.signature.len() + b.data.len() + 64u64)
+            raw.push_byte(0x7bu8)
+            json_push_kv_str(mut raw, "type", b.kind)
+            raw.push_byte(0x2cu8)
+            if b.kind == "thinking" {
+                json_push_kv_str(mut raw, "thinking", b.thinking)
+                if b.signature.len() > 0u64 {
+                    raw.push_byte(0x2cu8)
+                    json_push_kv_str(mut raw, "signature", b.signature)
+                }
+            } else {
+                json_push_kv_str(mut raw, "data", b.data)
+            }
+            raw.push_byte(0x7du8)
+            if (try raw.to_str()) is .Ok(json) { native.push_raw(json, true) }
+        }
+    }
+
+    let model = if acc.model.len() > 0u64 { move acc.model } else { move acc.fallback_model }
+    harness.agents.ModelReply {
+        text: move text,
+        calls: move calls,
+        finish: map_anthropic_finish(acc.stop_reason),
+        usage: harness.agents.Usage {
+            input: acc.base_in + acc.cache_read + acc.cache_write,
+            cached_input: acc.cache_read,
+            output: acc.out_toks,
+            cache_write: acc.cache_write,
+        },
+        opaque: native.into_opaque(acc.provider_id),
+        cost_micros: .None,
+        provider: move acc.provider_id,
+        model: move model,
+    }
+}

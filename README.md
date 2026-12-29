@@ -1,8 +1,40 @@
-# ONeg SDK (`oneg-sdk`) · AgentRed Blood Harness
+# ONeg SDK (`oneg-sdk`)
+
+Run the coding harness you want, on the AI provider you want, in the sandbox you want.
+
+| You choose | Options |
+| --- | --- |
+| Harness | AgentRed, which ships with the SDK, or OpenCode, Codex, Claude Code, CritiqueCode, Aider, Goose, Hermes, OpenClaw, Pi or [your own](external/README.md#bring-your-own-cli) |
+| AI provider | 16 with AgentRed, including failover between them. Other harnesses take the ones that speak their protocol |
+| Sandbox | Vercel, E2B, Boat, Daytona, Docker, Fly, Modal or [your own driver](sandboxes/README.md) |
+
+## Cloudflare Workers
+
+Import `oneg` from `oneg-sdk/workers` and enable `nodejs_compat`. Pass a harness, a remote sandbox, a provider and a text workspace. The Worker handles model calls and returns the edited files without installing Blood or SQLite. For AgentRed, connect to a Node Cloud Host through `oneg-sdk/client`.
+
+[Workers quickstart and sandbox requirements](WORKERS.md) · [Worker types](workers.d.mts)
+
+## Bring your own harness
+
+```js
+import { createExternalHarness, createSandboxConnector } from 'oneg-sdk/external'
+
+const connect = createSandboxConnector({
+  sandbox: { id: 'boat', credentials: { apiKey: process.env.BOAT_API_KEY }, from: 'my-snapshot', binary: '/usr/local/bin/opencode' },
+  harness: 'opencode', provider: 'openai-direct', apiKey: process.env.OPENAI_API_KEY, model: 'model-name'
+})
+const result = await createExternalHarness({ id: 'opencode', connect }).run({
+  runId: 'run-1', task: 'Fix the failing test', model: 'model-name', provider: { id: 'openai-direct' },
+  files: { 'sum.mjs': source }, writable: ['sum.mjs'], maxCalls: 20
+})
+```
+
+The provider key stays in your process and the sandbox has no network while the agent works. See [external harnesses](external/README.md).
+
+## AgentRed in five lines
 
 The [typed SDK](index.d.mts) runs the native **AgentRed** (`blood`) coding harness with a [native tool broker](broker/README.md), a SQLite WAL worker, an ergonomic 5-line API ([`oneg()`](oneg.mjs)), and an optional authenticated loopback HTTP/SSE service. See the [cloud worker guide](CLOUD.md) for registered routes, Git source selection, CLI, crash recovery and opt-in vendor setup.
 
-## 5-line quickstart (`v0.4.0`)
 
 ```js
 import { oneg } from 'oneg-sdk'
@@ -11,14 +43,15 @@ const res = await oneg('Fix the off-by-one bug in paginate.mjs', {
   dir: './src',                            // or git: '.' or files: { ... }; supports include/exclude globs
   model: 'openrouter/tencent/hy4.1-flash', // 16 providers + multi-provider failover/fastest router
   sandbox: 'boat:small',                   // 7 sandboxes + 0 ms warm VM pools (`oneg.pool`)
-  test: 'node --test',                     // reuses prewarmed dev VM by default (1 VM total); omit for 0 VMs!
-  budget: 0.05,                            // hard USD ceiling
+  test: 'node --test',                     // checked in a clean VM; omit for 0 VMs, verifyMode: 'reuse' for 1
+  budget: 0.05,                            // USD limit at assumed prices; set `pricing` for exact ones
   apply: true                              // writes changed files directly back to disk
 })
 console.log(res.ok, res.changedFiles, res.costUSD)
 ```
 
-- **0-VM / 1-VM speed-first execution:** `oneg()` skips verification VMs completely when no `test`/`verify` is passed (`verifyMode: 'none'`), reuses the prewarmed dev VM when `test`+`exec` are active (`verifyMode: 'reuse'`), and supports strict isolated verification (`verifyMode: 'fresh'`) on demand.
+- **Verification you can rely on:** `oneg()` starts no verification VM when no `test`/`verify` is passed (`verifyMode: 'none'`). Otherwise it checks the returned files in a VM that no agent has used (`verifyMode: 'fresh'`). `verifyMode: 'reuse'` checks in the agent's own warm VM. That saves a boot, but the agent's commands could have changed the test runner there. `result.verification.mode` says which one ran.
+- **Local secrets stay local:** with `dir`, files that Git ignores and untracked secrets such as `.env`, private keys and `credentials.json` are not loaded. `skippedFiles` names them. Pass a file in `files` to send it anyway.
 - **Warm VM Pools (`oneg.pool` / `createSandboxPool`):** Keep clean microVMs pre-booted in the background for **0 ms** acquisition across concurrent runs (`const pool = oneg.pool('boat:small', { minWarm: 2 })`).
 - **Persistent Cloud Sessions (`oneg.sandbox` / `createSandboxSession`):** Boot once, run `setup: 'npm ci'` once, execute commands directly, and run multiple agent tasks on the same warm VM with 0 ms boot and zero repeated installs.
 - **Smart Provider Router (`oneg.router` / `createProviderRouter`):** Automatic failover, `'fastest'` rolling EMA latency routing, `'cheapest'` cost routing, `'round-robin'`, per-route model overrides, and circuit breakers across all 16 providers.
@@ -52,7 +85,7 @@ const res = await oneg.pr('Fix the flaky date test', {
 console.log(res.pr?.url ?? res.prError?.message)
 ```
 
-It opens a draft unless you pass `draft: false`. The description holds the summary, changed files, check result, tokens and cost. If GitHub refuses the pull request, the run keeps its result and `prError` says why. It does not commit binary files or changes to links and file modes.
+It opens a draft unless you pass `draft: false`. The description holds the summary, changed files, check result, tokens and cost. If GitHub refuses the pull request, the run keeps its result and `prError` says why. It does not commit binary files or changes to links and file modes. It also refuses changes to `.github` and other CI configuration, which would run with the project's secrets, unless you pass `allowCiChanges: true`. The description lists changed files that can run code, such as `package.json` and shell scripts, for review first.
 
 ### Structured results and read-only runs
 
@@ -67,7 +100,7 @@ const { data } = await oneg('Which exported functions have no tests?', {
 console.log(data) // { functions: ['...'] }
 ```
 
-The model must return a value that fits the schema, or it is asked again. `oneg()` refuses a schema with keywords it cannot check. A read-only run has no editing tools and starts no sandbox. Your own tools and MCP servers still run, so leave out any that change things.
+The model must return a value that fits the schema, or it is asked again. `oneg()` refuses a schema with keywords it cannot check. A check that takes too long fails: all the `pattern` matches of one result share 250 ms. A read-only run has no editing tools and starts no sandbox. Your own tools and MCP servers still run, so leave out any that change things.
 
 ### Forks
 
@@ -110,7 +143,7 @@ await oneg(task, {
 
 ### Traces
 
-Pass `telemetry: { otlpEndpoint: 'https://collector.example.com' }` to send one OpenTelemetry trace for each finished run, as OTLP over HTTP. It contains no task text, tool arguments or results unless you set `captureContent: true`.
+Pass `telemetry: { otlpEndpoint: 'https://collector.example.com' }` to send one OpenTelemetry trace for each finished run, as OTLP over HTTP. It contains no task text, tool arguments or results unless you set `captureContent: true`. With `headers`, the endpoint must use https, except on this machine.
 
 ### Terminal
 
@@ -131,6 +164,7 @@ These are on by default in `oneg()`. Set one to `false` to turn it off. In `laun
 | `promptCache` | Marks the stable part of each request for the provider's cache. `res.cacheHitRate` reports the share read from it. |
 | `concisePrompt` | A shorter system prompt that leaves out what the tool definitions already say. |
 | `repoMap` | Puts a map of at most 6 KiB in the first message: files, the main names they define, and your `AGENTS.md` or `CLAUDE.md`. |
+| `skills` | Finds `SKILL.md` folders in `.agents/skills`, `.claude/skills`, `.opencode/skills` and `skills`, lists them in the repo map, and gives the agent a read-only `skill` tool. A long skill is read in pages, and a skill with `disable-model-invocation: true` is left out. Ignored files and links are not read. In a run without a sandbox workspace the dot folders can be read but their scripts cannot be run. On by default in `oneg()`, where a tool of your own named `skill` takes its place. Off elsewhere and with an external harness. To fork such a run, pass the same `dir` or `skillFiles` again. |
 | `compactLarge` | Shortens old, large tool results once the history is long. The journal keeps the full text. |
 | `enhancedTools` | Several edits in one patch, line anchors, search options, `move_file`, and up to 16 calls in one turn. |
 | `syncMode: 'delta'` | Uploads only edited files to a sandbox that is already running. Set `'full'` to upload everything before each command. |
@@ -143,8 +177,9 @@ Two demos work without credentials. The original fixture reopens a database afte
 
 - **16 model providers ([`providers/`](providers/README.md)):** `openrouter`, `openai-direct`, `openai-responses`, `anthropic`, `google`, `vercel-gateway`, `openai-compatible`, plus 9 built-in presets (`groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, `lmstudio`) and `parseModelSpec()`.
 - **7 sandbox drivers ([`sandboxes/`](sandboxes/README.md)):** `boat`, `vercel`, `e2b`, `daytona`, `fly`, `modal`, and local `docker`, with **portable compute tiers** (`micro`, `small`, `medium`, `large`, `xlarge`) and `parseSandboxShorthand()`.
-- **8+ coding harnesses ([`external/`](external/README.md)):** native **AgentRed** (`blood`), plus external CLI adapters for `opencode`, `codex`, `claude-code`, `critique-code` ([`@critiquedotsh/harness`](https://github.com/repath500/critique-code)), `aider`, `goose`, `amp`, and `createCustomHarness()` via `createSandboxConnector()`.
+- **11+ coding harnesses ([`external/`](external/README.md)):** native **AgentRed** (`blood`), plus external CLI adapters for `opencode`, `codex`, `claude-code`, `critique-code` ([`@critiquedotsh/harness`](https://github.com/repath500/critique-code)), `aider`, `goose`, `amp`, `hermes`, `openclaw`, `pi`, and `createCustomHarness()` via `createSandboxConnector()`.
 - **External tools & agent-facing MCP ([`tools/`](tools/README.md), [`agent/`](agent/README.md)):** stdio & HTTP/SSE MCP client, host-side scoped GitHub read/write tools, and the turnkey stdio MCP server (`oneg-mcp` / `turnkeep-mcp`) so coding agents can start, fork and review cloud agents, or have one open a pull request.
+- **Workspace skills ([`host/skills.mjs`](host/skills.mjs)):** discovers `SKILL.md` folders with YAML frontmatter, lists them compactly in the repo map, and serves each skill and its supporting files on demand through the read-only `skill` tool without changing the Blood tool set.
 
 **Verification status:** Live end-to-end runs of v0.3.0 have passed on **Boat Sandbox** and **Vercel Sandbox** with `tencent/hy4.1-flash` on OpenRouter ([live evidence](CLOUD.md#live-evidence)). The features new in v0.4.0 have been tested only offline: sandbox workspaces against a local folder with real Git and Node, and pull requests, prompt caching and traces against simulated HTTP services. The 9 new provider presets, Daytona/Fly/Modal drivers, and Claude Code/Aider/Goose/Amp CLI adapters are verified with mocked HTTP, local shells (`sh` and `dash`), and scripted CLI processes — run a live smoke test with your own credentials before production use. The [product plan](../docs/cloud-agent-sdk/README.md) tracks remaining work.
 
@@ -223,7 +258,7 @@ These runs used v0.3.0. v0.4.0 has not been measured live.
 
 - **P0/P1 AgentRed upgrades cut `csv` time by 2.4× and eliminated failures.** `csv` median dropped from `99.0 s` / `106.6 s` (2/3 pass) to `43.1 s` on Boat and `44.0 s` on Vercel with **6/6 (100%) pass** and only 1 tool rejection across all 18 ONeg runs.
 - **Boat vs. Vercel Sandbox lifecycle** ([benchmarks/sandbox-bench.mjs](benchmarks/sandbox-bench.mjs), [2026-12-28-sandbox-bench.json](benchmarks/results/2026-12-28-sandbox-bench.json), 3 reps each on `small`):
-  - **Boat:** `1,127 ms` boot, **`308 ms`** 5-file sync (3.5× faster), **`113 ms`** exec (2.1× faster), **`119 ms`** teardown (6.3× faster) -> **`1,963 ms`** total lifecycle (1.77× faster). Note: Boat's API accepted `networkPolicy: { mode: 'deny' }` without error, yet an outbound `fetch("https://example.com")` still succeeded inside the guest.
+  - **Boat:** `1,127 ms` boot, **`308 ms`** 5-file sync (3.5× faster), **`113 ms`** exec (2.1× faster), **`119 ms`** teardown (6.3× faster) -> **`1,963 ms`** total lifecycle (1.77× faster). These Boat numbers come from the `default` size (4 vCPU, 8 GB) with open outbound traffic, not from `small` with a block: up to v0.4.0 our driver sent `size` and `networkPolicy`, which Boat ignores, instead of `type` and `network`. The driver now sends the right fields and returns a VM only after Boat reports the block as enforced. On 29 December 2026 no test address could be reached from such a VM.
   - **Vercel:** **`880 ms`** boot, `1,082 ms` sync, `234 ms` exec, `751 ms` teardown -> `3,471 ms` total lifecycle, with strict outbound deny-egress verified (`outboundBlocked: true` on 3/3 runs).
 - **Setup choices.** Costs use undiscounted list prices ($0.07/M in, $0.281/M out) and exclude sandbox charges. Rivet's published Vercel adapter does not match the current Vercel SDK, so this uses an equivalent with a server token; one Rivet `csv` trial failed during `opencode export` JSON parsing. `libfx` runs use our tools and system prompt so they compare loop overhead rather than `fx` as a full product.
 
@@ -231,7 +266,7 @@ These runs used v0.3.0. v0.4.0 has not been measured live.
 
 - **Fast Cloud Agent API (`oneg.mjs`, `session.mjs`):** `oneg(task, opts)`, `oneg.stream()`, `oneg.agent(defaults)`, `oneg.parallel()`, `oneg.pool()` (`0 ms` warm microVM pools), `oneg.sandbox()` (persistent cloud sandbox sessions with one-time `setup` and multi-task reuse), `oneg.router()` (failover / fastest / cheapest multi-provider routing with circuit breakers), `verifyMode: 'none' | 'reuse' | 'fresh'`, `include`/`exclude` globs, live `onExecOutput` streaming, concurrent external tool batching, and `res.apply()` / `apply: true`.
 - **7 Sandbox Drivers & Portable Tiers ([`sandboxes/README.md`](sandboxes/README.md), [`sandboxes/tiers.mjs`](sandboxes/tiers.mjs)):** Zero-dependency REST/CLI drivers for `boat`, `daytona`, `fly`, `modal`, and `docker` (plus optional-SDK `vercel` and `e2b`), portable tier resolution (`micro` | `small` | `medium` | `large` | `xlarge`), and multi-provider ranking (`resolveSandboxSpec`, `selectSandboxProvider`, `getSandboxCatalog`).
-- **16 Model Providers & 7+ Harnesses ([`providers/presets.mjs`](providers/presets.mjs), [`external/README.md`](external/README.md)):** First-class presets for `groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, and `lmstudio`, plus CLI adapters for `opencode`, `codex`, `claude-code`, `aider`, `goose`, `amp`, and `createCustomHarness()`.
+- **16 Model Providers & 11+ Harnesses ([`providers/presets.mjs`](providers/presets.mjs), [`external/README.md`](external/README.md)):** First-class presets for `groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, and `lmstudio`, plus CLI adapters for `opencode`, `codex`, `claude-code`, `critique-code`, `aider`, `goose`, `amp`, `hermes`, `openclaw`, `pi`, and `createCustomHarness()`.
 - **MCP Client, GitHub Access & External Tools ([`tools/`](tools/README.md)):** Connect stdio or Streamable HTTP/SSE MCP servers (`connectMcpServer`), scoped host-side GitHub read/write tools (`createGitHubTools`), and custom tools (`createExternalToolRegistry`) directly into Blood runs via `oneg({ mcp, github, tools })` or `launch({ mcpServers, github, tools })`.
 - **Agent-Facing SDK & MCP Server ([`agent/`](agent/README.md)):** `getCapabilities()`, `createAgentToolset()`, and executable `oneg-mcp` stdio MCP server (alias `turnkeep-mcp`) so Claude Code, Codex, OpenCode, Gemini, or another AgentRed agent can inspect all 16 providers / 7 sandboxes and spawn verified cloud agents in one call.
 

@@ -1,0 +1,230 @@
+namespace harness.agents
+
+priv fn wait_for(id: str, kind: EventKind) needs { Control } fails { StoreError } {
+    for _i in 0..100000u64 {
+        for e in Control.events(id, 0)? { if e.kind == kind { return } }
+    }
+    fail .Missing
+}
+
+layer Slow: Model needs { std.tasks.Tasks } {
+    fn quote(request: ModelRequest) -> Option<u64> { .Some(10) }
+    fn complete(request: ModelRequest, deltas: std.sync.Channel<str>) -> ModelReply fails { ModelError } {
+        if (try std.tasks.sleep(std.time.millis(35000))) is .Err(_) { fail .Cancelled }
+        answer("awake")
+    }
+}
+
+layer SlowExec: Sandbox needs { std.tasks.Tasks } {
+    fn read(path: str) -> str fails { SandboxError } { fail .Denied }
+    fn write(path: str, text: str) fails { SandboxError } { fail .Denied }
+    fn list() -> Vec<str> fails { SandboxError } { fail .Denied }
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> ExecResult fails { SandboxError } {
+        if (try std.tasks.sleep(std.time.millis(35000))) is .Err(_) { fail .Ambiguous }
+        ExecResult { exit_code: 0, stdout: "", stderr: "" }
+    }
+    fn close() {}
+}
+
+test "stop interrupts a paid call but keeps the reservation" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Live, Sandbox.Disabled, Toolbox.None, std.tasks.PoolTasks, Slow } {
+        let r = Runner { agents: [bot("a")] }
+        scope {
+            let t = fork {
+                wait_for("paid", .ModelIntent)?
+                try Control.send("paid", .Stop)
+            }
+            let out = r.run("paid", "hello")
+            let sent = std.tasks.Task.join(move t)?
+            assert sent is .Ok(_)
+            assert out.reason == .Cancelled
+            assert out.info.cost_micros == 10
+            assert Control.list()?[0].status == .Cancelled
+        }
+    }
+}
+
+test "stop during exec is ambiguous and no second attempt runs" {
+    let c = tools([call("a", "exec", "{\"cmd\":\"run\",\"args\":[]}")])
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Live, SlowExec, Toolbox.None, std.tasks.PoolTasks, Model.Script([move c]) } {
+        let r = Runner { agents: [Agent { tools: [.Exec], ..bot("a") }] }
+        scope {
+            let t = fork {
+                wait_for("tool", .ToolIntent)?
+                try Control.send("tool", .Stop)
+            }
+            let out = r.run("tool", "hello")
+            let sent = std.tasks.Task.join(move t)?
+            assert sent is .Ok(_)
+            assert out.reason == .Ambiguous
+            assert r.run("tool", "again").reason == .Ambiguous
+        }
+    }
+}
+
+test "long model call outlives lease and heartbeats do not grow the tape" {
+    provide { Journal.Memory, Control.Live, std.tasks.SimClock, Sandbox.Disabled, Toolbox.None, std.tasks.Tasks.Deterministic, Slow } {
+        let r = Runner { agents: [bot("a")] }
+        let out = r.run("long", "hello")
+        assert out.text == "awake"
+        let events = Control.events("long", 0)?
+        assert events.len() == 5
+    }
+}
+
+test "expired lease cancels work and takeover refuses to repeat paid inference" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Test, Sandbox.Disabled, Toolbox.None, std.tasks.PoolTasks, Slow } {
+        let r = Runner { agents: [bot("a")] }
+        scope {
+            let t = fork {
+                wait_for("lost", .ModelIntent)?
+                std.sys.Clock.Test.advance(std.time.millis(31000))
+            }
+            let out = r.run("lost", "hello")
+            std.tasks.Task.join(move t)?
+            assert out.reason is .Store { .. }
+            assert r.run("lost", "hello").reason == .Ambiguous
+        }
+    }
+}
+
+test "cancelling supervisor stops the active job and skips every queued job" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Live, Sandbox.Disabled, Toolbox.None, std.tasks.PoolTasks, Slow } {
+        let r = Runner { agents: [bot("a")] }
+        let jobs = [Job { id: "first", input: "a" }, Job { id: "next", input: "b" }, Job { id: "last", input: "c" }]
+        let pool = Supervisor { concurrency: 1 }
+        scope {
+            let t = fork { pool.run(r, jobs) }
+            let started = try wait_for("first", .ModelIntent)
+            std.tasks.scope_token().cancel()
+            let outcomes = std.tasks.Task.join_ok(move t)
+            assert started is .Ok(_)
+            assert outcomes.len() == 3
+            assert outcomes[1].reason == .Cancelled
+            assert outcomes[2].reason == .Cancelled
+        }
+        assert Control.list()?.len() == 1
+        assert Control.events("next", 0)?.len() == 0
+    }
+}
+
+test "failed actor does not stop siblings and no ambiguous call is restarted" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None, std.tasks.Tasks.Deterministic, Model.Script([answer("yes")]) } {
+        let r = Runner { agents: [Agent { input_guards: [.Deny { phrase: "bad" }], ..bot("a") }] }
+        let pool = Supervisor { concurrency: 2 }
+        let out = pool.run(r, [Job { id: "bad", input: "bad" }, Job { id: "ok", input: "ok" }])
+        assert out[0].reason == .InputGuard
+        assert out[1].reason == .Final
+    }
+}
+
+test "duplicate starts cannot cancel an actor and mailbox status precedes stop" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Live, Sandbox.Disabled, Toolbox.None, std.tasks.PoolTasks, Slow } {
+        let r = Runner { agents: [bot("a")] }
+        let inbox = std.sync.Channel.new<Signal>(0)
+        defer std.sync.Channel.release(move inbox)
+        let reports = std.sync.Channel.new<RunInfo>(0)
+        defer std.sync.Channel.release(move reports)
+        let deltas = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move deltas)
+        assert inbox.try_send(.Start { input: "hello" }) is .Ok(_)
+        assert inbox.try_send(.Start { input: "duplicate" }) is .Ok(_)
+        assert inbox.try_send(.Status) is .Ok(_)
+        assert inbox.try_send(.Cancel) is .Ok(_)
+        let pool = Supervisor {}
+        let out = pool.actor(r, "mail", inbox, reports, deltas)
+        assert out.reason == .Cancelled
+        let .Ok(row) = reports.try_recv() else { assert false; return }
+        assert row.status == .Running
+    }
+}
+
+layer Journal.Contention: Journal needs { Journal } {
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn save(id: str, expected: u64, next: Head, event: Event) fails { StoreError } {
+        if event.kind == .ModelReply {
+            let n = count.fetch_add(1, .SeqCst)
+            if n == 0 { fail .Busy }
+            if n == 1 { fail .Unavailable }
+        }
+        Journal.save(id, expected, next, event)?
+    }
+    ..
+}
+
+test "transient lock during a paid reply retries persistence without another inference" {
+    provide { Journal.Memory, Journal.Contention, Control.Live, std.sys.Clock.Test, Sandbox.Disabled, Toolbox.None,
+              std.tasks.Tasks.Deterministic, Model.Script([answer("yes")]) } {
+        let r = Runner { agents: [bot("a")] }
+        let out = r.run("contention", "ok")
+        assert out.reason == .Final
+        assert out.info.turns == 1
+        assert Control.events("contention", 0)?.len() == 5
+    }
+}
+
+layer Control.Stalled: Control needs { Control, std.sys.Clock } {
+    fn pending(lease: Lease) -> Vec<Event> fails { StoreError } {
+        for e in Control.events(lease.id, 0)? {
+            if e.kind == .ToolIntent {
+                std.sys.Clock.sleep(std.time.millis(40000))
+                fail .Unavailable
+            }
+        }
+        Control.pending(lease)?
+    }
+    ..
+}
+
+shareable service Probe { fn ended() -> u64 }
+layer TimedExec: Sandbox, Probe needs { std.tasks.Tasks, std.sys.Clock } {
+    let stopped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn ended() -> u64 { stopped.load(.SeqCst) }
+    fn read(path: str) -> str fails { SandboxError } { fail .Denied }
+    fn write(path: str, text: str) fails { SandboxError } { fail .Denied }
+    fn list() -> Vec<str> fails { SandboxError } { fail .Denied }
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> ExecResult fails { SandboxError } {
+        if (try std.tasks.sleep(std.time.millis(60000))) is .Err(_) {
+            stopped.store(std.sys.Clock.now(), .SeqCst)
+            fail .Ambiguous
+        }
+        fail .Timeout
+    }
+    fn close() {}
+}
+
+test "blocked control cannot extend a tool past takeover" {
+    let c = tools([call("a", "exec", "{\"cmd\":\"run\",\"args\":[]}")])
+    provide { Journal.Memory, Control.Live, std.tasks.SimClock, TimedExec, Toolbox.None,
+              std.tasks.Tasks.Deterministic, Model.Script([move c]) } {
+        let r = Runner { agents: [Agent { tools: [.Exec], ..bot("a") }] }
+        scope {
+            let previous = fork {
+                provide { Control.Stalled } { r.run("blocked", "hello") }
+            }
+            let waited = try std.tasks.sleep(std.time.millis(31000))
+            let ended = Probe.ended()
+            let takeover = try Control.acquire("blocked", "a", 30000)
+            let _ = std.tasks.Task.join_ok(move previous)
+            assert waited is .Ok(_)
+            assert ended > 0 && ended < 30000000000
+            assert takeover is .Ok(_)
+        }
+    }
+}
+
+layer Journal.Locked: Journal needs { Journal, std.sys.Clock } {
+    fn heads(id: str) -> Vec<Head> fails { StoreError } {
+        std.sys.Clock.sleep(std.time.millis(100))
+        fail .Busy
+    }
+    ..
+}
+
+test "nested lock retries share a single deadline" {
+    provide { Journal.Memory, Journal.Locked, Control.Live, std.sys.Clock.Test } {
+        let lease = Lease { id: "busy", fence: 1 }
+        assert (try Control.renew(lease, 30000)) is .Err(.Unavailable)
+        assert Control.monotonic_ns() <= 2100000000
+    }
+}

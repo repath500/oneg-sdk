@@ -12,7 +12,9 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { gzip } from 'node:zlib'
 import { buildRepoMap } from '../providers/repo-map.mjs'
-import { exportUnifiedDiff } from './git.mjs'
+import { exportGitPatch } from './git.mjs'
+import { createSkillCatalog } from './skills.mjs'
+import { GIT_ENV, SECRET_FILES, listArgs } from './local-files.mjs'
 
 const run = promisify(execFile)
 const compress = promisify(gzip)
@@ -31,9 +33,8 @@ const MAX_ARG_BYTES = 40 * 1024
 const MAX_REQUEST_BYTES = 900 * 1024
 const MAP_FILE_BYTES = 128 * 1024
 const MAP_TOTAL_BYTES = 24 * MIB
+const FILE_MODES = new Set(['100644', '100755', '120000'])
 const SKIP_DIRS = new Set(['.git', HOME, 'node_modules', '.next', 'dist', 'build', '.turbo', '.cache', '__pycache__', '.venv'])
-/** Left out unless the repository tracks them. */
-const SECRET_FILES = /(?:^|\/)(?:\.env(?:\.(?!example$|sample$|template$)[^/]*)?|\.npmrc|\.netrc|id_(?:rsa|dsa|ecdsa|ed25519)|[^/]*\.(?:pem|key|p12|pfx))$/i
 
 export class WorkspaceError extends Error {
   constructor(message, code = 'WORKSPACE_ERROR') {
@@ -52,15 +53,10 @@ const usable = file => typeof file === 'string' && file.length > 0 && file.isWel
 /** A link is kept only when it is relative and stays inside the workspace. */
 function safeLink(file, target) {
   const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), target))
+  // After a name, '..' would leave wherever that name leads, which may be another link.
+  if (/(?:^|\/)(?!\.\.?(?:\/|$))[^/]+\/(?:.*\/)?\.\.(?:\/|$)/.test(target)) return false
   return !path.posix.isAbsolute(target) && !target.includes('\0') && resolved !== '..' && !resolved.startsWith('../') &&
     !resolved.split('/').includes('.git') && resolved.split('/')[0] !== HOME
-}
-
-// Nothing from the operator's own Git settings applies: no credential helpers,
-// hooks or URL rewrites.
-const GIT_ENV = {
-  PATH: process.env.PATH, HOME: '/nonexistent', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-  GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1'
 }
 
 async function git(args, { cwd, env, signal, timeout = GIT_TIMEOUT_MS, maxBuffer = 64 * MIB } = {}) {
@@ -173,7 +169,7 @@ async function readFolder(dir, { maxBytes, maxFiles }, signal) {
   let names
   let tracked = new Set()
   try {
-    const list = async (...args) => (await git(['-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '-z', ...args], { signal })).toString('utf8').split('\0').filter(Boolean)
+    const list = async (...args) => (await git(listArgs(root, ...args), { signal })).toString('utf8').split('\0').filter(Boolean)
     tracked = new Set(await list('-c'))
     names = [...new Set([...tracked, ...await list('-o', '--exclude-standard')])]
   } catch {
@@ -242,21 +238,51 @@ export async function prepareWorkspaceSource({
   }
   const links = files.filter(({ path: file, mode, bytes }) => mode === '120000' && !safeLink(file, bytes.toString('utf8')))
   skipped.push(...links.map(({ path: file }) => file))
-  files = files.filter(file => !links.includes(file)).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)))
+  files = sorted(files.filter(file => !links.includes(file)))
   if (!files.length) throw new WorkspaceError('The workspace has no files', 'EMPTY_WORKSPACE')
 
-  const header = Buffer.from(JSON.stringify(files.map(({ path: file, mode, bytes }) => ({ path: file, mode, size: bytes.length }))) + '\n')
-  const pack = await compress(Buffer.concat([header, ...files.map(({ bytes }) => bytes)]), { level: 4 })
+  const pack = await packFiles(files)
   const tree = sha256(files.map(({ path: file, mode, bytes }) => `${mode} ${sha256(bytes)} ${file}\n`).join(''))
   return createSource({ files, pack, tree, commit, skipped, repository: repo })
+}
+
+const sorted = files => files.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)))
+
+function packFiles(files) {
+  const header = Buffer.from(JSON.stringify(files.map(({ path: file, mode, bytes }) => ({ path: file, mode, size: bytes.length }))) + '\n')
+  return compress(Buffer.concat([header, ...files.map(({ bytes }) => bytes)]), { level: 4 })
 }
 
 function createSource({ files, pack, tree, commit, skipped, repository }) {
   const byPath = new Map(files.map(file => [file.path, file]))
   const sizes = Object.fromEntries(files.map(({ path: file, bytes }) => [file, bytes.length]))
 
+  let catalog
+  // Skills are read from the original source, before any run changes a file.
+  function skills() {
+    if (catalog) return catalog
+    catalog = createSkillCatalog({
+      paths: Object.keys(sizes),
+      size: file => byPath.get(file)?.bytes.length ?? 0,
+      read(file, maxBytes) {
+        const entry = byPath.get(file)
+        if (!entry || entry.mode === '120000' || entry.bytes.includes(0)) return undefined
+        const truncated = entry.bytes.length > maxBytes
+        const slice = truncated ? entry.bytes.subarray(0, maxBytes) : entry.bytes
+        try {
+          const text = new TextDecoder('utf-8', { fatal: !truncated, ignoreBOM: true }).decode(slice)
+          if (!truncated && !Buffer.from(text).equals(entry.bytes)) return undefined
+          return { text: truncated ? text.replace(/\uFFFD+$/, '') : text, truncated }
+        } catch {
+          return undefined
+        }
+      }
+    })
+    return catalog
+  }
+
   // The map needs the text of source files only, and only of the ones a person would open.
-  function repoMap(task) {
+  function repoMap(task, skillList) {
     const texts = {}
     let total = 0
     for (const { path: file, bytes, mode } of files) {
@@ -266,11 +292,13 @@ function createSource({ files, pack, tree, commit, skipped, repository }) {
       texts[file] = text
       total += bytes.length
     }
-    return buildRepoMap(texts, { task, sizes })
+    return buildRepoMap(texts, { task, sizes, ...(skillList?.length && { skills: skillList }) })
   }
 
   /** Puts the workspace into a new sandbox. */
-  async function open(guest, { signal } = {}) {
+  const open = (guest, options) => upload(guest, pack, options)
+
+  async function upload(guest, pack, { signal } = {}) {
     const chunks = Math.ceil(pack.length / CHUNK_BYTES)
     await guest.writeFiles({ [`${HOME}/run.mjs`]: RUNNER })
     for (let i = 0; i < chunks; i += CHUNKS_PER_WRITE) {
@@ -311,48 +339,69 @@ function createSource({ files, pack, tree, commit, skipped, repository }) {
   }
 
   // The agent's own commands ran next to the runner, so it is written again first,
-  // and the answer is checked against the policy as if a stranger had sent it.
+  // and the answer is checked against the policy as if a stranger had sent it. The
+  // patch is made here, from the same bytes, so it cannot hold anything else.
   async function exportChanges(guest, policy, options) {
     await guest.writeFiles({ [`${HOME}/run.mjs`]: RUNNER })
-    const { changes, discarded, patch } = await ask(guest, { op: 'changes', policy }, options)
+    const { changes, discarded } = await ask(guest, { op: 'changes', policy }, options)
     if (!Array.isArray(changes) || !Array.isArray(discarded)) throw new WorkspaceError('The sandbox gave an invalid export')
     const allowed = globs(policy.writable)
     const after = {}
     const before = {}
+    const sides = []
+    const extra = []
     const result = { changedFiles: [], createdFiles: [], deletedFiles: [], binaryFiles: [], discardedFiles: discarded.filter(usable) }
-    for (const { path: file, status, text, digest, binary } of changes) {
+    for (const { path: file, status, mode, text, digest, binary, data } of changes) {
       const base = byPath.get(file)
       const known = !!base
       if (!usable(file) || !allowed(file) || known !== (status !== 'A') || result.changedFiles.includes(file)) {
         throw new WorkspaceError('The sandbox exported a file that the policy does not allow')
       }
       const gone = status === 'D'
+      let bytes
+      if (!gone) {
+        const content = binary ? data : text
+        // Too large to export. Nothing below may claim that the file is in the result.
+        if (binary && data === undefined) { result.discardedFiles.push(file); continue }
+        if (typeof content !== 'string' || !FILE_MODES.has(mode)) throw new WorkspaceError('The sandbox gave an invalid export')
+        bytes = Buffer.from(content, binary ? 'base64' : 'utf8')
+        if (sha256(bytes) !== digest) throw new WorkspaceError('The sandbox gave an invalid export')
+      }
       const forbidden = gone ? !policy.deleteFile : !known && !policy.allowCreate
-      if (forbidden) { result.discardedFiles.push(file); continue }
+      if (forbidden || (mode === '120000' && !gone && !safeLink(file, bytes.toString('utf8')))) { result.discardedFiles.push(file); continue }
       result.changedFiles.push(file)
       if (gone) result.deletedFiles.push(file)
       if (!known) result.createdFiles.push(file)
-      const old = base && base.mode !== '120000' ? decode(base.bytes) : undefined
+      sides.push({ path: file, old: base ? { mode: base.mode, bytes: base.bytes } : null, next: gone ? null : { mode, bytes } })
       if (!gone) {
-        if (binary) { result.binaryFiles.push(file); continue }
-        if (typeof text !== 'string' || !text.isWellFormed() || sha256(text) !== digest) throw new WorkspaceError('The sandbox gave an invalid export')
-        after[file] = text
+        const content = mode === '120000' ? undefined : decode(bytes)
+        if (content !== undefined) after[file] = content
+        // What the text alone does not say, for the check in a new sandbox.
+        if (content === undefined || mode !== '100644') extra.push({ path: file, mode, ...(content === undefined && { data: bytes.toString('base64') }) })
+        if (content === undefined) { result.binaryFiles.push(file); continue }
       }
+      const old = base && base.mode !== '120000' ? decode(base.bytes) : undefined
       if (old !== undefined) before[file] = old
       else if (known) result.binaryFiles.push(file)
     }
-    // The patch from git also covers binary files and modes. It is used only when it
-    // names exactly the files above.
-    const named = typeof patch === 'string' ? patch.match(/^diff --git .*$/gm) ?? [] : null
-    const complete = named && named.length === result.changedFiles.length &&
-      result.changedFiles.toSorted().every((file, i) => named.toSorted()[i] === `diff --git a/${file} b/${file}`)
-    return { ...result, files: after, before, patch: complete ? patch : exportUnifiedDiff(before, after) }
+    return { ...result, files: after, before, extra, patch: exportGitPatch(sides) }
+  }
+
+  /** Puts the source and an exported result into a new sandbox that no agent has used. */
+  async function openResult(guest, { files: texts, extra = [], deletedFiles = [] }, options) {
+    const next = new Map(byPath)
+    for (const file of deletedFiles) next.delete(file)
+    for (const [file, text] of Object.entries(texts)) next.set(file, { path: file, mode: '100644', bytes: Buffer.from(text) })
+    for (const { path: file, mode, data } of extra) {
+      next.set(file, { path: file, mode, bytes: data === undefined ? next.get(file).bytes : Buffer.from(data, 'base64') })
+    }
+    await upload(guest, await packFiles(sorted([...next.values()])), options)
   }
 
   return Object.freeze({
     mode: 'sandbox', tree, commit, repository, fileCount: files.length,
     bytes: files.reduce((sum, { bytes }) => sum + bytes.length, 0),
-    skippedFiles: Object.freeze([...skipped]), repoMap, open, call, export: exportChanges
+    skippedFiles: Object.freeze([...skipped]), repoMap, skills, open, openResult, call, export: exportChanges
   })
 }
 

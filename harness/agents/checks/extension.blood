@@ -1,0 +1,37 @@
+/// Offline example of a typed tool and a caller-owned actor mailbox.
+namespace harness.agents.example
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json, std.JsonSchema)
+struct Input { name: str }
+layer Welcome: harness.agents.Toolbox {
+    fn call(name: str, args: str) -> str fails { harness.agents.ToolError } {
+        if name != "greet" { fail .Denied }
+        let input = harness.agents.arguments<Input>(args)?
+        "Hello ${input.name}"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let inbox = std.sync.Channel.new<harness.agents.Signal>(0)
+    defer std.sync.Channel.release(move inbox)
+    let reports = std.sync.Channel.new<harness.agents.RunInfo>(0)
+    defer std.sync.Channel.release(move reports)
+    let deltas = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move deltas)
+    let tool = harness.agents.custom<Input>("greet", "Greet a person", true)
+    let a = harness.agents.Agent { name: "writer", model: "demo", instructions: "Greet.", tools: [move tool] }
+    let runner = harness.agents.Runner { agents: [move a] }
+    let ask = harness.agents.ModelReply { provider: "local", model: "demo", finish: .Tools,
+        calls: [harness.agents.ToolCall { id: "c", name: "greet", args: "{\"name\":\"Jo\"}" }] }
+    let reply = harness.agents.ModelReply { provider: "local", model: "demo", text: "Hello Jo" }
+    provide { harness.agents.Journal.Memory, harness.agents.Control.Live, std.sys.Clock.Live,
+              harness.agents.Sandbox.Disabled, Welcome, std.tasks.PoolTasks,
+              harness.agents.Model.Script([move ask, move reply]) } {
+        if inbox.try_send(.Start { input: "Greet Jo" }) is .Err(_) { return 1 }
+        let supervisor = harness.agents.Supervisor {}
+        let outcome = supervisor.actor(runner, "example", inbox, reports, deltas)
+        std.sys.Stdio.eprintln(outcome.text)
+        if outcome.reason == .Final { 0 } else { 1 }
+    }
+}

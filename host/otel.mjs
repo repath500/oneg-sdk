@@ -8,6 +8,7 @@ const TIMEOUT_MS = 10_000
 const MAX_CONTENT_CHARS = 4096
 const INTERNAL = 1
 const CLIENT = 3
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 /** Names from the OpenTelemetry registry, where it has one. */
 const PROVIDER_NAMES = {
@@ -137,7 +138,12 @@ export function createTelemetry(options) {
   if (typeof captureContent !== 'boolean') throw new TypeError('telemetry.captureContent must be a boolean')
   if (typeof send !== 'function') throw new TypeError('telemetry.fetch must be a function')
   // Throws here, and not at the end of a run, when a header is not valid.
-  const sent = Object.fromEntries(new Headers({ ...headers, 'content-type': 'application/json' }))
+  const configuredHeaders = new Headers(headers)
+  const hasHeaders = !configuredHeaders.entries().next().done
+  if (hasHeaders && url.protocol !== 'https:' && !LOOPBACK_HOSTS.has(url.hostname)) {
+    throw new TypeError('telemetry.otlpEndpoint must use https: when headers are configured (http: is allowed only for loopback hosts)')
+  }
+  const sent = Object.fromEntries(new Headers({ ...Object.fromEntries(configuredHeaders), 'content-type': 'application/json' }))
   if (!url.pathname.endsWith('/v1/traces')) url.pathname = url.pathname.replace(/\/*$/, '/v1/traces')
 
   const exporting = new Set()

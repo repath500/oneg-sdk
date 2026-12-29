@@ -62,10 +62,10 @@ const VERCEL_VCPUS = Object.freeze([1, ...Array.from({ length: 16 }, (_, i) => (
 
 /** Boat VM sizes, smallest first. */
 const BOAT_SIZES = Object.freeze([
-  Object.freeze({ size: "small", vcpus: 1, memoryMB: 2048 }),
-  Object.freeze({ size: "default", vcpus: 2, memoryMB: 4096 }),
-  Object.freeze({ size: "large", vcpus: 4, memoryMB: 8192 }),
-  Object.freeze({ size: "xlarge", vcpus: 8, memoryMB: 16384 }),
+  Object.freeze({ size: "small", vcpus: 2, memoryMB: 4096 }),
+  Object.freeze({ size: "default", vcpus: 4, memoryMB: 8192 }),
+  Object.freeze({ size: "large", vcpus: 8, memoryMB: 16384 }),
+  Object.freeze({ size: "xlarge", vcpus: 16, memoryMB: 32768 }),
 ]);
 const BOAT_MIN_TTL_SECONDS = 60;
 const BOAT_MAX_TTL_SECONDS = 86_400;
@@ -123,16 +123,16 @@ const PROVIDERS = Object.freeze({
   boat: {
     isolation: "ubuntu-vm",
     fields: ["ci", "environment"],
-    vcpus: { min: 1, max: 8, integer: true },
-    memoryMB: { min: 1, max: 16_384 },
-    computeModel: "Fixed sizes: small 1/2048, default 2/4096, large 4/8192, xlarge 8/16384 (vCPU/MB, approximate).",
+    vcpus: { min: 1, max: 16, integer: true },
+    memoryMB: { min: 1, max: 32_768 },
+    computeModel: "Fixed sizes: small 2/4096, default 4/8192, large 8/16384, xlarge 16/32768 (vCPU/MB). Large and xlarge need a bigger Boat plan.",
     driverOptions: ["size", "ttlSeconds", "ci", "environment"],
     networkPolicy: { egress: "deny", inbound: "boat-only", appliedWithCi: false },
     snapshots: { provider: true, driver: false },
     notes: [
       `ttlSeconds is ${BOAT_MIN_TTL_SECONDS}..${BOAT_MAX_TTL_SECONDS} (${BOAT_MAX_CI_TTL_SECONDS} when ci is true).`,
       "The small size is billed at half rate.",
-      "The driver sends no network policy when ci is true, so do not use ci where egress must be denied.",
+      "Boat takes no network policy with ci, so the driver refuses ci: true unless it is created with enforceNetworkPolicy: false.",
     ],
   },
   daytona: {
@@ -555,7 +555,7 @@ export function resolveSandboxSpec(providerId, specInput, options = {}) {
         ...(limits ? { limits } : {}),
       };
       if (spec.ci) {
-        adjust("ci", true, true, "boat ci sandboxes are created without the deny-egress network policy");
+        adjust("ci", true, true, "boat ci sandboxes have no deny-egress network policy; the driver refuses them unless it has enforceNetworkPolicy: false");
       }
       effective.size = size;
       if (spec.ci !== undefined) effective.ci = spec.ci;

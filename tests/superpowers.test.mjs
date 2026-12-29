@@ -5,7 +5,7 @@ import path from 'node:path'
 import { oneg } from '../oneg.mjs'
 import { launch } from '../host/launch.mjs'
 import { createTelemetry } from '../host/otel.mjs'
-import { folderSandbox, resultsOf, scriptedModel, tempDir } from './support.mjs'
+import { folderSandbox, resultsOf, scriptedModel, tempDir, writeTree } from './support.mjs'
 
 const files = { 'a.txt': 'alpha\n', 'b.txt': 'beta\n' }
 const model = 'openrouter/test/model'
@@ -276,6 +276,29 @@ test('oneg.pr() pushes nothing when it should not', async () => {
     assert.equal(hub.calls.some(([route]) => route.startsWith('POST')), false, code)
   }))
   await assert.rejects(oneg.pr('x', { repo: 'acme/app', env: {}, model }), /requires a token/)
+})
+
+test('oneg.pr() refuses CI changes unless asked, and points out files that run code', async () => {
+  const edit = file => scriptedModel([[['write_file', { path: file, text: 'x\n' }]]])
+  // A sandbox workspace can hold .github, which a snapshot refuses by name.
+  const inSandbox = { files: undefined, dir: writeTree(tempDir(), local), workspaceMode: 'sandbox' }
+  for (const file of ['.github/workflows/ci.yml', '.GitHub/CODEOWNERS', '.circleci/config.yml', '.gitlab-ci.yml', 'sub/Jenkinsfile']) {
+    const hub = gitHub(tree)
+    const res = await pr(hub, edit(file), inSandbox)
+    assert.deepEqual([res.ok, res.pr, res.prError?.code], [true, null, 'CI_CHANGE'], file)
+    assert.equal(hub.calls.some(([route]) => route.startsWith('POST')), false)
+  }
+  const hub = gitHub(tree)
+  const res = await pr(hub, edit('.github/workflows/ci.yml'), { ...inSandbox, allowCiChanges: true })
+  assert.equal(res.pr.number, 7)
+  assert.match(hub.sent('POST /pulls')[0].body, /Review these first[^]*ci\.yml/)
+
+  const scripts = gitHub(tree)
+  await pr(scripts, edit('package.json'))
+  assert.match(scripts.sent('POST /pulls')[0].body, /Review these first[^]*package\.json/)
+  const text = gitHub(tree)
+  await pr(text, edit('a.txt'))
+  assert.doesNotMatch(text.sent('POST /pulls')[0].body, /Review these first/)
 })
 
 test('a pull request that GitHub refuses keeps the result and names the pushed branch', async () => {

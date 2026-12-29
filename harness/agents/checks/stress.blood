@@ -1,0 +1,83 @@
+/// Run 'workers' and 'control' in separate processes with the same fresh path.
+namespace harness.agents.stress
+
+layer Script: harness.agents.Model needs { std.tasks.Tasks } {
+    fn quote(request: harness.agents.ModelRequest) -> Option<u64> { .Some(1) }
+    fn complete(request: harness.agents.ModelRequest, deltas: std.sync.Channel<str>) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+        if request.turn == 0 {
+            if (try std.tasks.sleep(std.time.millis(8000))) is .Err(_) { fail .Cancelled }
+        }
+        let text = if request.messages.len() > 1 { "steered" } else { "done" }
+        harness.agents.ModelReply { text: move text, provider: "local", model: "test", cost_micros: .Some(1) }
+    }
+}
+
+fn workers() -> u8 needs { harness.agents.Control, std.sys.Stdio, std.tasks.Tasks } {
+    let jobs: Vec<harness.agents.Job> = []
+    for i in 0..20u64 { jobs.push(harness.agents.Job { id: "worker$i", input: "go" }) }
+    let r = harness.agents.Runner { agents: [harness.agents.Agent { name: "bot", instructions: "reply", model: "test" }] }
+    let pool = harness.agents.Supervisor { concurrency: 20 }
+    provide { Script, harness.agents.Sandbox.Disabled, harness.agents.Toolbox.None } {
+        let outcomes = pool.run(r, jobs)
+        let complete: u64 = 0
+        let stopped: u64 = 0
+        let wrong: u64 = 0
+        let steered: u64 = 0
+        for i in 0..outcomes.len() {
+            let out = outcomes[i].clone()
+            if out.reason == .Final { complete += 1 }
+            else if out.reason == .Cancelled {
+                stopped += 1
+                if i != 0 { wrong += 1 }
+            } else { std.sys.Stdio.eprintln("worker$i: ${out.reason}") }
+            if out.text == "steered" && i == 1 { steered += 1 }
+        }
+        std.sys.Stdio.eprintln("completed=$complete stopped=$stopped wrong=$wrong steered=$steered")
+        if complete == 19 && stopped == 1 && wrong == 0 && steered == 1 { 0 } else { 1 }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { harness.agents.StoreError } {
+    let path = std.sys.Env.arg(0) ?? ""
+    let mode = std.sys.Env.arg(1) ?? ""
+    if path == "" { return 2 }
+    provide { harness.agents.Journal.SQLite(path.clone()), harness.agents.Control.Live, std.tasks.PoolTasks } {
+        match mode {
+            "workers" => workers(),
+            "control" => {
+                for _i in 0..150u64 {
+                    let rows = harness.agents.Control.list()?
+                    let ready: u64 = 0
+                    for row in rows { if row.turns > 0 { ready += 1 } }
+                    if ready == 20 {
+                        let t = std.sys.Clock.now()
+                        let _ = harness.agents.Control.send("worker1", .Steer { text: "new guidance" })?
+                        let _ = harness.agents.Control.send("worker0", .Stop)?
+                        for _j in 0..100u64 {
+                            for row in harness.agents.Control.list()? {
+                                if row.id == "worker0" && row.status == .Cancelled {
+                                    let ms = (std.sys.Clock.now() - t) / 1000000
+                                    std.sys.Stdio.eprintln("twenty active, stop took ${ms}ms")
+                                    return 0
+                                }
+                            }
+                            std.sys.Clock.sleep(std.time.millis(20))
+                        }
+                        return 4
+                    }
+                    std.sys.Clock.sleep(std.time.millis(50))
+                }
+                3
+            },
+            "poll" => {
+                let lease = harness.agents.Control.acquire("poll", "bot", 30000)?
+                let t = std.sys.Clock.now()
+                for _i in 0..100u64 { let _ = harness.agents.Control.pending(lease)? }
+                let ns = (std.sys.Clock.now() - t) / 100
+                std.sys.Stdio.eprintln("average pending ${ns}ns")
+                0
+            },
+            _ => 2,
+        }
+    }
+}

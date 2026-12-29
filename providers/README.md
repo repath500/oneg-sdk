@@ -106,7 +106,7 @@ Additional named exports: `ProviderError`, `isProviderError`, `HARNESS_TOOLS`, `
 | `openai-responses` | `https://api.openai.com/v1/responses` | Sends `store: false` and `strict: false` tools. |
 | `google` | `https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent` | `x-goog-api-key`. Streams from `:streamGenerateContent?alt=sse`. |
 
-Every request is a single `POST` with `redirect: "error"`. Chat Completions requests use `Authorization: Bearer <apiKey>`, `tool_choice: "auto"`, `parallel_tool_calls: false` unless `multiTool` is on, and `max_completion_tokens` except where noted. The last three providers translate to and from the Chat Completions shape in their own module, so one validator covers them all.
+Every request is a single `POST` with redirects disabled. Chat Completions requests use `Authorization: Bearer <apiKey>`, `tool_choice: "auto"`, `parallel_tool_calls: false` unless `multiTool` is on, and `max_completion_tokens` except where noted. The last three providers translate to and from the Chat Completions shape in their own module, so one validator covers them all.
 
 Notes on reasoning:
 
@@ -131,7 +131,7 @@ Notes on reasoning:
 
 - **Bounded payloads:** `MAX_REQUEST_BYTES` (8 MiB, checked before `fetch`) and `MAX_RESPONSE_BYTES` (2 MiB, checked via `Content-Length` and streaming chunk count with reader cancellation).
 - **Harness parity:** Validates `callId` (1–256 visible ASCII bytes, unique across history) and JSON object `args` (≤ 1 MiB, depth ≤ 32, ≤ 64 unique top-level keys, no duplicate top-level keys, no lone UTF-16 surrogates).
-- **No redirects, no retries:** `redirect: "error"` plus explicit 3xx/`redirected` rejection; `fetch` is called at most once per `complete()`.
+- **No redirects, no retries:** `redirect: "error"` (or `"manual"` on Workers) plus explicit 3xx/`redirected` rejection; `fetch` is called at most once per `complete()`.
 - **No secret or response-text leaks:** `ProviderError` never includes `apiKey`, raw upstream error objects, `SyntaxError` snippets, or HTTP response body text.
 - **Timeouts & cancellation:** Both `signal` and `timeoutMs` cover the `fetch()` call and response body streaming.
 - **Error codes (`ProviderError.code`):** `INVALID_HISTORY`, `REQUEST_TOO_LARGE`, `ABORTED`, `TIMEOUT`, `REDIRECT_NOT_ALLOWED`, `NETWORK_ERROR`, `AUTH_ERROR`, `RATE_LIMITED`, `UPSTREAM_ERROR`, `HTTP_ERROR`, `RESPONSE_TOO_LARGE`, `INVALID_FINISH_REASON`, `INVALID_RESPONSE`.

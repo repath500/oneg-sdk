@@ -1,0 +1,496 @@
+/// Data-driven catalog of all 16 model providers, URL/credential validation,
+/// model spec parsing, and integer micro-dollar pricing.
+///
+/// Behavior reference: `cloud-agent/providers/presets.mjs`, `providers/index.mjs`,
+/// and `host/meter.mjs`.
+namespace harness.agents.providers
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum WireCodec {
+    OpenAiChat
+    OpenAiResponses
+    AnthropicMessages
+    GoogleGemini
+}
+
+@derive(Copy, Eq, Show)
+pub enum AuthScheme {
+    Bearer
+    AnthropicKey
+    GoogleKey
+}
+
+@derive(Eq)
+pub struct VendorPreset {
+    pub id: str
+    pub base_url: str
+    pub codec: WireCodec
+    pub auth: AuthScheme
+    pub key_env: str
+    pub fallback_key_env: str = ""
+    pub requires_key: bool = true
+    pub allows_custom_base_url: bool = false
+    pub requires_upstream: bool = false
+    pub use_max_tokens_field: bool = false
+    pub extra_headers: Vec<(str, str)> = []
+}
+
+/// Price card in integer millionths of a US dollar (micro-dollars) per million tokens.
+/// Never invent prices; take them only from the repo or user config.
+@derive(Copy, Eq, Show, std.Json)
+pub struct PriceCard {
+    pub input_micros_per_m: u64
+    pub output_micros_per_m: u64
+    pub cached_input_micros_per_m: Option<u64> = .None
+    pub cache_write_micros_per_m: Option<u64> = .None
+    pub max_input_tokens: u64 = 128000u64
+}
+
+pub const MICROS_UNIT: u64 = 1000000u64
+
+/// Rounds up once per request, matching `cloud-agent/host/meter.mjs`.
+pub fn estimate_cost_micros(card: PriceCard, usage: harness.agents.Usage) -> u64 {
+    let cached = std.num.min(usage.cached_input, usage.input)
+    let written = std.num.min(usage.cache_write, usage.input - cached)
+    let uncached = usage.input - cached - written
+    let cached_rate = card.cached_input_micros_per_m ?? card.input_micros_per_m
+    let write_rate = card.cache_write_micros_per_m ?? card.input_micros_per_m
+    let parts: Vec<(u64, u64)> = [
+        (uncached, card.input_micros_per_m), (cached, cached_rate),
+        (written, write_rate), (usage.output, card.output_micros_per_m),
+    ]
+    // Sum exactly when no product can overflow, so rounding happens once per request.
+    let small = true
+    for (tokens, rate) in parts {
+        if tokens > 100000000u64 || rate > 10000000000u64 { small = false }
+    }
+    let total: u64 = 0u64
+    for (tokens, rate) in parts {
+        total += if small { tokens * rate } else { mul_div_ceil(tokens, rate, MICROS_UNIT) }
+    }
+    if small { mul_div_ceil(total, 1u64, MICROS_UNIT) } else { total }
+}
+
+/// Worst-case cost quote in micro-dollars for a request.
+/// Every input token may be billed at max(input_rate, cache_write_rate) and
+/// every output token up to `max_output_tokens` at `output_rate`.
+pub fn quote_request_micros(card: PriceCard, request: harness.agents.ModelRequest) -> u64 {
+    let input_est = estimate_request_input_tokens(request)
+    let capped_in = if input_est > card.max_input_tokens { card.max_input_tokens } else { input_est }
+    let in_rate = match card.cache_write_micros_per_m {
+        .Some(w) if w > card.input_micros_per_m => w,
+        _ => card.input_micros_per_m,
+    }
+    let worst_card = PriceCard {
+        input_micros_per_m: in_rate,
+        output_micros_per_m: card.output_micros_per_m,
+        cached_input_micros_per_m: .Some(in_rate),
+        cache_write_micros_per_m: .None,
+        max_input_tokens: card.max_input_tokens,
+    }
+    estimate_cost_micros(worst_card, harness.agents.Usage {
+        input: capped_in,
+        cached_input: 0u64,
+        output: request.max_output_tokens,
+    })
+}
+
+/// Worst-case upper-bound estimate of input tokens (1 token per byte + framing,
+/// including any opaque provider state carried on assistant turns).
+pub fn estimate_request_input_tokens(request: harness.agents.ModelRequest) -> u64 {
+    let bytes: u64 = request.instructions.len() + 256u64
+    for msg in request.messages {
+        match msg {
+            .User { text } => { bytes += text.len() + 32u64 }
+            .Assistant { text, calls, opaque } => {
+                bytes += text.len() + 32u64
+                for c in calls {
+                    bytes += c.id.len() + c.name.len() + c.args.len() + 32u64
+                }
+                if opaque is .Some(op) {
+                    bytes += op.provider.len() + op.data.len() + 32u64
+                }
+            }
+            .Tool { id, name, content } => {
+                bytes += id.len() + name.len() + content.len() + 32u64
+            }
+        }
+    }
+    for t in request.tools {
+        bytes += t.name.len() + t.description.len() + t.schema.len() + 32u64
+    }
+    if request.output_schema is .Some(s) {
+        bytes += s.len() + 32u64
+    }
+    bytes
+}
+
+priv fn mul_div_ceil(a: u64, b: u64, d: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    let q = a / d
+    let r = a % d
+    let hi = q * b
+    let lo_num = r * b
+    let lo = (lo_num + d - 1u64) / d
+    hi + lo
+}
+
+/// Known model prices taken strictly from this repository's benchmark records.
+/// Source: `cloud-agent/benchmarks/results/2026-12-28-oneg-sweep.json`
+/// (`tencent/hy4.1-flash`: input $0.07/M, output $0.281/M).
+/// All other models return `.None` unless configured by the user.
+pub fn repo_price_for_model(model: str) -> Option<PriceCard> {
+    if model == "tencent/hy4.1-flash" || model == "openrouter/tencent/hy4.1-flash" {
+        return .Some(PriceCard {
+            input_micros_per_m: 70000u64,
+            output_micros_per_m: 281000u64,
+            cached_input_micros_per_m: .None,
+            cache_write_micros_per_m: .None,
+            max_input_tokens: 128000u64,
+        })
+    }
+    .None
+}
+
+/// Returns all 16 supported vendor presets as data.
+pub fn all_vendor_presets() -> Vec<VendorPreset> {
+    let list: Vec<VendorPreset> = []
+    list.push(VendorPreset {
+        id: "openai-direct",
+        base_url: "https://api.openai.com/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "OPENAI_API_KEY",
+    })
+    list.push(VendorPreset {
+        id: "openai-responses",
+        base_url: "https://api.openai.com/v1",
+        codec: .OpenAiResponses,
+        auth: .Bearer,
+        key_env: "OPENAI_API_KEY",
+    })
+    list.push(VendorPreset {
+        id: "openrouter",
+        base_url: "https://openrouter.ai/api/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "OPENROUTER_API_KEY",
+        requires_upstream: true,
+    })
+    list.push(VendorPreset {
+        id: "vercel-gateway",
+        base_url: "https://ai-gateway.vercel.sh/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "AI_GATEWAY_API_KEY",
+        fallback_key_env: "VERCEL_OIDC_TOKEN",
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "anthropic",
+        base_url: "https://api.anthropic.com/v1",
+        codec: .AnthropicMessages,
+        auth: .AnthropicKey,
+        key_env: "ANTHROPIC_API_KEY",
+        extra_headers: [("anthropic-version", "2023-06-01")],
+    })
+    list.push(VendorPreset {
+        id: "google",
+        base_url: "https://generativelanguage.googleapis.com/v1beta",
+        codec: .GoogleGemini,
+        auth: .GoogleKey,
+        key_env: "GOOGLE_API_KEY",
+        fallback_key_env: "GEMINI_API_KEY",
+    })
+    list.push(VendorPreset {
+        id: "openai-compatible",
+        base_url: "",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "OPENAI_COMPATIBLE_API_KEY",
+        requires_key: false,
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "groq",
+        base_url: "https://api.groq.com/openai/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "GROQ_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "together",
+        base_url: "https://api.together.xyz/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "TOGETHER_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "deepseek",
+        base_url: "https://api.deepseek.com/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "DEEPSEEK_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "xai",
+        base_url: "https://api.x.ai/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "XAI_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "fireworks",
+        base_url: "https://api.fireworks.ai/inference/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "FIREWORKS_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "mistral",
+        base_url: "https://api.mistral.ai/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "MISTRAL_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "cerebras",
+        base_url: "https://api.cerebras.ai/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "CEREBRAS_API_KEY",
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "ollama",
+        base_url: "http://127.0.0.1:11434/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "OLLAMA_API_KEY",
+        requires_key: false,
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    list.push(VendorPreset {
+        id: "lmstudio",
+        base_url: "http://127.0.0.1:1234/v1",
+        codec: .OpenAiChat,
+        auth: .Bearer,
+        key_env: "LMSTUDIO_API_KEY",
+        requires_key: false,
+        allows_custom_base_url: true,
+        use_max_tokens_field: true,
+    })
+    move list
+}
+
+pub fn lookup_vendor(id: str) -> Option<VendorPreset> {
+    for p in move all_vendor_presets() {
+        if p.id == id { return .Some(move p) }
+    }
+    .None
+}
+
+@derive(Eq)
+pub struct ParsedModelSpec {
+    pub vendor: str
+    pub model: str
+    pub upstream: Option<str>
+}
+
+pub fn has_control_or_space(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b <= 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+pub fn has_control_char(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+/// Validates an API key without ever echoing its value in error messages.
+pub fn validate_api_key(raw: str) -> std.Redacted<str> fails { harness.agents.ModelError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 || trimmed != raw || has_control_char(raw) {
+        fail .Auth
+    }
+    std.Redacted.new(raw.clone())
+}
+
+/// Validates an OpenRouter pinned upstream slug (e.g. `openai` or `google-vertex/us-east5`).
+pub fn is_valid_upstream(slug: str) -> bool {
+    if slug.len() == 0u64 || slug.len() > 128u64 || has_control_or_space(slug) { return false }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= slug.len() {
+        if i == slug.len() || slug.byte(i) == 0x2fu8 {
+            let seg_len = i - start
+            if seg_len == 0u64 { return false }
+            let seg = slug[start..i]
+            if seg == "." || seg == ".." { return false }
+            let first = seg.byte(0u64)
+            if !std.text.is_ascii_alnum(first) { return false }
+            for k in 0u64..seg.len() {
+                let b = seg.byte(k)
+                if !std.text.is_ascii_alnum(b) && b != 0x2eu8 && b != 0x5fu8 && b != 0x2du8 {
+                    return false
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validates a Gemini model name (embedded in URL path).
+pub fn is_valid_gemini_model(model: str) -> bool {
+    if model.len() == 0u64 || model.len() > 256u64 || has_control_or_space(model) { return false }
+    let rest = if model.starts_with("models/") {
+        model[7u64..model.len()]
+    } else if model.starts_with("tunedModels/") {
+        model[12u64..model.len()]
+    } else {
+        model[0u64..model.len()]
+    }
+    if rest.len() == 0u64 || !std.text.is_ascii_alnum(rest.byte(0u64)) { return false }
+    for i in 0u64..rest.len() {
+        let b = rest.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 0x2eu8 && b != 0x5fu8 && b != 0x2du8 { return false }
+    }
+    true
+}
+
+/// Validates an API base URL: `https://` anywhere, or `http://` only on `127.0.0.1`
+/// or `localhost`, without credentials, query, or fragment. Returns URL without trailing `/`.
+pub fn validate_base_url(raw: str) -> str fails { harness.agents.ModelError } {
+    if raw.len() == 0u64 || raw.len() > 1024u64 || has_control_or_space(raw) {
+        fail .InvalidRequest { message: "base_url must be a valid https:// or loopback http:// URL" }
+    }
+    if raw.contains("?") || raw.contains("#") || raw.contains("@") {
+        fail .InvalidRequest { message: "base_url must not contain credentials, query, or fragment" }
+    }
+    let is_https = raw.starts_with("https://")
+    let is_http = raw.starts_with("http://")
+    if !is_https && !is_http {
+        fail .InvalidRequest { message: "base_url must use https:// (or http:// on loopback)" }
+    }
+    let rest = if is_https { raw[8u64..raw.len()] } else { raw[7u64..raw.len()] }
+    let slash = std.bytes.find_byte(rest, 0u64, rest.len(), 0x2fu8)
+    let authority = rest[0u64..slash]
+    if authority.len() == 0u64 {
+        fail .InvalidRequest { message: "base_url is missing host" }
+    }
+    let colon = std.bytes.find_byte(authority, 0u64, authority.len(), 0x3au8)
+    let host = authority[0u64..colon]
+    if host.len() == 0u64 {
+        fail .InvalidRequest { message: "base_url is missing host" }
+    }
+    if is_http && host != "127.0.0.1" && host != "localhost" {
+        fail .InvalidRequest { message: "http:// base_url is allowed only on 127.0.0.1 or localhost" }
+    }
+    let end = raw.len()
+    while end > 0u64 && raw.byte(end - 1u64) == 0x2fu8 {
+        end -= 1u64
+    }
+    raw[0u64..end].clone()
+}
+
+/// Parses `vendor/model` (or `openrouter/upstream/model`).
+pub fn parse_model_spec(spec: str) -> ParsedModelSpec fails { harness.agents.ModelError } {
+    if spec.len() == 0u64 || has_control_or_space(spec) {
+        fail .InvalidRequest { message: "expected provider/model" }
+    }
+    let slash = std.bytes.find_byte(spec, 0u64, spec.len(), 0x2fu8)
+    if slash == 0u64 || slash >= spec.len() {
+        fail .InvalidRequest { message: "expected provider/model" }
+    }
+    let raw_vendor = spec[0u64..slash]
+    let vendor = if raw_vendor == "openai" { "openai-responses" } else { raw_vendor.clone() }
+    let model = spec[slash + 1u64..spec.len()]
+    if lookup_vendor(vendor) is .None || model.len() == 0u64 || model.len() > 256u64 {
+        fail .InvalidRequest { message: "invalid provider/model" }
+    }
+    // Check path segments are non-empty and not `.` / `..`.
+    let seg_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= model.len() {
+        if i == model.len() || model.byte(i) == 0x2fu8 {
+            let seg = model[seg_start..i]
+            if seg.len() == 0u64 || seg == "." || seg == ".." {
+                fail .InvalidRequest { message: "invalid provider/model" }
+            }
+            seg_start = i + 1u64
+        }
+        i += 1u64
+    }
+    if vendor == "openrouter" {
+        let sub = std.bytes.find_byte(model, 0u64, model.len(), 0x2fu8)
+        if sub == 0u64 || sub >= model.len() {
+            fail .InvalidRequest { message: "expected openrouter/upstream/model" }
+        }
+        let up = model[0u64..sub].clone()
+        if !is_valid_upstream(up) {
+            fail .InvalidRequest { message: "invalid openrouter upstream" }
+        }
+        return ParsedModelSpec { vendor: move vendor, model: model.clone(), upstream: .Some(move up) }
+    }
+    ParsedModelSpec { vendor: move vendor, model: model.clone(), upstream: .None }
+}
+
+test "all 16 vendors are registered as data with valid base URLs" {
+    let presets = all_vendor_presets()
+    assert presets.len() == 16u64
+    for p in presets {
+        assert lookup_vendor(p.id) is .Some(_)
+        if p.base_url.len() > 0u64 {
+            let validated = validate_base_url(p.base_url)?
+            assert validated == p.base_url
+        }
+    }
+    assert lookup_vendor("unknown") is .None
+}
+
+test "parse_model_spec and URL validation" {
+    let p1 = parse_model_spec("openrouter/tencent/hy4.1-flash")?
+    assert p1.vendor == "openrouter"
+    assert p1.model == "tencent/hy4.1-flash"
+    assert p1.upstream == .Some("tencent")
+
+    let p2 = parse_model_spec("anthropic/claude-sonnet-4-6")?
+    assert p2.vendor == "anthropic"
+    assert p2.model == "claude-sonnet-4-6"
+    assert p2.upstream is .None
+
+    assert (try validate_base_url("http://api.example.com/v1")) is .Err(_)
+    assert (try validate_base_url("https://user:pass@api.example.com/v1")) is .Err(_)
+    assert validate_base_url("http://127.0.0.1:11434/v1/")? == "http://127.0.0.1:11434/v1"
+}
+
+test "pricing only returns repo-known models and rounds up in micro-dollars" {
+    let .Some(card) = repo_price_for_model("tencent/hy4.1-flash") else { assert false }
+    assert repo_price_for_model("unknown/model") is .None
+    // 10000 input @ 70_000 micros/M = 700 micros; 2000 output @ 281_000 micros/M = 562 micros => 1262
+    let cost = estimate_cost_micros(card, harness.agents.Usage { input: 10000u64, cached_input: 0u64, output: 2000u64 })
+    assert cost == 1262u64
+}

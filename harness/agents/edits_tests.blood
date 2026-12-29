@@ -1,0 +1,39 @@
+namespace harness.agents
+
+priv fn release_text(move text: std.sync.Mutex<str>) { let _ = std.sync.Mutex.into_inner(move text) }
+
+layer Files: Sandbox {
+    let source: std.sync.Mutex<str> = std.sync.Mutex.new<str>("αβ\nthird line")
+    defer release_text(move source)
+    fn read(path: str) -> str { source.with { mut value => value.clone() } }
+    fn write(path: str, text: str) { source.with { mut value => value = text.clone() } }
+    fn list() -> Vec<str> { ["unit"] }
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> ExecResult fails { SandboxError } { fail .Denied }
+    fn close() {}
+}
+
+test "edit requires unique nonoverlapping positions even for overlapping occurrences" {
+    assert edited("aaa", [Change { before: "aa", after: "x" }]) is .None
+    assert edited("abc", [Change { before: "ab", after: "x" }, Change { before: "bc", after: "y" }]) is .None
+    assert edited("abc", [Change { before: "", after: "x" }]) is .None
+    assert edited("αβ", [Change { before: "β", after: "a" }, Change { before: "α", after: "β" }]) == .Some("βa")
+}
+
+test "edits apply together and reads after a write see the changed file" {
+    let r = Runner { agents: [Agent { tools: [.Edit, .Search, .Read], ..bot("a") }] }
+    let bad = call("a", "apply_patch", "{\"path\":\"unit\",\"edits\":[{\"before\":\"α\",\"after\":\"x\"},{\"before\":\"absent\",\"after\":\"z\"}]}")
+    let good = call("b", "apply_patch", "{\"path\":\"unit\",\"edits\":[{\"before\":\"α\",\"after\":\"x\"},{\"before\":\"β\",\"after\":\"z\"}]}")
+    let report = call("c", "search", "{\"query\":\"xz\"}")
+    let read = call("d", "read", "{\"path\":\"unit\"}")
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Files, Toolbox.None, std.tasks.Tasks.Deterministic,
+        Model.Script([tools([move bad, move good, move report, move read]), answer("ok")]) } {
+        assert r.run("edit", "Hi").reason == .Final
+        assert Sandbox.read("unit")? == "xz\nthird line"
+        let results: Vec<str> = []
+        for e in Control.events("edit", 0)? { if e.kind == .ToolResult { results.push(e.data.clone()) } }
+        assert results.len() == 3
+        assert std.text.contains(results[0], "error")
+        assert std.text.contains(results[2], "line")
+        assert std.text.contains(results[2], "xz")
+    }
+}

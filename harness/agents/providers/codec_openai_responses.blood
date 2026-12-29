@@ -1,0 +1,357 @@
+/// OpenAI Responses API wire codec (`POST /v1/responses`, `store: false`).
+/// Reference: `cloud-agent/providers/responses.mjs`.
+namespace harness.agents.providers
+
+pub struct ResponsesEncodeOpts {
+    pub provider_id: str
+    pub model: str
+    pub stream: bool = true
+}
+
+priv fn push_responses_call(mut out: std.bytes.Bytes, c: harness.agents.ToolCall) {
+    out.push_str("{\"type\":\"function_call\",")
+    json_push_kv_str(mut out, "call_id", c.id)
+    out.push_byte(0x2cu8)
+    json_push_kv_str(mut out, "name", c.name)
+    out.push_byte(0x2cu8)
+    json_push_kv_str(mut out, "arguments", c.args)
+    out.push_byte(0x7du8)
+}
+
+/// Encodes a `ModelRequest` for the OpenAI Responses API.
+/// Replays `Message.Assistant.opaque` reasoning items ONLY when `opaque.provider == opts.provider_id`.
+pub fn encode_openai_responses_request(request: harness.agents.ModelRequest, opts: ResponsesEncodeOpts) -> str fails { harness.agents.ModelError } {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x7bu8)
+    json_push_kv_str(mut out, "model", opts.model)
+    out.push_byte(0x2cu8)
+    json_push_kv_bool(mut out, "stream", opts.stream)
+    out.push_str(",\"store\":false")
+    if request.instructions.len() > 0u64 {
+        out.push_byte(0x2cu8)
+        json_push_kv_str(mut out, "instructions", request.instructions)
+    }
+
+    out.push_str(",\"input\":[")
+    let first_item = true
+    for msg in request.messages {
+        match msg {
+            .User { text } => {
+                if !first_item { out.push_byte(0x2cu8) }
+                first_item = false
+                out.push_str("{\"role\":\"user\",")
+                json_push_kv_str(mut out, "content", text)
+                out.push_byte(0x7du8)
+            }
+            .Tool { id, content, .. } => {
+                if !first_item { out.push_byte(0x2cu8) }
+                first_item = false
+                out.push_str("{\"type\":\"function_call_output\",")
+                json_push_kv_str(mut out, "call_id", id)
+                out.push_byte(0x2cu8)
+                json_push_kv_str(mut out, "output", content)
+                out.push_byte(0x7du8)
+            }
+            .Assistant { text, calls, opaque } => {
+                // Replay the turn in its original order; only the same provider can read it.
+                let items = native_items(opaque, opts.provider_id)
+                let left = calls.clone()
+                if items is .Some(list) {
+                    for item in list {
+                        match item {
+                            .Raw { json } => {
+                                if !first_item { out.push_byte(0x2cu8) }
+                                first_item = false
+                                out.push_str(json)
+                            }
+                            .Call { id } => {
+                                for k in 0u64..left.len() {
+                                    if left[k].id != id { continue }
+                                    if !first_item { out.push_byte(0x2cu8) }
+                                    first_item = false
+                                    push_responses_call(mut out, left[k])
+                                    let _ = try left.remove(k)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                } else if text.len() > 0u64 {
+                    if !first_item { out.push_byte(0x2cu8) }
+                    first_item = false
+                    out.push_str("{\"role\":\"assistant\",")
+                    json_push_kv_str(mut out, "content", text)
+                    out.push_byte(0x7du8)
+                }
+                for c in left {
+                    if !first_item { out.push_byte(0x2cu8) }
+                    first_item = false
+                    push_responses_call(mut out, c)
+                }
+            }
+        }
+    }
+    out.push_byte(0x5du8)
+
+    if request.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[")
+        for i in 0u64..request.tools.len() {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            let t = request.tools[i]
+            if !is_valid_json_object(t.schema) {
+                fail .InvalidRequest { message: "tool schema must be a valid JSON object" }
+            }
+            out.push_str("{\"type\":\"function\",")
+            json_push_kv_str(mut out, "name", t.name)
+            out.push_byte(0x2cu8)
+            json_push_kv_str(mut out, "description", t.description)
+            out.push_str(",\"parameters\":")
+            out.push_str(t.schema)
+            out.push_str(",\"strict\":false}")
+        }
+        out.push_str("],\"tool_choice\":\"auto\",\"parallel_tool_calls\":true")
+    }
+
+    if request.output_schema is .Some(schema) {
+        if !is_valid_json_object(schema) {
+            fail .InvalidRequest { message: "output_schema must be a valid JSON object" }
+        }
+        out.push_str(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":\"result\",\"strict\":true,\"schema\":")
+        out.push_str(schema)
+        out.push_str("}}")
+    }
+
+    if request.max_output_tokens > 0u64 {
+        out.push_byte(0x2cu8)
+        json_push_kv_u64(mut out, "max_output_tokens", request.max_output_tokens)
+    }
+
+    out.push_byte(0x7du8)
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail .InvalidRequest { message: "failed to encode responses request" },
+    }
+}
+
+priv fn decode_responses_object(root: std.json.DocNode, provider_id: str, fallback_model: str) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    if !root.is_object() {
+        fail .InvalidRequest { message: "responses payload is not an object" }
+    }
+    if root.get("error") is .Some(e) {
+        if !e.is_null() {
+            fail .InvalidRequest { message: "responses provider returned an error" }
+        }
+    }
+    let status = match root.get("status") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if status != "completed" && status != "incomplete" {
+        fail .InvalidRequest { message: "responses run did not complete" }
+    }
+    let model = match root.get("model") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if s.len() > 0u64 => s,
+            _ => fallback_model.clone(),
+        },
+        .None => fallback_model.clone(),
+    }
+    let usage = match root.get("usage") {
+        .Some(u) if u.is_object() => {
+            let input = match u.get("input_tokens") {
+                .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+                .None => 0u64,
+            }
+            let output = match u.get("output_tokens") {
+                .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+                .None => 0u64,
+            }
+            let cached = match u.get("input_tokens_details") {
+                .Some(d) => match d.get("cached_tokens") {
+                    .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+                    .None => 0u64,
+                },
+                .None => 0u64,
+            }
+            harness.agents.Usage { input, cached_input: cached, output }
+        }
+        _ => harness.agents.Usage {},
+    }
+
+    let .Some(output_arr) = root.get("output") else {
+        fail .InvalidRequest { message: "responses payload missing output array" }
+    }
+    if !output_arr.is_array() {
+        fail .InvalidRequest { message: "responses output is not an array" }
+    }
+
+    let text = ""
+    let has_refusal = false
+    let calls: Vec<harness.agents.ToolCall> = []
+    let native = NativeTurn.new()
+
+    let elems = output_arr.elems()
+    while elems.next(output_arr) is .Some(item) {
+        let kind = match item.get("type") {
+            .Some(t) => match t.as_str() { .Some(s) => s, .None => "" },
+            .None => "",
+        }
+        if kind == "function_call" {
+            if calls.len() >= MAX_TOOL_CALLS {
+                fail .InvalidRequest { message: "responses returned too many tool calls" }
+            }
+            let id = match item.get("call_id") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            let name = match item.get("name") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            let args = match item.get("arguments") {
+                .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            }
+            let call = harness.agents.ToolCall { id: move id, name: move name, args: move args }
+            validate_tool_call(call)?
+            native.push_call(call.id)
+            calls.push(move call)
+        } else if kind == "reasoning" {
+            // Nothing is stored by the provider, so an item without its encrypted
+            // content is only an id the provider can no longer look up.
+            if item.get("encrypted_content") is .Some(v) && v.as_str() is .Some(_) {
+                native.push_raw(item.encode(), true)
+            }
+        } else if kind == "message" {
+            let said = ""
+            if item.get("content") is .Some(parts) {
+                if parts.is_array() {
+                    let pe = parts.elems()
+                    while pe.next(parts) is .Some(part) {
+                        let ptype = match part.get("type") {
+                            .Some(t) => match t.as_str() { .Some(s) => s, .None => "" },
+                            .None => "",
+                        }
+                        if ptype == "output_text" {
+                            if part.get("text") is .Some(tv) {
+                                if tv.as_str() is .Some(s) { said.push(s) }
+                            }
+                        } else if ptype == "refusal" {
+                            has_refusal = true
+                        }
+                    }
+                }
+            }
+            if said.len() > 0u64 {
+                text.push(said)
+                let raw = std.bytes.Bytes.with_capacity(said.len() + 48u64)
+                raw.push_str("{\"role\":\"assistant\",")
+                json_push_kv_str(mut raw, "content", said)
+                // Without `phase`, a progress note can be taken for the final answer.
+                if item.get("phase") is .Some(v) && v.as_str() is .Some(phase) {
+                    raw.push_byte(0x2cu8)
+                    json_push_kv_str(mut raw, "phase", phase)
+                }
+                raw.push_byte(0x7du8)
+                if (try raw.to_str()) is .Ok(json) { native.push_raw(json, false) }
+            }
+        }
+    }
+
+    let finish: harness.agents.Finish = if has_refusal {
+        .Refused
+    } else if status == "incomplete" {
+        let reason = match root.get("incomplete_details") {
+            .Some(d) => match d.get("reason") {
+                .Some(r) => match r.as_str() { .Some(s) => s, .None => "" },
+                .None => "",
+            },
+            .None => "",
+        }
+        if reason == "max_output_tokens" { .Length } else { .Refused }
+    } else if calls.len() > 0u64 {
+        .Tools
+    } else {
+        .Stop
+    }
+
+    harness.agents.ModelReply {
+        text: move text,
+        calls: move calls,
+        finish,
+        usage,
+        opaque: native.into_opaque(provider_id),
+        cost_micros: .None,
+        provider: provider_id.clone(),
+        model: move model,
+    }
+}
+
+pub fn decode_openai_responses_response(body: str, provider_id: str, fallback_model: str) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    let doc = parse_json_strict(body)?
+    decode_responses_object(doc.root(), provider_id, fallback_model)?
+}
+
+/// Streaming accumulator for OpenAI Responses SSE.
+pub struct ResponsesStreamAcc {
+    priv provider_id: str
+    priv fallback_model: str
+    priv final_json: Option<str>
+    priv sent_delta: bool
+}
+
+pub fn ResponsesStreamAcc.new(provider_id: str, fallback_model: str) -> ResponsesStreamAcc {
+    ResponsesStreamAcc {
+        provider_id: provider_id.clone(),
+        fallback_model: fallback_model.clone(),
+        final_json: .None,
+        sent_delta: false,
+    }
+}
+
+pub fn ResponsesStreamAcc.sent_any_delta(acc: ResponsesStreamAcc) -> bool { acc.sent_delta }
+
+pub fn ResponsesStreamAcc.on_frame(mut acc: ResponsesStreamAcc, frame: SseFrame, deltas: std.sync.Channel<str>) fails { harness.agents.ModelError } {
+    if frame.is_done {
+        if acc.final_json is .Some(_) { return }
+        fail .Ambiguous { message: "responses stream ended with [DONE] without response.completed" }
+    }
+    if acc.final_json is .Some(_) {
+        fail .InvalidRequest { message: "received SSE frame after responses completion" }
+    }
+    let doc = parse_json_strict(frame.data)?
+    let root = doc.root()
+    let etype = match root.get("type") {
+        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+        .None => "",
+    }
+    if etype == "error" {
+        fail .InvalidRequest { message: "responses stream emitted error event" }
+    }
+    if etype == "response.output_text.delta" {
+        let .Some(dv) = root.get("delta") else {
+            fail .InvalidRequest { message: "response.output_text.delta missing delta string" }
+        }
+        let .Some(s) = dv.as_str() else {
+            fail .InvalidRequest { message: "response.output_text.delta delta is not a string" }
+        }
+        if s.len() > 0u64 {
+            acc.sent_delta = true
+            let _ = deltas.try_send(move s)
+        }
+        return
+    }
+    if etype == "response.completed" || etype == "response.incomplete" || etype == "response.failed" {
+        let .Some(resp) = root.get("response") else {
+            fail .InvalidRequest { message: "responses terminal event missing response object" }
+        }
+        acc.final_json = .Some(resp.encode())
+    }
+}
+
+pub fn ResponsesStreamAcc.finish(move acc: ResponsesStreamAcc) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    let .Some(json) = move acc.final_json else {
+        fail .Ambiguous { message: "responses stream terminated before completion" }
+    }
+    decode_openai_responses_response(json, acc.provider_id, acc.fallback_model)?
+}

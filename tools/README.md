@@ -4,7 +4,7 @@ Zero-dependency Node 22 ESM subsystem for host-side external tools:
 
 - **`mcp-client.mjs`** — MCP (`2025-03-26`) client supporting both `stdio` and Streamable HTTP / SSE transports.
 - **`github.mjs`** — Host-side GitHub REST API tools with strict repository allowlisting and read/write gating.
-- **`registry.mjs`** — Unified registry combining custom tools, GitHub tools, and MCP servers with collision checking, bounded UTF-8 outputs, secret redaction, and idempotent cleanup.
+- **`registry.mjs`** — Unified registry combining custom tools, GitHub tools, and MCP servers with collision checking, bounded UTF-8 outputs, secret redaction, and idempotent cleanup. `createCustomToolRegistry()` builds a synchronous registry for host-registered tools, and `combineToolRegistries()` merges registries with unique names.
 - **`helpers.mjs`** — Internal shared utilities (`ToolError`, URL/header/secret validation, redaction, UTF-8 bounding, `AbortSignal` timeouts, tool name sanitization).
 
 ## Security Guarantees
@@ -88,6 +88,12 @@ try {
 ### `createGitHubApi({ token, apiBaseUrl?, fetch?, timeoutMs? })`
 
 The client under the GitHub tools and `oneg.pr()`. `request(method, path, { query?, body?, signal?, timeoutMs? })` returns parsed JSON. It refuses redirects, limits response sizes and removes the token from errors. It has no repository allowlist, so check the path yourself.
+
+### `createCustomToolRegistry(custom?, { maxResultBytes? })`
+
+Builds a synchronous registry from custom tools only. Same validation, bounds and `{ error, message }` results as `createExternalToolRegistry()`. `combineToolRegistries(...registries)` merges registries, rejects duplicate names, and closes every part once.
+
+Host modules use these to register a built-in external tool such as `skill` (see [`host/skills.mjs`](../host/skills.mjs)) without changing the compiled Blood harness.
 
 ### `createExternalToolRegistry(options)`
 

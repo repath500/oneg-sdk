@@ -1,0 +1,249 @@
+/// Small JSON config file (`agentred.json`) listing agents, providers, sandbox,
+/// strategy, journal path, and limits, with strict field-level validation.
+/// CLI flags always override config file settings.
+namespace harness.agents.cli
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct ProviderConfigEntry {
+    pub vendor: str
+    pub model: str = ""
+    pub label: str = ""
+    pub base_url: Option<str> = .None
+    pub upstream: Option<str> = .None
+    pub key_env: Option<str> = .None
+    pub input_micros_per_m: Option<u64> = .None
+    pub output_micros_per_m: Option<u64> = .None
+    pub cached_input_micros_per_m: Option<u64> = .None
+    pub weight: u64 = 1u64
+    pub timeout_ms: u64 = 60000u64
+    pub stream: bool = true
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct SandboxFileConfig {
+    pub kind: str = "none"
+    pub image: str = "node:22-alpine"
+    pub memory: str = "512m"
+    pub cpus: str = "1"
+    pub pids_limit: u64 = 128u64
+    pub size: str = "small"
+    pub app_name: str = ""
+    pub base_url: Option<str> = .None
+    pub dir: str = ""
+    pub read_only: bool = true
+    pub allow_unisolated: bool = false
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct AgentFileConfig {
+    pub name: str
+    pub instructions: str = "You are a concise, accurate coding agent."
+    pub model: str = ""
+    pub tools: Vec<str> = []
+    pub handoffs: Vec<str> = []
+    pub children: Vec<str> = []
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct AgentRedConfig {
+    pub default_agent: str = ""
+    pub strategy: str = "failover"
+    pub budget_usd: Option<str> = .None
+    pub max_turns: Option<u64> = .None
+    pub max_output_tokens: Option<u64> = .None
+    pub db_path: Option<str> = .None
+    pub sandbox: SandboxFileConfig = SandboxFileConfig {}
+    pub providers: Vec<ProviderConfigEntry> = []
+    pub agents: Vec<AgentFileConfig> = []
+}
+
+/// Parses and validates an `agentred.json` config string with clear field-level errors.
+pub fn parse_config_json(text: str) -> AgentRedConfig fails { CliError } {
+    let cfg = match try std.json.decode<AgentRedConfig>(text) {
+        .Ok(c) => move c,
+        .Err(err) => fail .Config { message: "invalid config JSON: ${strip_terminal_controls("$err")}" },
+    }
+    validate_config(cfg)?
+    move cfg
+}
+
+/// Loads and validates a config file from disk.
+pub fn load_config_file(path: str) -> AgentRedConfig needs { std.sys.Fs } fails { CliError } {
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = text_opt else {
+        fail .Config { message: "could not read config file: ${strip_terminal_controls(path)}" }
+    }
+    parse_config_json(text)?
+}
+
+pub fn parse_strategy(name: str) -> harness.agents.providers.RoutingStrategy fails { CliError } {
+    match name {
+        "failover" => .Failover,
+        "cheapest" => .Cheapest,
+        "fastest" => .Fastest,
+        "round-robin" => .RoundRobin,
+        _ => fail .Config { message: "invalid strategy '${strip_terminal_controls(name)}': expected failover, cheapest, fastest, or round-robin" },
+    }
+}
+
+pub fn validate_config(cfg: AgentRedConfig) fails { CliError } {
+    let _ = parse_strategy(cfg.strategy)?
+    if cfg.budget_usd is .Some(b) {
+        let _ = parse_usd_micros(b)?
+    }
+    if cfg.max_turns is .Some(t) {
+        if t == 0u64 || t > harness.MAX_CALLS_CEILING {
+            fail .Config { message: "max_turns must be between 1 and ${harness.MAX_CALLS_CEILING}" }
+        }
+    }
+    if harness.agents.sandboxes.SandboxBackendKind.from_name(cfg.sandbox.kind) is .None {
+        fail .Config { message: "unknown sandbox kind '${strip_terminal_controls(cfg.sandbox.kind)}': expected none, docker, boat, daytona, fly, or local" }
+    }
+    if cfg.sandbox.kind == "local" || cfg.sandbox.kind == "local-unisolated" {
+        if !cfg.sandbox.read_only && !cfg.sandbox.allow_unisolated {
+            fail .Config { message: "sandbox.kind='local' with read_only=false requires allow_unisolated=true (NOT ISOLATED)" }
+        }
+    }
+    for i in 0u64..cfg.providers.len() {
+        let p = cfg.providers[i]
+        let .Some(preset) = harness.agents.providers.lookup_vendor(p.vendor) else {
+            fail .Config { message: "providers[$i].vendor '${strip_terminal_controls(p.vendor)}' is not a supported provider" }
+        }
+        if p.base_url is .Some(u) {
+            if (try harness.agents.providers.validate_base_url(u)) is .Err(_) {
+                fail .Config { message: "providers[$i].base_url is invalid (must be https:// or loopback http://)" }
+            }
+        } else if preset.base_url.len() == 0u64 {
+            fail .Config { message: "providers[$i] ('${p.vendor}') requires base_url" }
+        }
+        if preset.requires_upstream {
+            match p.upstream {
+                .Some(up) if harness.agents.providers.is_valid_upstream(up) => {}
+                _ => fail .Config { message: "providers[$i] ('openrouter') requires a valid upstream slug" },
+            }
+        }
+        match (p.input_micros_per_m, p.output_micros_per_m) {
+            (.Some(_), .None) | (.None, .Some(_)) => {
+                fail .Config { message: "providers[$i] must specify both input_micros_per_m and output_micros_per_m together" }
+            }
+            _ => {}
+        }
+    }
+    let seen_agents: Vec<str> = []
+    for i in 0u64..cfg.agents.len() {
+        let a = cfg.agents[i]
+        if a.name.len() == 0u64 {
+            fail .Config { message: "agents[$i].name must be non-empty" }
+        }
+        if seen_agents.contains(a.name) {
+            fail .Config { message: "duplicate agent name '${strip_terminal_controls(a.name)}'" }
+        }
+        seen_agents.push(a.name.clone())
+        for t in a.tools {
+            if t != "read" && t != "list" && t != "write" && t != "write_file" && t != "edit" && t != "apply_patch" && t != "search" && t != "exec" {
+                fail .Config { message: "agents[$i].tools contains unknown tool '${strip_terminal_controls(t)}' (expected read, list, write, edit/apply_patch, search, exec)" }
+            }
+        }
+    }
+    if cfg.default_agent.len() > 0u64 && !seen_agents.contains(cfg.default_agent) {
+        fail .Config { message: "default_agent '${strip_terminal_controls(cfg.default_agent)}' not found in agents" }
+    }
+}
+
+/// Converts a CLI `--provider` spec into a `ProviderConfigEntry`.
+/// Supports:
+/// - `vendor` (e.g. `openai-direct`, `anthropic`, `groq`, `ollama`)
+/// - `vendor/model` (e.g. `groq/llama-3.3-70b-versatile`)
+/// - `openrouter/upstream/model`
+/// - `vendor@http://127.0.0.1:PORT/v1` or `vendor/model@http://127.0.0.1:PORT/v1`
+pub fn parse_provider_flag(spec: str) -> ProviderConfigEntry fails { CliError } {
+    if spec.len() == 0u64 {
+        fail .Usage { message: "--provider value must be non-empty" }
+    }
+    let at_pos = std.bytes.find_byte(spec, 0u64, spec.len(), 0x40u8)
+    let left = spec[0u64..at_pos].clone()
+    let custom_url: Option<str> = if at_pos < spec.len() {
+        let raw_u = spec[at_pos + 1u64..spec.len()]
+        let .Ok(valid_u) = try harness.agents.providers.validate_base_url(raw_u) else {
+            fail .Usage { message: "invalid URL in --provider flag" }
+        }
+        .Some(move valid_u)
+    } else {
+        .None
+    }
+
+    if left.contains("/") {
+        let .Ok(parsed) = try harness.agents.providers.parse_model_spec(left) else {
+            fail .Usage { message: "invalid --provider spec '${strip_terminal_controls(left)}'" }
+        }
+        return ProviderConfigEntry {
+            vendor: parsed.vendor.clone(),
+            model: parsed.model.clone(),
+            base_url: move custom_url,
+            upstream: parsed.upstream.clone(),
+        }
+    }
+    let vendor = if left == "openai" { "openai-responses" } else { left.clone() }
+    if harness.agents.providers.lookup_vendor(vendor) is .None {
+        fail .Usage { message: "unknown provider '${strip_terminal_controls(left)}'" }
+    }
+    ProviderConfigEntry {
+        vendor: move vendor,
+        base_url: move custom_url,
+    }
+}
+
+/// Converts config entries into a `RouterConfig`.
+pub fn build_router_config(
+    entries: [ProviderConfigEntry],
+    strategy: harness.agents.providers.RoutingStrategy,
+    stream: bool,
+) -> harness.agents.providers.RouterConfig fails { CliError } {
+    if entries.len() == 0u64 {
+        fail .Config { message: "no providers configured (pass --provider or configure providers in agentred.json)" }
+    }
+    let routes: Vec<harness.agents.providers.ProviderRoute> = []
+    for e in entries {
+        let price: Option<harness.agents.providers.PriceCard> = match (e.input_micros_per_m, e.output_micros_per_m) {
+            (.Some(inp), .Some(outp)) => .Some(harness.agents.providers.PriceCard {
+                input_micros_per_m: inp,
+                output_micros_per_m: outp,
+                cached_input_micros_per_m: e.cached_input_micros_per_m,
+            }),
+            _ => .None,
+        }
+        routes.push(harness.agents.providers.ProviderRoute {
+            label: e.label.clone(),
+            vendor: e.vendor.clone(),
+            model: e.model.clone(),
+            base_url: e.base_url.clone(),
+            upstream: e.upstream.clone(),
+            key_env: e.key_env.clone(),
+            price,
+            weight: e.weight,
+            timeout_ms: e.timeout_ms,
+            stream: stream && e.stream,
+        })
+    }
+    harness.agents.providers.RouterConfig { routes: move routes, strategy }
+}
+
+pub fn parse_tool_names(names: [str]) -> Vec<harness.agents.Tool> fails { CliError } {
+    let out: Vec<harness.agents.Tool> = []
+    for n in names {
+        match n {
+            "read" => out.push(.Read),
+            "list" => out.push(.List),
+            "write" | "write_file" => out.push(.Write),
+            "edit" | "apply_patch" => out.push(.Edit),
+            "search" => out.push(.Search),
+            "exec" => out.push(.Exec),
+            _ => fail .Config { message: "unknown tool '${strip_terminal_controls(n)}'" },
+        }
+    }
+    move out
+}

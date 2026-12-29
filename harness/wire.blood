@@ -36,19 +36,6 @@ pub struct WireCommand {
     pub protocol: u64 = 1
 }
 
-pub fn StopCode.wire_name(code: StopCode) -> str {
-    match code {
-        .Cancelled => "cancelled",
-        .BudgetExhausted => "budget_exhausted",
-        .RepeatedCall => "repeated_call",
-        .InvalidInput => "invalid_input",
-        .MalformedHistory => "malformed_history",
-        .UnknownTool => "unknown_tool",
-        .InvalidArguments => "invalid_arguments",
-        .LimitExceeded => "limit_exceeded",
-    }
-}
-
 /// Replays one request and returns one command as JSON. Bad input becomes a `stop`.
 pub fn replay_json(input: [u8]) -> str {
     let .Ok(request) = try std.json.decode_bytes<WireRequest>(input) else {

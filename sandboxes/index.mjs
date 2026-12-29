@@ -9,7 +9,7 @@ import {
 } from "./common.mjs";
 import { createBoatSandboxDriver } from "./boat.mjs";
 import { createDaytonaSandboxDriver } from "./daytona.mjs";
-import { createDockerSandboxDriver } from "./docker.mjs";
+import { createDockerSandboxDriver, nodeHost } from "#oneg-runtime";
 import { createE2BSandboxDriver } from "./e2b.mjs";
 import { createFlySandboxDriver } from "./fly.mjs";
 import { createModalSandboxDriver } from "./modal.mjs";
@@ -53,7 +53,7 @@ export {
 export const SUPPORTED_SANDBOX_DRIVERS = Object.freeze([
   "e2b",
   "vercel",
-  "docker",
+  ...(nodeHost ? ["docker"] : []),
   "boat",
   "daytona",
   "fly",

@@ -1,0 +1,176 @@
+namespace harness.agents
+
+struct Log { id: str, events: Vec<Event>, head: Head }
+priv fn drop_logs(move logs: std.sync.Mutex<Vec<Log>>) {
+    let _ = std.sync.Mutex.into_inner(move logs)
+}
+
+pub layer Journal.Memory: Journal {
+    let logs: std.sync.Mutex<Vec<Log>> = std.sync.Mutex.new<Vec<Log>>([])
+    defer drop_logs(move logs)
+    fn ids() -> Vec<str> {
+        logs.with { mut rows =>
+            let ids: Vec<str> = []
+            for row in rows { ids.push(row.id.clone()) }
+            move ids
+        }
+    }
+    fn read(id: str, after: u64) -> Vec<Event> {
+        logs.with { mut rows =>
+            let events: Vec<Event> = []
+            for row in rows {
+                if row.id == id {
+                    for event in row.events {
+                        if event.cursor > after { events.push(event.clone()) }
+                    }
+                }
+            }
+            move events
+        }
+    }
+    fn heads(id: str) -> Vec<Head> {
+        logs.with { mut rows =>
+            let out: Vec<Head> = []
+            for row in rows {
+                if id == "" || row.id == id { out.push(row.head.clone()) }
+            }
+            move out
+        }
+    }
+    fn save(id: str, expected: u64, next: Head, event: Event) fails { StoreError } {
+        logs.with { mut rows => save_log(mut rows, id, expected, next, event)? }
+    }
+    fn append(id: str, expected: u64, event: Event) fails { StoreError } {
+        logs.with { mut rows =>
+            let h = Head { info: RunInfo { id: id.clone(), agent: "" } }
+            for row in rows { if row.id == id { h = row.head.clone() } }
+            if h.cursor != expected { fail StoreError.Conflict }
+            let next = projected(h, event)?
+            save_log(mut rows, id, h.version, next, event)?
+        }
+    }
+}
+
+priv fn save_log(mut rows: Vec<Log>, id: str, expected: u64, next: Head, e: Event) fails { StoreError } {
+    let i: u64 = 0
+    while i < rows.len() && rows[i].id != id { i += 1 }
+    if i == rows.len() {
+        if expected != 0 { fail .Conflict }
+        rows.push(Log { id: id.clone(), events: [], head: Head { info: RunInfo { id: id.clone(), agent: "" } } })
+    }
+    if rows[i].head.version != expected || e.cursor != rows[i].head.cursor + 1 { fail .Conflict }
+    rows[i].head = next.clone()
+    if e.kind != .Heartbeat { rows[i].events.push(e.clone()) }
+}
+
+@derive(sql.Row)
+struct KeyRow { id: str }
+@derive(sql.Row)
+struct DataRow { body: str }
+
+priv fn initialize() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE IF NOT EXISTS agentred_events (id TEXT NOT NULL, seq INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(id,seq)); CREATE TABLE IF NOT EXISTS agentred_heads (id TEXT PRIMARY KEY, version INTEGER NOT NULL, body TEXT NOT NULL);")?
+}
+
+// sql.Db is not shareable on Blood 0.0.25. Keep the writer scoped to a
+// transaction so another CLI process can open it while inference is running.
+priv fn setup(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let result = try {
+        provide { sql.sqlite.Open(path, busy_ms: 100) } { initialize()? }
+    }
+    result is .Ok(_)
+}
+
+priv fn keys(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 100) } {
+        let ids: Vec<str> = []
+        for row in sql.query_as<KeyRow>("SELECT DISTINCT id FROM agentred_events ORDER BY id", [])? {
+            ids.push(row.id.clone())
+        }
+        move ids
+    }
+}
+
+priv fn load(path: str, id: str, after: u64) -> Vec<DataRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 100) } {
+        sql.query_as<DataRow>("SELECT body FROM agentred_events WHERE id=? AND seq>? ORDER BY seq", [.Text(id.clone()), .Int(after.to_i64())])?
+    }
+}
+
+priv fn summaries(path: str, id: str) -> Vec<DataRow> needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 100) } {
+        if id == "" { sql.query_as<DataRow>("SELECT body FROM agentred_heads ORDER BY id", [])? }
+        else { sql.query_as<DataRow>("SELECT body FROM agentred_heads WHERE id=?", [.Text(id.clone())])? }
+    }
+}
+
+priv fn save_row(path: str, id: str, expected: u64, next: Head, event: Event) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    provide { sql.sqlite.Open(path, busy_ms: 100) } {
+        sql.tx_with(.Immediate) { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                let body = std.json.encode(next)
+                let n = if expected == 0 {
+                    sql.exec("INSERT OR IGNORE INTO agentred_heads(id,version,body) VALUES(?,1,?)", [.Text(id.clone()), .Text(body.clone())])?
+                } else {
+                    sql.exec("UPDATE agentred_heads SET version=?,body=? WHERE id=? AND version=?",
+                        [.Int(next.version.to_i64()), .Text(body.clone()), .Text(id.clone()), .Int(expected.to_i64())])?
+                }
+                if n == 1 && event.kind != .Heartbeat {
+                    let _ = sql.exec("INSERT INTO agentred_events(id,seq,body) VALUES(?,?,?)",
+                        [.Text(id.clone()), .Int(event.cursor.to_i64()), .Text(std.json.encode(event))])?
+                }
+                n
+            }
+        }?
+    }
+}
+
+priv fn snapshots(path: str, id: str) -> Vec<Head> needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let .Ok(rows) = try summaries(path, id) else { fail .Unavailable }
+    let out: Vec<Head> = []
+    for row in rows {
+        let .Ok(h) = try std.json.decode<Head>(row.body) else { fail .Corrupt }
+        out.push(move h)
+    }
+    move out
+}
+
+priv fn save_sql(path: str, id: str, expected: u64, next: Head, event: Event) needs { std.sys.Fs, std.sys.Clock } fails { StoreError } {
+    let .Ok(n) = try save_row(path, id, expected, next, event) else { fail .Unavailable }
+    if n != 1 { fail .Conflict }
+}
+
+pub layer Journal.SQLite(move path: str): Journal needs { std.sys.Fs, std.sys.Clock } {
+    let ready: bool = setup(path)
+    fn ids() -> Vec<str> fails { StoreError } {
+        if !ready { fail .Unavailable }
+        let .Ok(ids) = try keys(path) else { fail .Unavailable }
+        move ids
+    }
+    fn read(id: str, after: u64) -> Vec<Event> fails { StoreError } {
+        if !ready { fail .Unavailable }
+        let .Ok(rows) = try load(path, id, after) else { fail .Unavailable }
+        let events: Vec<Event> = []
+        for row in rows {
+            let .Ok(event) = try std.json.decode<Event>(row.body) else { fail .Corrupt }
+            if event.cursor != after + events.len() + 1 { fail .Corrupt }
+            events.push(move event)
+        }
+        move events
+    }
+    fn heads(id: str) -> Vec<Head> fails { StoreError } {
+        if !ready { fail .Unavailable }
+        snapshots(path, id)?
+    }
+    fn save(id: str, expected: u64, next: Head, event: Event) fails { StoreError } {
+        if !ready { fail .Unavailable }
+        save_sql(path, id, expected, next, event)?
+    }
+    fn append(id: str, expected: u64, event: Event) fails { StoreError } {
+        if !ready { fail .Unavailable }
+        let rows = snapshots(path, id)?
+        let h = if rows.len() == 0 { Head { info: RunInfo { id: id.clone(), agent: "" } } } else { rows[0].clone() }
+        if event.cursor != expected + 1 || h.cursor != expected { fail .Conflict }
+        save_sql(path, id, h.version, projected(h, event)?, event)?
+    }
+}

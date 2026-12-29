@@ -1,5 +1,5 @@
 import { createServer } from 'node:http'
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { error } from './transport.mjs'
 
@@ -7,6 +7,7 @@ const MAX_BODY_BYTES = 1048576 // 1 MiB
 const DEFAULT_MAX_CONCURRENT_RUNS = 8
 const DEFAULT_KEEPALIVE_MS = 15000
 const DEFAULT_POLL_INTERVAL_MS = 100
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
 
 function validateWebhook(webhook) {
   if (webhook === undefined) return null
@@ -21,6 +22,12 @@ function validateWebhook(webhook) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new TypeError('Webhook url must use http: or https:')
+  }
+  if (parsed.protocol !== 'https:' && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+    throw new TypeError('Webhook url must use https: (http: is allowed only for loopback hosts)')
+  }
+  if (parsed.username || parsed.password) {
+    throw new TypeError('Webhook url must not include credentials')
   }
   if (webhook.secret !== undefined && (typeof webhook.secret !== 'string' || !webhook.secret.length)) {
     throw new TypeError('Webhook secret must be a non-empty string')
@@ -83,15 +90,24 @@ export async function listen({
           outcome: result?.outcome,
           result
         })
-        const headers = { 'content-type': 'application/json' }
+        const timestamp = String(Math.floor(Date.now() / 1000))
+        const deliveryId = 'del_' + createHash('sha256').update(`run.finished\0${runId}`).digest('hex').slice(0, 32)
+        const headers = {
+          'content-type': 'application/json',
+          'X-Turnkeep-Timestamp': timestamp,
+          'X-Turnkeep-Delivery': deliveryId
+        }
         if (webhookConfig.secret) {
           const digest = createHmac('sha256', webhookConfig.secret).update(body).digest('hex')
           headers['X-Turnkeep-Signature'] = 'sha256=' + digest
+          const v2 = createHmac('sha256', webhookConfig.secret).update(`${timestamp}.${body}`).digest('hex')
+          headers['X-Turnkeep-Signature-V2'] = 'v1=' + v2
         }
         await webhookConfig.fetch(webhookConfig.url, {
           method: 'POST',
           headers,
           body,
+          redirect: 'error',
           signal: AbortSignal.timeout(10000)
         })
       } catch {

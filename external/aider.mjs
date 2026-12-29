@@ -12,7 +12,8 @@ export const aider = createCustomHarness({
       command: 'aider',
       args: ['--yes-always', '--no-auto-commits', '--no-git', '--no-check-update', '--no-analytics',
         '--no-auto-lint', '--no-suggest-shell-commands', '--no-stream', '--no-pretty',
-        '--config', '/dev/null', '--env-file', '/dev/null', '--chat-history-file', '/dev/null',
+        // No --config: Aider refuses an empty file. HOME is new and cwd was checked above, so there is none to load.
+        '--env-file', '/dev/null', '--chat-history-file', '/dev/null',
         '--input-history-file', '/dev/null', '--model', 'openai/' + model, '--openai-api-base', baseUrl,
         ...(shell === 'disabled' ? ['--no-auto-test'] : []),
         ...readOnly.flatMap(path => ['--read', './' + path]), '--message=Task: ' + prompt, '--', ...writable.map(path => './' + path)],

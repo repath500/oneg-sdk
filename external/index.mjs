@@ -1,10 +1,10 @@
 import { resolveCli } from './adapters.mjs'
 import { createCliClient } from './cli.mjs'
-export { aider, amp, claudeCode, critiqueCode, goose, createCustomHarness } from './adapters.mjs'
+export { aider, amp, claudeCode, critiqueCode, goose, hermes, openclaw, pi, createCustomHarness } from './adapters.mjs'
 import { posix } from 'node:path'
 import { createCodexClient } from './codex.mjs'
 import { createOpenCodeClient } from './opencode.mjs'
-import { ExternalHarnessError, fail } from './rpc.mjs'
+import { ExternalHarnessError, fail, safePath } from './rpc.mjs'
 
 export { createSandboxConnector } from './connect.mjs'
 export { guestConfig, TESTED_VERSIONS } from './guest.mjs'
@@ -13,11 +13,10 @@ export { ExternalHarnessError }
 const clients = { opencode: createOpenCodeClient, codex: createCodexClient }
 const text = value => typeof value === 'string' && value.trim() !== ''
 const count = value => Number.isSafeInteger(value) && value >= 0
-const safePath = path => text(path) && !path.includes('\\') && !path.includes('\0') &&
-  path.split('/').every(part => part && part !== '.' && part !== '..')
 
-function normalize({ runId, task, model, provider, files, writable, maxCalls }) {
-  const route = typeof provider === 'string' ? { id: provider } : { id: provider?.id, upstream: provider?.upstream }
+function normalize({ runId, task, model, provider, upstream, files, writable, maxCalls }) {
+  // The host worker sends the upstream next to a provider ID.
+  const route = typeof provider === 'string' ? { id: provider, upstream } : { id: provider?.id, upstream: provider?.upstream }
   const paths = files && typeof files === 'object' ? Object.keys(files) : []
   if (![runId, task, model, route.id].every(text) || (route.upstream !== undefined && !text(route.upstream)) ||
       !paths.length || !paths.every(path => safePath(path) && typeof files[path] === 'string') ||
@@ -43,7 +42,7 @@ function checkSession(session, id, input, { shell, allowCreateDelete }) {
     runId: input.runId, sessionId: session.id, harness: id, model: input.model,
     provider: input.provider.id, upstream: input.provider.upstream, maxCalls: input.maxCalls,
     enforcement: 'broker', isolation: 'sandbox', network: 'broker-only', credentials: 'run-scoped', shell,
-    ...(allowCreateDelete && { allowCreateDelete })
+    ...((allowCreateDelete || policy?.allowCreateDelete !== undefined) && { allowCreateDelete })
   }
   for (const [field, value] of Object.entries(expected)) {
     if (policy?.[field] !== value) fail('policy_unavailable', `Session policy does not guarantee ${field}`)
@@ -96,7 +95,7 @@ function checkFiles(output, input, allowCreateDelete = false) {
 const contents = (id, files, shell) => id === 'codex' && shell === 'disabled'
   ? `\n\nCurrent workspace contents as a JSON object of path to text:\n${JSON.stringify(files)}` : ''
 
-function instructions(id, { task, writable, files }, { shell, allowCreateDelete }) {
+function rules({ writable, files }, { shell, allowCreateDelete }) {
   const quote = paths => paths.map(path => JSON.stringify(path)).join(', ')
   const readOnly = Object.keys(files).filter(path => !writable.includes(path))
   const edits = allowCreateDelete
@@ -105,8 +104,11 @@ function instructions(id, { task, writable, files }, { shell, allowCreateDelete 
   const commands = shell === 'enabled'
     ? `You may run shell commands. There is no network.${allowCreateDelete ? ' Remove any build output before you finish.' : ' Commands must not leave new files behind.'}`
     : 'There is no shell and no network.'
-  return `${task}\n\nWorkspace rules: ${edits} ${commands} Finish once the edits are saved.` + contents(id, files, shell)
+  return `${edits} ${commands}`
 }
+
+const instructions = (id, input, access) =>
+  `${input.task}\n\nWorkspace rules: ${rules(input, access)} Finish once the edits are saved.` + contents(id, input.files, access.shell)
 
 function within(promise, ms, code, message) {
   let timer
@@ -119,11 +121,12 @@ function within(promise, ms, code, message) {
 export function createExternalHarness({
   id: selection, connect, modelProvider = 'relay', wallMs = 120_000, rpcTimeoutMs = 20_000, cancelGraceMs = 1_000,
   cleanupTimeoutMs = 15_000, maxLineBytes = 1 << 20, maxTotalBytes = 16 << 20,
-  shell = 'disabled', allowCreateDelete = false, verifyModelMatch = false
+  shell = 'disabled', allowCreateDelete = false, verifyModelMatch = false, waitUntil
 }) {
   const cli = resolveCli(selection)
   const id = cli?.id ?? selection
   if ((!cli && !Object.hasOwn(clients, id)) || typeof connect !== 'function' || !text(modelProvider) ||
+      (waitUntil !== undefined && typeof waitUntil !== 'function') ||
       !['enabled', 'disabled'].includes(shell) || ![allowCreateDelete, verifyModelMatch].every(flag => typeof flag === 'boolean') ||
       ![wallMs, rpcTimeoutMs, cancelGraceMs, cleanupTimeoutMs, maxLineBytes, maxTotalBytes]
         .every(value => Number.isSafeInteger(value) && value > 0)) {
@@ -156,19 +159,16 @@ export function createExternalHarness({
     let files
     let reported
     let cleanup = 'unknown'
-    let abandoned = false
-    let arrived
     try {
       const connecting = Promise.resolve().then(() => connect({
         id, runId: input.runId, model: input.model, provider: { ...input.provider },
         writable: [...input.writable], maxCalls: input.maxCalls, ...(cli && { maxTotalBytes }), ...access, signal
       }))
-      // A factory that ignores the signal must not leak its guest.
-      const release = late => Promise.resolve().then(() => late?.close?.()).catch(() => {})
-      connecting.then(late => { abandoned ? release(late) : arrived = late }, () => {})
       try { session = await guard(connecting) } catch (cause) {
-        abandoned = true
-        if (arrived) release(arrived)
+        // A cancelled allocation may still return a guest. Include its eventual
+        // teardown in the request lifetime, even if connect ignores the signal.
+        const release = connecting.then(late => late?.close?.()).catch(() => {})
+        waitUntil?.(release)
         if (cause instanceof ExternalHarnessError) throw cause
         fail('connect_failed', 'Isolated session could not be created', cause)
       }
@@ -180,7 +180,8 @@ export function createExternalHarness({
       const context = {
         transport, cwd: workspace.cwd, model: input.model, modelProvider, writable: [...input.writable],
         readOnly: Object.keys(input.files).filter(path => !input.writable.includes(path)), allowCreateDelete,
-        limits: { maxLineBytes, maxTotalBytes }, rpcTimeoutMs, shell
+        limits: { maxLineBytes, maxTotalBytes }, rpcTimeoutMs, shell, maxCalls: input.maxCalls,
+        task: input.task, rules: rules(input, access)
       }
       client = cli ? createCliClient(cli, context) : clients[id](context)
       await guard(client.run(instructions(id, input, access)))
@@ -221,7 +222,9 @@ export function createExternalHarness({
         if (!failure || error?.code === 'budget_exhausted') failure = error
       }
       try {
-        const closed = await cleanupStep(() => session.close(), 'cleanup_unconfirmed', 'Guest cleanup timed out')
+        const closing = Promise.resolve().then(() => session.close())
+        waitUntil?.(closing.catch(() => {}))
+        const closed = await within(closing, cleanupTimeoutMs, 'cleanup_unconfirmed', 'Guest cleanup timed out')
         if (closed?.cleanup !== 'confirmed') fail('cleanup_unconfirmed', 'Guest cleanup is unconfirmed')
         cleanup = 'confirmed'
       } catch (error) {

@@ -55,6 +55,8 @@ export async function launch({
   concisePrompt = false,
   promptCache = false,
   repoMap = false,
+  skills = false,
+  skillFiles,
   syncMode = 'full',
   synchronous,
   readOnly = false,
@@ -88,6 +90,7 @@ export async function launch({
   if (workspaceMode === 'snapshot' && (repo !== undefined || dir !== undefined || workspaceSource)) {
     throw new TypeError("repo and dir need workspaceMode 'sandbox'. Pass files or git otherwise")
   }
+  if (harness && skills) throw new TypeError('An external harness has no support for skills')
   if (harness && (readOnly || schema || hooks || fork || workspaceMode === 'sandbox')) {
     throw new TypeError('An external harness has no support for readOnly, schema, hooks, fork or sandbox workspaces')
   }
@@ -167,7 +170,7 @@ export async function launch({
           stream, parallelReads, preserveReasoning,
           writeFile, deleteFile, glob, lineReads, optionalPatchDigest,
           multiTool, recoverableErrors, allowCreate, compactHistory, maxRepairRounds,
-          enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, syncMode,
+          enhancedTools, compactLarge, concisePrompt, promptCache, repoMap, skills, ...(skillFiles && { skillFiles }), syncMode,
           readOnly, ...(schema && { schema }), ...(hooks && { hooks }), ...(workspace && { workspace }),
           pricing, rateLimitRetries
         }),

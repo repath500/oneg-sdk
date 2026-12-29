@@ -1,0 +1,316 @@
+/// Fly.io Machines REST API backend (zero vendor SDK), implementing `harness.agents.Sandbox`.
+///
+/// Mirrors `cloud-agent/sandboxes/fly.mjs`:
+/// - installs app-level deny-network policy for managed machines
+/// - Firecracker machine with `services: []`, `env: {}`, `auto_destroy: true`, `restart: { policy: "no" }`
+/// - `init: { exec: ["/bin/sleep", "<ttl>"] }` for bounded lifetime
+/// - waits via `GET /apps/{app}/machines/{id}/wait?state=started`
+/// - file & command operations via `POST /apps/{app}/machines/{id}/exec` with POSIX quoting
+/// - destroys via `DELETE /apps/{app}/machines/{id}?force=true`
+namespace harness.agents.sandboxes
+
+pub const DEFAULT_FLY_BASE_URL: str = "https://api.machines.dev/v1"
+pub const DEFAULT_FLY_IMAGE: str = "node:22-bookworm"
+pub const DEFAULT_FLY_BASE_DIR: str = "/tmp/agentred-runs"
+
+pub struct FlyConfig {
+    pub run_id: str
+    pub api_token: std.Redacted<str>
+    pub app_name: str
+    pub base_url: str = DEFAULT_FLY_BASE_URL
+    pub image: str = DEFAULT_FLY_IMAGE
+    pub cpus: u64 = 1u64
+    pub memory_mb: u64 = 2048u64
+    pub ttl_secs: u64 = 420u64
+    pub enforce_network_policy: bool = true
+    pub workspace_base_dir: str = DEFAULT_FLY_BASE_DIR
+}
+
+priv fn fly_http(
+    method: http.Method,
+    url: str,
+    token: std.Redacted<str>,
+    body: Option<str>,
+    timeout_ms: u64,
+) -> (u16, str) needs { http.Client } fails { harness.agents.SandboxError } {
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(http.ClientTimeout {
+            connect_ms: 10000u64,
+            headers_ms: timeout_ms,
+            total_ms: timeout_ms,
+            idle_ms: timeout_ms,
+        })
+        .with_max_response_bytes(4194304u64)
+    if body is .Some(b) {
+        req = req.with_json_body(b)
+    }
+    req = match try req.with_header("Accept", "application/json") {
+        .Ok(r) => move r,
+        .Err(_) => fail .Failed { message: "Fly Accept header error" },
+    }
+    req = match try req.with_bearer(token.expose()) {
+        .Ok(r) => move r,
+        .Err(_) => fail .Denied,
+    }
+    let resp = match try http.Client.execute(req) {
+        .Ok(r) => move r,
+        .Err(ce) => match ce {
+            .Request { kind, .. } => match kind {
+                .Cancelled => fail .Ambiguous,
+                .Timeout { .. } => fail .Timeout,
+                _ => fail .Failed { message: "Fly API request failed" },
+            },
+            .Response { status, .. } => {
+                if status == 401u16 || status == 403u16 { fail .Denied }
+                fail .Failed { message: "Fly API returned HTTP $status" }
+            }
+        },
+    }
+    let text = match try std.text.from_utf8_slice(resp.bytes()) {
+        .Ok(s) => move s,
+        .Err(_) => fail .Failed { message: "Fly API response is not valid UTF-8" },
+    }
+    (resp.status, redact_secret(text, token.expose()))
+}
+
+priv fn fly_parse_json(text: str) -> std.json.Doc fails { harness.agents.SandboxError } {
+    let opts = std.json.ParseOptions { max_depth: 32u64, surrogates: .Reject }
+    match try std.json.Doc.parse_with(text, opts) {
+        .Ok(d) => move d,
+        .Err(_) => fail .Failed { message: "Fly API returned malformed JSON" },
+    }
+}
+
+priv fn fly_exec_argv(
+    app_url: str,
+    mid: str,
+    token: std.Redacted<str>,
+    argv: [str],
+    stdin: Option<str>,
+    timeout_secs: u64,
+    client_timeout_ms: u64,
+) -> (i64, str, str) needs { http.Client } fails { harness.agents.SandboxError } {
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("{\"command\":[")
+    for i in 0u64..argv.len() {
+        if i > 0u64 { buf.push_byte(0x2cu8) }
+        std.json.push_str(mut buf, argv[i])
+    }
+    buf.push_str("],")
+    harness.agents.providers.json_push_kv_u64(mut buf, "timeout", timeout_secs)
+    if stdin is .Some(s) {
+        buf.push_byte(0x2cu8)
+        harness.agents.providers.json_push_kv_str(mut buf, "stdin", s)
+    }
+    buf.push_byte(0x7du8)
+    let payload = match try buf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+    let (st, text) = fly_http(.Post, "$app_url/machines/$mid/exec", token, .Some(payload), client_timeout_ms)?
+    if st < 200u16 || st >= 300u16 { fail .Failed { message: "Fly exec failed HTTP $st" } }
+    let doc = fly_parse_json(text)?
+    let r = doc.root()
+    let exit_sig = match r.get("exit_signal") { .Some(v) => match v.as_i64() { .Some(n) => n, .None => 0i64 }, .None => 0i64 }
+    let code = if exit_sig > 0i64 {
+        128i64 + exit_sig
+    } else {
+        match r.get("exit_code") { .Some(v) => match v.as_i64() { .Some(n) => n, .None => 0i64 }, .None => 0i64 }
+    }
+    let stdout = match r.get("stdout") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+    let stderr = match r.get("stderr") { .Some(v) => match v.as_str() { .Some(s) => s, .None => "" }, .None => "" }
+    (code, move stdout, move stderr)
+}
+
+struct FlyState {
+    machine_id: str
+    app_url: str
+    api_token: std.Redacted<str>
+    workspace_root: str
+    closed: bool
+}
+
+pub struct FlyHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<FlyState>>
+}
+
+pub fn FlyHandle.open(cfg: FlyConfig) -> FlyHandle needs { http.Client } fails { harness.agents.SandboxError } {
+    let run_id = validate_run_id(cfg.run_id)?
+    if cfg.app_name.len() == 0u64 || cfg.app_name.len() > 63u64 || cfg.app_name.contains("/") || cfg.app_name.contains(" ") {
+        fail .Failed { message: "invalid Fly app_name" }
+    }
+    let base_url = match try harness.agents.providers.validate_base_url(cfg.base_url) {
+        .Ok(u) => move u,
+        .Err(_) => fail .Failed { message: "invalid Fly base_url" },
+    }
+    let app_url = "$base_url/apps/${cfg.app_name}"
+
+    if cfg.enforce_network_policy {
+        let policy_body = "{\"name\":\"agentred-deny-network\",\"selector\":{\"metadata\":{\"agentred_managed\":\"true\"}},\"rules\":[{\"action\":\"allow\",\"direction\":\"egress\",\"ports\":[{\"protocol\":\"tcp\",\"port\":9}]},{\"action\":\"allow\",\"direction\":\"ingress\",\"ports\":[{\"protocol\":\"tcp\",\"port\":9}]}]}"
+        let (ps, _) = fly_http(.Post, "$app_url/network_policies", cfg.api_token, .Some(policy_body), 30000u64)?
+        if ps == 401u16 || ps == 403u16 { fail .Denied }
+        if ps < 200u16 || ps >= 300u16 { fail .Failed { message: "Fly network policy install failed HTTP $ps" } }
+    }
+
+    let cbuf = std.bytes.Bytes.with_capacity(512u64)
+    cbuf.push_str("{\"config\":{\"image\":")
+    std.json.push_str(mut cbuf, cfg.image)
+    cbuf.push_str(",\"guest\":{\"cpu_kind\":\"shared\",")
+    harness.agents.providers.json_push_kv_u64(mut cbuf, "cpus", cfg.cpus)
+    cbuf.push_byte(0x2cu8)
+    harness.agents.providers.json_push_kv_u64(mut cbuf, "memory_mb", cfg.memory_mb)
+    cbuf.push_str("},\"init\":{\"exec\":[\"/bin/sleep\",")
+    std.json.push_str(mut cbuf, "${cfg.ttl_secs}")
+    cbuf.push_str("]},\"env\":{},\"services\":[],\"auto_destroy\":true,\"restart\":{\"policy\":\"no\"},\"metadata\":{\"agentred_run_id\":")
+    std.json.push_str(mut cbuf, run_id)
+    cbuf.push_str(",\"agentred_managed\":\"true\"}}}")
+    let cpayload = match try cbuf.to_str() { .Ok(s) => s, .Err(_) => fail .Failed { message: "encode error" } }
+
+    let (cs, ctext) = fly_http(.Post, "$app_url/machines", cfg.api_token, .Some(cpayload), 60000u64)?
+    if cs == 401u16 || cs == 403u16 { fail .Denied }
+    if cs < 200u16 || cs >= 300u16 { fail .Failed { message: "Fly machine create failed HTTP $cs" } }
+    let cdoc = fly_parse_json(ctext)?
+    let mid = match cdoc.root().get("id") {
+        .Some(v) => match v.as_str() { .Some(s) if s.len() > 0u64 => s, _ => fail .Failed { message: "Fly response missing machine id" } },
+        .None => fail .Failed { message: "Fly response missing machine id" },
+    }
+    let workspace_root = "${cfg.workspace_base_dir}/$run_id"
+
+    let setup_res = try {
+        let (ws, _) = fly_http(.Get, "$app_url/machines/$mid/wait?state=started&timeout=60", cfg.api_token, .None, 70000u64)?
+        if ws < 200u16 || ws >= 300u16 { fail .Failed { message: "Fly machine wait failed HTTP $ws" } }
+        let (pc, _, _) = fly_exec_argv(
+            app_url,
+            mid,
+            cfg.api_token,
+            ["/bin/sh", "-c", "mkdir -p \"$1\" && [ -d \"$1\" ] && [ ! -L \"$1\" ]", "agentred", workspace_root.clone()],
+            .None,
+            15u64,
+            30000u64,
+        )?
+        if pc != 0i64 { fail .Failed { message: "Fly workspace setup failed" } }
+    }
+    if setup_res is .Err(err) {
+        let _ = try fly_http(.Delete, "$app_url/machines/$mid?force=true", cfg.api_token, .None, 15000u64)
+        fail move err
+    }
+
+    let inner = FlyState {
+        machine_id: move mid,
+        app_url: move app_url,
+        api_token: cfg.api_token.clone(),
+        workspace_root: move workspace_root,
+        closed: false,
+    }
+    FlyHandle { state: std.sync.Shared.new_mutex(move inner) }
+}
+
+pub fn FlyHandle.machine_id(h: FlyHandle) -> str {
+    std.sync.Shared.with_mutex(h.state) { st => st.machine_id.clone() }
+}
+
+pub fn FlyHandle.release(move h: FlyHandle) {
+    std.sync.Shared.release_mutex(move h.state)
+}
+
+priv fn FlyHandle.snapshot_open(h: FlyHandle) -> (str, str, std.Redacted<str>, str) fails { harness.agents.SandboxError } {
+    std.sync.Shared.with_mutex(h.state) { st =>
+        if st.closed { fail .Closed }
+        (st.machine_id.clone(), st.app_url.clone(), st.api_token.clone(), st.workspace_root.clone())
+    }
+}
+
+pub layer FlySandbox(handle: FlyHandle): harness.agents.Sandbox needs { http.Client } {
+    fn read(path: str) -> str fails { harness.agents.SandboxError } {
+        let (mid, app_url, token, root) = handle.snapshot_open()?
+        let _ = validate_rel_path(path)?
+        let abs = "$root/$path"
+        let (code, stdout, _) = fly_exec_argv(
+            app_url,
+            mid,
+            token,
+            ["/bin/sh", "-c", "[ -f \"$1\" ] && [ ! -L \"$1\" ] || exit 94; cat -- \"$1\"", "agentred", abs],
+            .None,
+            15u64,
+            30000u64,
+        )?
+        if code == 94i64 { fail .Denied }
+        if code != 0i64 { fail .Failed { message: "Fly read failed" } }
+        if stdout.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        move stdout
+    }
+
+    fn write(path: str, text: str) fails { harness.agents.SandboxError } {
+        let (mid, app_url, token, root) = handle.snapshot_open()?
+        if text.len() > MAX_FILE_BYTES { fail .Failed { message: "file exceeds max file byte limit" } }
+        let _ = validate_rel_path(path)?
+        let abs = "$root/$path"
+        let dir_rel = posix_dirname(path)
+        let parent = if dir_rel.len() > 0u64 { "$root/$dir_rel" } else { root.clone() }
+        let (code, _, _) = fly_exec_argv(
+            app_url,
+            mid,
+            token,
+            ["/bin/sh", "-c", "mkdir -p \"$1\" && [ ! -L \"$2\" ] || exit 92; cat >\"$2\"", "agentred", parent, abs],
+            .Some(text.clone()),
+            15u64,
+            30000u64,
+        )?
+        if code == 92i64 { fail .Denied }
+        if code != 0i64 { fail .Failed { message: "Fly write failed" } }
+    }
+
+    fn list() -> Vec<str> fails { harness.agents.SandboxError } {
+        let (mid, app_url, token, root) = handle.snapshot_open()?
+        let (code, stdout, _) = fly_exec_argv(
+            app_url,
+            mid,
+            token,
+            ["/bin/sh", "-c", "cd \"$1\" && $FILE_LISTING_SCRIPT", "agentred", root],
+            .None,
+            15u64,
+            30000u64,
+        )?
+        if code != 0i64 { fail .Failed { message: "Fly list failed" } }
+        parse_file_listing(stdout)?
+    }
+
+    fn exec(cmd: str, args: [str], timeout_ms: u64, max_bytes: u64) -> harness.agents.ExecResult fails { harness.agents.SandboxError } {
+        let (mid, app_url, token, root) = handle.snapshot_open()?
+        validate_exec_cmd(cmd, args)?
+        let eff_ms = if timeout_ms == 0u64 { DEFAULT_EXEC_TIMEOUT_MS } else { timeout_ms }
+        let eff_secs = (eff_ms + 999u64) / 1000u64
+        let eff_max = if max_bytes == 0u64 { DEFAULT_OUTPUT_MAX_BYTES } else { max_bytes }
+        let argv: Vec<str> = ["/bin/sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "agentred", root, cmd.clone()]
+        for a in args { argv.push(a.clone()) }
+        let (code, raw_out, raw_err) = match try fly_exec_argv(app_url, mid, token, argv, .None, eff_secs, eff_ms + 15000u64) {
+            .Ok(t) => move t,
+            .Err(err) => {
+                if err is .Timeout | .Ambiguous {
+                    if (try fly_http(.Delete, "$app_url/machines/$mid?force=true", token, .None, 15000u64)) is .Err(_) {}
+                    std.sync.Shared.with_mutex(handle.state) { mut s => s.closed = true }
+                }
+                fail move err
+            }
+        }
+        let (stdout_t, trunc_o) = truncate_utf8_tail(raw_out, eff_max)
+        let (stderr_t, trunc_e) = truncate_utf8_tail(raw_err, eff_max)
+        harness.agents.ExecResult {
+            exit_code: code,
+            stdout: move stdout_t,
+            stderr: move stderr_t,
+            truncated: trunc_o || trunc_e,
+        }
+    }
+
+    fn close() fails { harness.agents.SandboxError } {
+        let (already, mid, app_url, token) = std.sync.Shared.with_mutex(handle.state) { st =>
+            (st.closed, st.machine_id.clone(), st.app_url.clone(), st.api_token.clone())
+        }
+        if already { return }
+        let (st, _) = fly_http(.Delete, "$app_url/machines/$mid?force=true", token, .None, 30000u64)?
+        if st != 404u16 && st != 410u16 && (st < 200u16 || st >= 300u16) {
+            fail .Failed { message: "Fly delete failed HTTP $st" }
+        }
+        std.sync.Shared.with_mutex(handle.state) { mut st =>
+            st.closed = true
+        }
+    }
+}

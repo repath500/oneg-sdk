@@ -33,10 +33,10 @@ const DEFAULT_WORKSPACE_BASE_DIR = "/tmp/cloud-agent-runs";
  * @param {() => Promise<any>} [importer]
  * @returns {Promise<{ create: Function }>}
  */
-async function loadE2BSandboxClass(importer = () => import("e2b")) {
+export async function loadE2BSandboxClass(importer) {
   let mod;
   try {
-    mod = await importer();
+    mod = importer ? await importer() : await import("e2b");
   } catch (err) {
     throw new SandboxDriverError(
       `Failed to import official '${SDK_VERSIONS.e2b.package}' SDK (verified ${SDK_VERSIONS.e2b.version}). Install '${SDK_VERSIONS.e2b.package}@${SDK_VERSIONS.e2b.version}' or inject a mock Sandbox class.`,

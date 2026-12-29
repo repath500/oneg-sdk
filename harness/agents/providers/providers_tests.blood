@@ -1,0 +1,1008 @@
+/// Comprehensive tests for all four provider wire codecs, all 16 vendor presets,
+/// SSE streaming, fragmented UTF-8, partial/truncated tool calls, failover order,
+/// strategies, circuit breaking, retry-after, ambiguous timeouts, and secret hygiene.
+namespace harness.agents.providers
+
+priv fn drain_deltas(ch: std.sync.Channel<str>) -> str {
+    let out = ""
+    loop {
+        match ch.try_recv() {
+            .Ok(s) => out.push(s),
+            .Err(_) => break,
+        }
+    }
+    move out
+}
+
+priv fn make_req(model: str) -> harness.agents.ModelRequest {
+    harness.agents.ModelRequest {
+        model: model.clone(),
+        instructions: "You are a concise coding assistant.",
+        messages: [.User { text: "Fix bug" }],
+        tools: [harness.agents.ToolDef {
+            name: "read",
+            description: "Read a file",
+            schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}",
+        }],
+        output_schema: .None,
+        max_output_tokens: 1024u64,
+        turn: 0u64,
+    }
+}
+
+priv fn stub_sse_reply(sse_text: str) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    let _ = try headers.set("content-type", "text/event-stream")
+    http.StubReply.Ok {
+        status: 200u16,
+        headers: move headers,
+        body: std.bytes.of_str(sse_text),
+    }
+}
+
+priv fn stub_status_reply(status: u16, retry_after: Option<str>) -> http.StubReply {
+    let headers = http.ClientHeaders.new()
+    if retry_after is .Some(ra) {
+        let _ = try headers.set("retry-after", ra)
+    }
+    http.StubReply.Ok {
+        status,
+        headers: move headers,
+        body: std.bytes.of_str("{\"error\":\"upstream\"}"),
+    }
+}
+
+test "openai-chat streaming handles split UTF-8, partial tool args, reasoning opaque, and leaves channel open" {
+    let sse =
+        "data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"héllo 🚀 \",\"reasoning\":\"plan\"}}]}\n\n"
+    sse.push("data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"re\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n")
+    sse.push("data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"ad\",\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":40}}}\n\n")
+    sse.push("data: [DONE]\n\n")
+
+    // Split into 3-byte chunks so multi-byte UTF-8 ("é", "🚀") and JSON frames are split mid-character.
+    let cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(3u64)
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: stub_sse_reply(sse),
+        })
+
+    let rcfg = RouterConfig {
+        routes: [ProviderRoute {
+            vendor: "openai-direct",
+            model: "gpt-4.1",
+            api_key: .Some(std.Redacted.new("sk-test-secret-12345")),
+            stream: true,
+        }],
+    }
+    let handle = RouterHandle.new(move rcfg)?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(64u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(make_req("gpt-4.1"), ch)?
+        assert reply.provider == "openai-direct"
+        assert reply.model == "gpt-4.1"
+        assert reply.text == "héllo 🚀 world"
+        assert reply.finish == .Tools
+        assert reply.calls.len() == 1u64
+        assert reply.calls[0].id == "call_1"
+        assert reply.calls[0].name == "read"
+        assert reply.calls[0].args == "{\"path\":\"a.txt\"}"
+        assert reply.usage.input == 100u64
+        assert reply.usage.cached_input == 40u64
+        assert reply.usage.output == 25u64
+        assert reply.opaque is .Some(_)
+        if reply.opaque is .Some(op) {
+            assert op.provider == "openai-direct"
+            assert op.data.contains("plan")
+        }
+        assert drain_deltas(ch) == "héllo 🚀 world"
+        // Caller still owns the channel and can send after complete() returns.
+        assert ch.try_send("still-open") is .Ok(())
+    }
+}
+
+test "openai-responses streaming decodes output_text deltas, tool calls, and reasoning opaque" {
+    let sse =
+        "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Checking \"}\n\n"
+    sse.push("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"files.\"}\n\n")
+    sse.push("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5\",\"status\":\"completed\",\"usage\":{\"input_tokens\":80,\"output_tokens\":20,\"input_tokens_details\":{\"cached_tokens\":30}},\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"enc\"},{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Checking files.\"}]},{\"type\":\"function_call\",\"call_id\":\"fc_1\",\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"main.blood\\\"}\"}]}}\n\n")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(7u64)
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/responses" },
+            reply: stub_sse_reply(sse),
+        })
+
+    let rcfg = RouterConfig {
+        routes: [ProviderRoute {
+            vendor: "openai-responses",
+            model: "gpt-5",
+            api_key: .Some(std.Redacted.new("sk-resp-secret")),
+            stream: true,
+        }],
+    }
+    let handle = RouterHandle.new(move rcfg)?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(64u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(make_req("gpt-5"), ch)?
+        assert reply.provider == "openai-responses"
+        assert reply.text == "Checking files."
+        assert reply.finish == .Tools
+        assert reply.calls.len() == 1u64
+        assert reply.calls[0].id == "fc_1"
+        assert reply.usage.input == 80u64
+        assert reply.usage.cached_input == 30u64
+        assert reply.opaque is .Some(_)
+        assert drain_deltas(ch) == "Checking files."
+    }
+}
+
+test "anthropic messages streaming decodes thinking opaque, text deltas, tool_use json, and cache usage" {
+    let sse =
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":200,\"cache_creation_input_tokens\":20,\"output_tokens\":1}}}\n\n"
+    sse.push("event: ping\ndata: {\"type\":\"ping\"}\n\n")
+    sse.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n")
+    sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}}\n\n")
+    sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}\n\n")
+    sse.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+    sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me read.\"}}\n\n")
+    sse.push("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"read\"}}\n\n")
+    sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\"}}\n\n")
+    sse.push("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\".blood\\\"}\"}}\n\n")
+    sse.push("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":42}}\n\n")
+    sse.push("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(11u64)
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/messages" },
+            reply: stub_sse_reply(sse),
+        })
+
+    let rcfg = RouterConfig {
+        routes: [ProviderRoute {
+            vendor: "anthropic",
+            model: "claude-sonnet-4-6",
+            api_key: .Some(std.Redacted.new("sk-ant-secret")),
+            stream: true,
+        }],
+    }
+    let handle = RouterHandle.new(move rcfg)?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(64u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(make_req("claude-sonnet-4-6"), ch)?
+        assert reply.provider == "anthropic"
+        assert reply.text == "Let me read."
+        assert reply.finish == .Tools
+        assert reply.calls.len() == 1u64
+        assert reply.calls[0].id == "toolu_1"
+        assert reply.calls[0].args == "{\"path\":\"a.blood\"}"
+        // input = 50 + 200 + 20 = 270; cached = 200; output = 42
+        assert reply.usage.input == 270u64
+        assert reply.usage.cached_input == 200u64
+        assert reply.usage.output == 42u64
+        assert reply.opaque is .Some(_)
+        if reply.opaque is .Some(op) {
+            assert op.provider == "anthropic"
+            assert op.data.contains("sig_abc")
+        }
+        assert drain_deltas(ch) == "Let me read."
+        // Verify x-api-key and anthropic-version headers were sent.
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("anthropic-version") == .Some("2023-06-01")
+        assert reqs[0].headers.get("x-api-key") == .Some("sk-ant-secret")
+    }
+}
+
+test "google gemini streaming decodes thoughtSignature, skips thought text, synthesizes call id, and counts thoughts in output" {
+    let sse =
+        "data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"internal thought\",\"thought\":true},{\"text\":\"Opening file.\"}]}}]}\n\n"
+    sse.push("data: {\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"x.blood\"}},\"thoughtSignature\":\"sig_gem_99\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":90,\"cachedContentTokenCount\":10,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":35}}\n\n")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_chunk_size(9u64)
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Prefix { prefix: "/v1beta/models/gemini-2.5-pro:streamGenerateContent" },
+            reply: stub_sse_reply(sse),
+        })
+
+    let rcfg = RouterConfig {
+        routes: [ProviderRoute {
+            vendor: "google",
+            model: "gemini-2.5-pro",
+            api_key: .Some(std.Redacted.new("AIza-secret")),
+            stream: true,
+        }],
+    }
+    let handle = RouterHandle.new(move rcfg)?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(64u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(make_req("gemini-2.5-pro"), ch)?
+        assert reply.provider == "google"
+        assert reply.text == "Opening file."
+        assert reply.finish == .Tools
+        assert reply.calls.len() == 1u64
+        assert reply.calls[0].id == "call_1"
+        assert reply.calls[0].name == "read"
+        assert reply.usage.input == 90u64
+        assert reply.usage.cached_input == 10u64
+        assert reply.usage.output == 50u64
+        assert reply.opaque is .Some(_)
+        if reply.opaque is .Some(op) {
+            assert op.provider == "google"
+            assert op.data.contains("sig_gem_99")
+        }
+        assert drain_deltas(ch) == "Opening file."
+    }
+}
+
+test "truncated tool-call arguments are rejected and never returned" {
+    let sse =
+        "data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_trunc\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"unclosed\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    sse.push("data: [DONE]\n\n")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Exact { path: "/v1/chat/completions" },
+            reply: stub_sse_reply(sse),
+        })
+
+    let handle = RouterHandle.new(RouterConfig {
+        routes: [ProviderRoute {
+            vendor: "openai-direct",
+            model: "gpt-4.1",
+            api_key: .Some(std.Redacted.new("sk-trunc")),
+            stream: true,
+        }],
+    })?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let res = try harness.agents.Model.complete(make_req("gpt-4.1"), ch)
+        // After HTTP 200, truncated tool args must return Ambiguous so cost reservation is preserved.
+        assert res is .Err(.Ambiguous { .. })
+    }
+}
+
+test "connection dropped mid-stream after delta returns Ambiguous and never fails over to backup" {
+    let partial_sse = "data: {\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"
+    let headers = http.ClientHeaders.new()
+    let _ = try headers.set("content-type", "text/event-stream")
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.BodyErr {
+                status: 200u16,
+                headers: move headers,
+                prefix: std.bytes.of_str(partial_sse),
+                kind: .BodyRead { detail: "connection reset by peer" },
+            },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let handle = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer handle.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(handle) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let res = try harness.agents.Model.complete(make_req("m1"), ch)
+        assert res is .Err(.Ambiguous { .. })
+        assert drain_deltas(ch) == "partial"
+        // Backup provider must NEVER have been called after partial stream!
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "ambiguous timeout never retries or fails over, while 429 retry-after and 5xx fail over in order and drop foreign opaque" {
+    // 1. Ambiguous read timeout on primary -> MUST NOT fail over to backup!
+    let cfg_amb = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.Err { kind: .Timeout { phase: .Total } },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let h_amb = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer h_amb.release()
+
+    provide { http.Client.Stub(move cfg_amb), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h_amb) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let res = try harness.agents.Model.complete(make_req("m1"), ch)
+        assert res is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 2. 429 with Retry-After on route 0, 503 on route 1, 200 on route 2 -> ordered failover + circuit open + foreign opaque dropped.
+    let cfg_fo = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_status_reply(429u16, .Some("12")),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.deepseek.com/v1/chat/completions" },
+            reply: stub_status_reply(503u16, .None),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let h_fo = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "llama-3", api_key: .Some(std.Redacted.new("secret-groq-key")) },
+            ProviderRoute { vendor: "deepseek", model: "deepseek-chat", api_key: .Some(std.Redacted.new("secret-ds-key")) },
+            ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("secret-oa-key")) },
+        ],
+        strategy: .Failover,
+        failure_threshold: 1u64,
+        cooldown_ms: 5000u64,
+    })?
+    defer h_fo.release()
+
+    // Request carries anthropic opaque data that MUST NOT be sent to openai-direct!
+    let req_with_opaque = make_req("default")
+    req_with_opaque.messages.push(.Assistant {
+        text: "thinking...",
+        calls: [],
+        opaque: .Some(harness.agents.Opaque { provider: "anthropic", data: "[{\"type\":\"thinking\",\"thinking\":\"secret-thought\"}]" }),
+    })
+    req_with_opaque.messages.push(.User { text: "continue" })
+
+    provide { http.Client.Stub(move cfg_fo), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h_fo) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(req_with_opaque, ch)?
+        assert reply.provider == "openai-direct"
+        assert reply.text == "recovered"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 3u64
+        assert reqs[0].url == "https://api.groq.com/openai/v1/chat/completions"
+        assert reqs[1].url == "https://api.deepseek.com/v1/chat/completions"
+        assert reqs[2].url == "https://api.openai.com/v1/chat/completions"
+        // Confirm foreign anthropic opaque data was NOT leaked to openai-direct body.
+        let sent_body = match reqs[2].body {
+            .Json { data } => data.clone(),
+            .Text { data } => data.clone(),
+            .Bytes { data } => std.text.from_utf8_lossy(data),
+            .Empty => "",
+        }
+        assert !sent_body.contains("secret-thought")
+
+        let tel = h_fo.telemetry()
+        assert tel.total_failovers == 2u64
+        assert tel.routes[0].circuit is .Open { until_ms: 12000u64 }
+        assert tel.routes[1].circuit is .Open { .. }
+        assert tel.routes[2].circuit == .Closed
+        // Confirm telemetry JSON contains zero secrets.
+        let tel_json = std.json.encode(tel)
+        assert !tel_json.contains("secret-groq-key")
+        assert !tel_json.contains("secret-ds-key")
+        assert !tel_json.contains("secret-oa-key")
+
+        // Next call skips open circuits 0 and 1 and hits route 2 directly!
+        let reply2 = harness.agents.Model.complete(make_req("default"), ch)?
+        assert reply2.provider == "openai-direct"
+        assert http.ClientStubCtrl.request_count() == 4u64
+    }
+}
+
+test "cheapest strategy picks lowest price and quote returns max across eligible routes or None when unpriced" {
+    let cheap_card = PriceCard { input_micros_per_m: 100000u64, output_micros_per_m: 200000u64 }
+    let pricey_card = PriceCard { input_micros_per_m: 3000000u64, output_micros_per_m: 15000000u64 }
+
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"cheap-m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from-cheap\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500}}\n\ndata: [DONE]\n\n"),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"pricey-m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"from-pricey\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let h = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "openai-direct", model: "pricey-m", api_key: .Some(std.Redacted.new("k1")), price: .Some(pricey_card) },
+            ProviderRoute { vendor: "groq", model: "cheap-m", api_key: .Some(std.Redacted.new("k2")), price: .Some(cheap_card) },
+        ],
+        strategy: .Cheapest,
+    })?
+    defer h.release()
+
+    let req = make_req("any")
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h) } {
+        let q = harness.agents.Model.quote(req)
+        let expected_max = quote_request_micros(pricey_card, req)
+        assert q == .Some(expected_max)
+
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let reply = harness.agents.Model.complete(req, ch)?
+        assert reply.provider == "groq"
+        assert reply.text == "from-cheap"
+        // Actual cost: 1000 * 100k / 1M + 500 * 200k / 1M = 100 + 100 = 200 micros
+        assert reply.cost_micros == .Some(200u64)
+    }
+
+    // Unpriced route in array -> quote MUST return None (never invent a price).
+    let h_unpriced = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "openai-direct", model: "unknown-x", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "groq", model: "cheap-m", api_key: .Some(std.Redacted.new("k2")), price: .Some(cheap_card) },
+        ],
+        strategy: .Cheapest,
+    })?
+    defer h_unpriced.release()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h_unpriced) } {
+        assert harness.agents.Model.quote(req) is .None
+    }
+}
+
+test "round-robin strategy rotates across routes" {
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"r1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.cerebras.ai/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"r2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let h = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "cerebras", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+        strategy: .RoundRobin,
+    })?
+    defer h.release()
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let a = harness.agents.Model.complete(make_req("m"), ch)?
+        let b = harness.agents.Model.complete(make_req("m"), ch)?
+        let c = harness.agents.Model.complete(make_req("m"), ch)?
+        assert a.provider == "groq"
+        assert b.provider == "cerebras"
+        assert c.provider == "groq"
+    }
+}
+
+test "all 16 vendor presets construct valid routes and execute through their wire codecs" {
+    let presets = all_vendor_presets()
+    assert presets.len() == 16u64
+    for p in presets {
+        let base_override: Option<str> = if p.base_url.len() == 0u64 { .Some("http://127.0.0.1:8080/v1") } else { .None }
+        let up: Option<str> = if p.requires_upstream { .Some("openai") } else { .None }
+        let model = match p.codec {
+            .GoogleGemini => "gemini-2.5-flash",
+            _ => "test-model",
+        }
+        let body = match p.codec {
+            .OpenAiChat => "data: {\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            .OpenAiResponses => "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"test-model\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+            .AnthropicMessages => "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"test-model\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            .GoogleGemini => "data: {\"modelVersion\":\"gemini-2.5-flash\",\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
+        }
+        let stub = http.ClientStubConfig.empty()
+            .with_default_reply(stub_sse_reply(body))
+        let h = RouterHandle.new(RouterConfig {
+            routes: [ProviderRoute {
+                vendor: p.id.clone(),
+                model: model.clone(),
+                base_url: move base_override,
+                upstream: move up,
+                api_key: if p.requires_key { .Some(std.Redacted.new("test-key")) } else { .None },
+                stream: true,
+            }],
+        })?
+        defer h.release()
+        provide { http.Client.Stub(move stub), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h) } {
+            let ch = std.sync.Channel.new<str>(16u64)
+            defer std.sync.Channel.release(move ch)
+            let rep = harness.agents.Model.complete(make_req(model), ch)?
+            assert rep.provider == p.id
+            assert rep.text == "ok"
+        }
+    }
+}
+
+test "after HTTP 200 every decode/SSE/UTF-8/oversized failure is Ambiguous even with zero deltas and never fails over" {
+    // 1. Bad JSON inside SSE after HTTP 200 with zero text deltas
+    let cfg_bad_json = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_sse_reply("data: {not-valid-json\n\n"),
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+    let h1 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer h1.release()
+    provide { http.Client.Stub(move cfg_bad_json), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h1) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 2. Invalid UTF-8 in non-stream HTTP 200 JSON body -> Ambiguous (no failover)
+    let bad_utf8: Vec<u8> = [0x7bu8, 0xffu8, 0xfeu8, 0x7du8]
+    let hdrs = http.ClientHeaders.new()
+    let _ = try hdrs.set("content-type", "application/json")
+    let cfg_utf8 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.Ok { status: 200u16, headers: move hdrs, body: move bad_utf8 },
+        })
+    let h2 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")), stream: false },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")), stream: false },
+        ],
+    })?
+    defer h2.release()
+    provide { http.Client.Stub(move cfg_utf8), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h2) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 3. Oversized SSE line (> SseLimits.max_line_bytes) after HTTP 200 -> Ambiguous (no failover)
+    let long_line = "data: "
+    for _i in 0u64..128u64 { long_line.push("abcdefgh") }
+    long_line.push("\n\n")
+    let cfg_big = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_sse_reply(long_line),
+        })
+    let h3 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+        sse_limits: SseLimits { max_line_bytes: 64u64, max_event_bytes: 128u64 },
+    })?
+    defer h3.release()
+    provide { http.Client.Stub(move cfg_big), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h3) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "Transport error from open and HTTP 504 are Ambiguous (never fail over), while Connect/DNS/TLS fail over" {
+    // 1. Transport drop while waiting for headers -> Ambiguous, NO failover
+    let cfg_tr = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.Err { kind: .Transport { detail: "EOF before headers" } },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+    let h1 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer h1.release()
+    provide { http.Client.Stub(move cfg_tr), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h1) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 2. HTTP 504 Gateway Timeout -> Ambiguous, NO failover
+    let cfg_504 = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.Ok { status: 504u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("gateway timeout") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+    let h2 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer h2.release()
+    provide { http.Client.Stub(move cfg_504), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h2) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // 3. Pre-send Connect error IS safely retryable and fails over to backup
+    let cfg_conn = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: http.StubReply.Err { kind: .Connect { detail: "refused" } },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"m2\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+    let h3 = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "groq", model: "m1", api_key: .Some(std.Redacted.new("k1")) },
+            ProviderRoute { vendor: "openai-direct", model: "m2", api_key: .Some(std.Redacted.new("k2")) },
+        ],
+    })?
+    defer h3.release()
+    provide { http.Client.Stub(move cfg_conn), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h3) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let rep = harness.agents.Model.complete(make_req("m1"), ch)?
+        assert rep.provider == "openai-direct"
+        assert rep.text == "backup"
+        assert http.ClientStubCtrl.request_count() == 2u64
+    }
+}
+
+test "quote includes open circuits, counts opaque bytes at 1 token per byte, and caps at max_input_tokens" {
+    let cheap_card = PriceCard { input_micros_per_m: 100000u64, output_micros_per_m: 100000u64, max_input_tokens: 10000u64 }
+    let pricey_card = PriceCard { input_micros_per_m: 2000000u64, output_micros_per_m: 4000000u64, max_input_tokens: 10000u64 }
+
+    // Trigger circuit open on the pricey primary route (500 failure with failure_threshold=1),
+    // then verify quote STILL includes the pricey route because its circuit can recover before complete().
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: http.StubReply.Ok { status: 500u16, headers: http.ClientHeaders.new(), body: std.bytes.of_str("err") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.groq.com/openai/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"cheap\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+
+    let h = RouterHandle.new(RouterConfig {
+        routes: [
+            ProviderRoute { vendor: "openai-direct", model: "pricey", api_key: .Some(std.Redacted.new("k1")), price: .Some(pricey_card) },
+            ProviderRoute { vendor: "groq", model: "cheap", api_key: .Some(std.Redacted.new("k2")), price: .Some(cheap_card) },
+        ],
+        failure_threshold: 1u64,
+        cooldown_ms: 30000u64,
+    })?
+    defer h.release()
+
+    let base_req = make_req("m")
+    let req_with_opaque = make_req("m")
+    let big_opaque = ""
+    for _i in 0u64..100u64 { big_opaque.push("0123456789") } // 1000 bytes
+    req_with_opaque.messages.push(.Assistant {
+        text: "thinking",
+        calls: [],
+        opaque: .Some(harness.agents.Opaque { provider: "openai-direct", data: move big_opaque }),
+    })
+
+    // 1 token per byte + opaque counted => estimate increases by >= 1000 tokens
+    let est_base = estimate_request_input_tokens(base_req)
+    let est_op = estimate_request_input_tokens(req_with_opaque)
+    assert est_op >= est_base + 1000u64
+
+    // Capped at card.max_input_tokens
+    let tiny_cap = PriceCard { input_micros_per_m: 1000000u64, output_micros_per_m: 0u64, max_input_tokens: 500u64 }
+    let capped_req = harness.agents.ModelRequest { max_output_tokens: 0u64, ..req_with_opaque.clone() }
+    assert quote_request_micros(tiny_cap, capped_req) == 500u64
+
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let _ = harness.agents.Model.complete(base_req, ch)?
+        // Primary circuit is now Open, yet quote MUST still reflect pricey_card!
+        let tel = h.telemetry()
+        assert tel.routes[0u64].circuit is .Open { .. }
+        assert harness.agents.Model.quote(req_with_opaque) == .Some(quote_request_micros(pricey_card, req_with_opaque))
+    }
+}
+
+layer SingleProviderRetryClient(counter: std.sync.Shared<std.sync.Atomic<u64>>): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let n = counter.with { a => a.fetch_add(1u64, .AcqRel) }
+        if n == 0u64 {
+            // Attempt 1: 429 with Retry-After: 1s via stub route /v1/err429
+            let r = http.ClientRequest.post("https://api.openai.com/v1/err429")
+            return http.Client.open(r)?
+        }
+        if n == 1u64 {
+            // Attempt 2: pre-send Connect error
+            let r = http.ClientRequest.post("https://api.openai.com/v1/errconn")
+            return http.Client.open(r)?
+        }
+        // Attempt 3: 200 OK SSE stream
+        http.Client.open(req)?
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        http.Client.execute_all(reqs, max_in_flight)
+    }
+}
+
+test "single provider retries bounded 429/Connect errors, caps huge retry-after, and uses 10m total_ms timeout" {
+    // Verify default request timeouts: headers_ms == idle_ms == 60s, total_ms == 10m (600s)
+    let st = validate_router_config(RouterConfig {
+        routes: [ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("k1")) }],
+    })?
+    let built = build_http_request(st.routes[0u64], "gpt-4.1", make_req("gpt-4.1"), st.routes[0u64].api_key.clone())?
+    assert built.timeout.headers_ms == 60000u64
+    assert built.timeout.idle_ms == 60000u64
+    assert built.timeout.total_ms == 600000u64
+
+    // Single provider: 429 (retry-after: 1s) -> Connect error -> 200 OK succeeds on retry #2!
+    let h429 = http.ClientHeaders.new()
+    let _ = try h429.set("retry-after", "1")
+    let cfg_retry = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/err429" },
+            reply: http.StubReply.Ok { status: 429u16, headers: move h429, body: std.bytes.of_str("rate limited") },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/errconn" },
+            reply: http.StubReply.Err { kind: .Connect { detail: "transient reset" } },
+        })
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: stub_sse_reply("data: {\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        })
+    let h_retry = RouterHandle.new(RouterConfig {
+        routes: [ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("k1")) }],
+        max_retries: 2u64,
+        base_retry_ms: 10u64,
+        max_retry_wait_ms: 5000u64,
+    })?
+    defer h_retry.release()
+    let counter = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic(move counter)
+    provide { http.Client.Stub(move cfg_retry), std.tasks.SimClock, std.tasks.Tasks.Deterministic } {
+        provide { SingleProviderRetryClient(counter), ModelRouter(h_retry) } {
+            let ch = std.sync.Channel.new<str>(16u64)
+            defer std.sync.Channel.release(move ch)
+            let rep = harness.agents.Model.complete(make_req("gpt-4.1"), ch)?
+            assert rep.text == "recovered"
+            assert http.ClientStubCtrl.request_count() == 3u64
+        }
+    }
+
+    // Retry-After exceeding max_retry_wait_ms fails immediately without retrying
+    let h_huge = http.ClientHeaders.new()
+    let _ = try h_huge.set("retry-after", "3600")
+    let cfg_cap = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: http.StubReply.Ok { status: 429u16, headers: move h_huge, body: std.bytes.of_str("long cooldown") },
+        })
+    let h_cap = RouterHandle.new(RouterConfig {
+        routes: [ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("k1")) }],
+        max_retries: 2u64,
+        max_retry_wait_ms: 5000u64,
+    })?
+    defer h_cap.release()
+    provide { http.Client.Stub(move cfg_cap), std.tasks.SimClock, std.tasks.Tasks.Deterministic, ModelRouter(h_cap) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let res = try harness.agents.Model.complete(make_req("gpt-4.1"), ch)
+        assert res is .Err(.RateLimited { retry_after_ms: 3600000u64 })
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "router stops retrying immediately when cancelled during retry-after backoff" {
+    let h429 = http.ClientHeaders.new()
+    let _ = try h429.set("retry-after", "5")
+    let cfg = http.ClientStubConfig.empty()
+        .with_route(http.StubRoute {
+            method: .Some(.Post),
+            matcher: .Url { url: "https://api.openai.com/v1/chat/completions" },
+            reply: http.StubReply.Ok { status: 429u16, headers: move h429, body: std.bytes.of_str("wait") },
+        })
+    let h = RouterHandle.new(RouterConfig {
+        routes: [ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("k1")) }],
+        max_retries: 3u64,
+        max_retry_wait_ms: 10000u64,
+    })?
+    defer h.release()
+    provide { http.Client.Stub(move cfg), std.sys.Clock.Live, std.tasks.PoolTasks, ModelRouter(h) } {
+        let ch = std.sync.Channel.new<str>(4u64)
+        defer std.sync.Channel.release(move ch)
+        let res = try {
+            with_timeout(std.time.millis(150i64)) {
+                let _ = try harness.agents.Model.complete(make_req("gpt-4.1"), ch)
+            }
+        }
+        // Timed out cancelling the 5s retry sleep, so only 1 HTTP attempt was made.
+        assert res is .Err(_)
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+priv fn reply_turn(reply: harness.agents.ModelReply) -> harness.agents.ModelRequest {
+    let req = make_req("m")
+    req.messages.push(.Assistant { text: reply.text.clone(), calls: reply.calls.clone(), opaque: reply.opaque.clone() })
+    for c in reply.calls { req.messages.push(.Tool { id: c.id.clone(), name: c.name.clone(), content: "ok" }) }
+    move req
+}
+
+test "anthropic turns replay thinking, text and calls in their original order, only to anthropic" {
+    let blocks = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"s1\"},{\"type\":\"text\",\"text\":\"A\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}},{\"type\":\"redacted_thinking\",\"data\":\"enc\"},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read\",\"input\":{}}]"
+    let reply = decode_anthropic_response("{\"type\":\"message\",\"model\":\"m\",\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1},\"content\":$blocks}", "anthropic", "m")?
+    let req = reply_turn(reply)
+    let body = encode_anthropic_request(req, AnthropicEncodeOpts { provider_id: "anthropic", model: "m" })?
+    assert body.contains("\"role\":\"assistant\",\"content\":$blocks")
+    let other = encode_anthropic_request(req, AnthropicEncodeOpts { provider_id: "elsewhere", model: "m" })?
+    assert !other.contains("thinking") && other.contains("\"text\":\"A\"") && other.contains("\"id\":\"t2\"")
+
+    // The streamed form of the same turn replays identically.
+    let acc = AnthropicStreamAcc.new("anthropic", "m")
+    let ch = std.sync.Channel.new<str>(8u64)
+    defer std.sync.Channel.release(move ch)
+    let frames: Vec<str> = [
+        "{\"type\":\"message_start\",\"message\":{\"model\":\"m\"}}",
+        "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+        "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s1\"}}",
+        "{\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"A\"}}",
+        "{\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\"}}",
+        "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"enc\"}}",
+        "{\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"read\"}}",
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}", "{\"type\":\"message_stop\"}",
+    ]
+    for data in frames { acc.on_frame(SseFrame { event: "", id: "", retry_ms: .None, data: data.clone(), is_done: false }, ch)? }
+    let streamed = AnthropicStreamAcc.finish(move acc)?
+    assert encode_anthropic_request(reply_turn(streamed), AnthropicEncodeOpts { provider_id: "anthropic", model: "m" })? == body
+}
+
+test "anthropic requests mark the stable prefix for caching and send the output schema" {
+    let opts = AnthropicEncodeOpts { provider_id: "anthropic", model: "m" }
+    let mark = "\"cache_control\":{\"type\":\"ephemeral\"}"
+    let req = make_req("m")
+    for i in 0u64..3u64 {
+        req.messages.push(.Assistant { text: "a$i", calls: [], opaque: .None })
+        req.messages.push(.User { text: "u$i" })
+    }
+    let body = encode_anthropic_request(req, opts)?
+    // System plus the last two user turns: within the limit of four.
+    assert std.text.split(body, mark).len() == 4u64
+    assert body.contains("\"text\":\"u2\",$mark") && body.contains("\"text\":\"u1\",$mark") && !body.contains("\"text\":\"u0\",$mark")
+    // One-shot requests would pay the write surcharge for nothing.
+    req.tools = []
+    req.output_schema = .Some("{\"type\":\"object\"}")
+    let once = encode_anthropic_request(req, opts)?
+    assert !once.contains("cache_control")
+    assert once.contains("\"output_config\":{\"format\":{\"type\":\"json_schema\",\"schema\":{\"type\":\"object\"}}}")
+}
+
+test "responses turns replay in order without provider-side ids, and drop reasoning that cannot be looked up" {
+    let out = "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"e1\"},{\"type\":\"message\",\"id\":\"msg_1\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"A\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[],\"encrypted_content\":\"e2\"},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"c2\",\"name\":\"read\",\"arguments\":\"{}\"}"
+    let reply = decode_openai_responses_response("{\"model\":\"m\",\"status\":\"completed\",\"output\":[$out]}", "openai-responses", "m")?
+    let opts = ResponsesEncodeOpts { provider_id: "openai-responses", model: "m" }
+    let body = encode_openai_responses_request(reply_turn(reply), opts)?
+    assert body.contains("\"encrypted_content\":\"e1\"},{\"role\":\"assistant\",\"content\":\"A\",\"phase\":\"commentary\"},{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read\",\"arguments\":\"{}\"},{\"type\":\"reasoning\",\"id\":\"rs_2\"")
+    assert !body.contains("msg_1") && !body.contains("fc_1")
+    let bare = decode_openai_responses_response("{\"model\":\"m\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}]}", "openai-responses", "m")?
+    assert bare.opaque is .None
+}
+
+test "unfinished or rejected turns are never reported as a finished answer" {
+    for reason in ["refusal", "schema_enforcement_failed", "pause_turn", "future_reason"] { assert map_anthropic_finish(reason) == .Refused }
+    for reason in ["SAFETY", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "OTHER"] { assert map_google_finish(reason, true, false) == .Refused }
+    for reason in ["error", "content_filter", "insufficient_system_resource"] { assert map_chat_finish(reason, true, false) == .Refused }
+    assert map_chat_finish("stop", true, false) == .Tools
+    assert map_chat_finish("model_length", false, false) == .Length
+}
+
+test "cache writes are billed at their own rate and old journals without them still load" {
+    let card = PriceCard { input_micros_per_m: 4000000u64, output_micros_per_m: 20000000u64, cached_input_micros_per_m: .Some(200000u64), cache_write_micros_per_m: .Some(5000000u64) }
+    let usage = harness.agents.Usage { input: 3000u64, cached_input: 1000u64, output: 100u64, cache_write: 1000u64 }
+    // 1000*4 + 1000*0.2 + 1000*5 + 100*20 micro-dollars
+    assert estimate_cost_micros(card, usage) == 11200u64
+    let old = std.json.decode<harness.agents.Usage>("{\"input\":10,\"cached_input\":2,\"output\":5}")?
+    assert old.cache_write == 0u64 && old.input == 10u64
+}
+
+test "streamed reasoning details are merged and replayed" {
+    let acc = ChatStreamAcc.new("openrouter", "m")
+    let ch = std.sync.Channel.new<str>(8u64)
+    defer std.sync.Channel.release(move ch)
+    let part = "\"type\":\"reasoning.text\",\"index\":0"
+    let frames: Vec<str> = [
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{$part,\"text\":\"ab\"}]}}]}",
+        "{\"choices\":[{\"delta\":{\"reasoning_details\":[{$part,\"text\":\"c\",\"signature\":\"sg\"},{\"type\":\"reasoning.encrypted\",\"data\":\"zz\"}]}}]}",
+        "{\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}",
+    ]
+    for data in frames { acc.on_frame(SseFrame { event: "", id: "", retry_ms: .None, data: data.clone(), is_done: false }, ch)? }
+    acc.on_frame(SseFrame { event: "", id: "", retry_ms: .None, data: "", is_done: true }, ch)?
+    let reply = ChatStreamAcc.finish(move acc)?
+    let body = encode_openai_chat_request(reply_turn(reply), ChatEncodeOpts { provider_id: "openrouter", model: "m" })?
+    assert body.contains("\"reasoning_details\":[{$part,\"text\":\"abc\",\"signature\":\"sg\"},{\"type\":\"reasoning.encrypted\",\"data\":\"zz\"}]")
+}

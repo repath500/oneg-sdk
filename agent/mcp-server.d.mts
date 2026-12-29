@@ -1,4 +1,3 @@
-import type { Readable, Writable } from 'node:stream'
 import type { AgentToolset, AgentToolsetDefaults, Env } from './index.mjs'
 
 export declare function createMcpServerHandler(
@@ -6,8 +5,14 @@ export declare function createMcpServerHandler(
 ): (message: unknown) => Promise<Record<string, unknown> | null>
 
 export declare function startMcpServer(options?: {
-  input?: Readable
-  output?: Writable
+  /** A Node readable stream for readline. Structural types keep @types/node optional. */
+  input?: {
+    on(event: string, listener: (...args: unknown[]) => void): unknown
+    removeListener(event: string, listener: (...args: unknown[]) => void): unknown
+    pause(): unknown
+    resume(): unknown
+  }
+  output?: { write(chunk: string): unknown }
   env?: Env
   toolset?: AgentToolset
   defaults?: AgentToolsetDefaults

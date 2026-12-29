@@ -54,7 +54,7 @@ const EXPECTED = {
     vercel: { resources: { vcpus: 2 } },
     e2b: { cpuCount: 2, memoryMB: 4096 },
     docker: { cpus: "2", memory: "4096m" },
-    boat: { size: "default" },
+    boat: { size: "small" },
     daytona: { cpu: 2, memoryGB: 4 },
     fly: { cpuKind: "shared", cpus: 2, memoryMB: 4096 },
     modal: { cpu: 2, memoryMB: 4096 },
@@ -63,7 +63,7 @@ const EXPECTED = {
     vercel: { resources: { vcpus: 4 } },
     e2b: { cpuCount: 4, memoryMB: 8192 },
     docker: { cpus: "4", memory: "8192m" },
-    boat: { size: "large" },
+    boat: { size: "default" },
     daytona: { cpu: 4, memoryGB: 8 },
     fly: { cpuKind: "shared", cpus: 4, memoryMB: 8192 },
     modal: { cpu: 4, memoryMB: 8192 },
@@ -72,7 +72,7 @@ const EXPECTED = {
     vercel: { resources: { vcpus: 8 } },
     e2b: { cpuCount: 8, memoryMB: 16384 },
     docker: { cpus: "8", memory: "16384m" },
-    boat: { size: "xlarge" },
+    boat: { size: "large" },
     daytona: { cpu: 8, memoryGB: 16 },
     fly: { cpuKind: "shared", cpus: 8, memoryMB: 16384 },
     modal: { cpu: 8, memoryMB: 16384 },
@@ -113,11 +113,11 @@ describe("tiers", () => {
         assert.equal(result.tier, tier);
         assert.deepEqual(structuredClone(result.requested), { tier });
         assert.equal(result.effective.diskGB, null);
-        const roundsUp = tier === "micro" && ["vercel", "boat", "daytona"].includes(provider);
+        const roundsUp = (tier === "micro" && ["vercel", "boat", "daytona"].includes(provider)) || (tier === "small" && provider === "boat");
         assert.equal(result.warnings.length > 0, roundsUp);
         if (roundsUp) {
-          assert.equal(result.effective.memoryMB, provider === "daytona" ? 1024 : 2048);
-          rejects(() => resolveSandboxSpec(provider, tier, { strict: true }), { field: "memoryMB" });
+          assert.equal(result.effective.memoryMB, { daytona: 1024, vercel: 2048, boat: 4096 }[provider]);
+          rejects(() => resolveSandboxSpec(provider, tier, { strict: true }), { field: provider === "boat" ? "vcpus" : "memoryMB" });
         } else {
           resolveSandboxSpec(provider, tier, { strict: true });
         }
@@ -189,9 +189,9 @@ describe("custom specs", () => {
   });
 
   test("boat picks the smallest size that covers both dimensions", () => {
-    assert.equal(resolveSandboxSpec("boat", { vcpus: 1, memoryMB: 4096 }).driverOptions.size, "default");
-    assert.equal(resolveSandboxSpec("boat", { vcpus: 3 }).driverOptions.size, "large");
-    assert.equal(resolveSandboxSpec("boat", { memoryMB: 9000 }).driverOptions.size, "xlarge");
+    assert.equal(resolveSandboxSpec("boat", { vcpus: 1, memoryMB: 5000 }).driverOptions.size, "default");
+    assert.equal(resolveSandboxSpec("boat", { vcpus: 5 }).driverOptions.size, "large");
+    assert.equal(resolveSandboxSpec("boat", { memoryMB: 17_000 }).driverOptions.size, "xlarge");
   });
 
   test("docker takes fractional CPUs and a pids limit", () => {
@@ -268,7 +268,7 @@ describe("custom specs", () => {
       const result = resolveSandboxSpec(provider, { tier: "medium", diskGB: 50 });
       assert.match(result.warnings.join(), /diskGB=50 is not applied/);
       assert.equal(result.tier, "custom");
-      rejects(() => resolveSandboxSpec(provider, { diskGB: 50 }, { strict: true }), { field: "diskGB" });
+      rejects(() => resolveSandboxSpec(provider, { tier: "medium", diskGB: 50 }, { strict: true }), { field: "diskGB" });
     }
   });
 
@@ -302,14 +302,14 @@ describe("custom specs", () => {
       ttlSeconds: 600,
     });
     DRIVERS.boat(result.driverOptions);
-    assert.match(result.warnings.join(), /without the deny-egress network policy/);
-    rejects(() => resolveSandboxSpec("boat", { ci: true }, { strict: true }), { field: "ci" });
+    assert.match(result.warnings.join(), /no deny-egress network policy; the driver refuses them/);
+    rejects(() => resolveSandboxSpec("boat", { tier: "medium", ci: true }, { strict: true }), { field: "ci" });
     assert.equal(resolveSandboxSpec("boat").effective.timeoutMs, 300_000);
 
-    const short = resolveSandboxSpec("boat", { timeoutMs: 5000 });
+    const short = resolveSandboxSpec("boat", { tier: "medium", timeoutMs: 5000 });
     assert.equal(short.driverOptions.ttlSeconds, 60);
     assert.equal(short.warnings.length, 1);
-    rejects(() => resolveSandboxSpec("boat", { timeoutMs: 5000 }, { strict: true }), { field: "timeoutMs" });
+    rejects(() => resolveSandboxSpec("boat", { tier: "medium", timeoutMs: 5000 }, { strict: true }), { field: "timeoutMs" });
 
     resolveSandboxSpec("boat", { timeoutMs: 86_400_000 });
     rejects(() => resolveSandboxSpec("boat", { timeoutMs: 21_601_000, ci: true }), { nearest: 21_600_000 });
@@ -344,8 +344,8 @@ describe("rejections", () => {
   });
 
   test("out-of-range compute reports the nearest value", () => {
-    rejects(() => resolveSandboxSpec("boat", { vcpus: 16 }), { field: "vcpus", nearest: 8 });
-    rejects(() => resolveSandboxSpec("boat", { memoryMB: 32_768, vcpus: 4 }), { nearest: 16_384 });
+    rejects(() => resolveSandboxSpec("boat", { vcpus: 32 }), { field: "vcpus", nearest: 16 });
+    rejects(() => resolveSandboxSpec("boat", { memoryMB: 65_536, vcpus: 4 }), { nearest: 32_768 });
     rejects(() => resolveSandboxSpec("vercel", { vcpus: 64 }), { nearest: 32 });
     rejects(() => resolveSandboxSpec("e2b", { vcpus: 1.5 }), { nearest: 2 });
     rejects(() => resolveSandboxSpec("e2b", { memoryMB: 64 }), { nearest: 128 });
@@ -405,7 +405,7 @@ describe("selectSandboxProvider", () => {
 
   test("ranks exact fits before rounded ones", () => {
     const result = selectSandboxProvider("micro", all);
-    assert.deepEqual(result.ranked.map((r) => r.provider), ["e2b", "docker", "boat", "vercel"]);
+    assert.deepEqual(result.ranked.map((r) => r.provider), ["e2b", "docker", "vercel", "boat"]);
   });
 
   test("strict excludes providers that would round", () => {

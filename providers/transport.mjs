@@ -1,3 +1,4 @@
+import { noRedirect } from "../client/redirect.mjs";
 /**
  * Bounded, redirect-free, single-attempt HTTP JSON transport for model providers.
  * Never logs or propagates secrets, raw upstream errors, or response body text.
@@ -136,7 +137,7 @@ function raceWithAbort(promise, signal, makeAbortError) {
 }
 
 /**
- * Checks whether a fetch rejection originated from `redirect: "error"`.
+ * Checks whether a fetch rejection originated from a rejected redirect.
  *
  * @param {unknown} err
  * @returns {boolean}
@@ -471,7 +472,7 @@ export async function postJson({
             ...headers,
           },
           body: serializedBody,
-          redirect: "error",
+          redirect: noRedirect(),
           signal: controller.signal,
         })
       );

@@ -187,6 +187,15 @@ export function createExternalToolRegistry(
   options?: ExternalToolRegistryOptions
 ): Promise<ExternalToolRegistry>
 
+export function createCustomToolRegistry(
+  custom?: ToolDefinitionEntry[],
+  options?: { maxResultBytes?: number }
+): ExternalToolRegistry
+
+export function combineToolRegistries(
+  ...registries: Array<ExternalToolRegistry | null | undefined>
+): ExternalToolRegistry | null
+
 export function formatMcpToolName(serverName: string, toolName: string, forceHash?: boolean): string
 export function redactSecrets(input: unknown, secrets?: string[]): string
 export function boundJsonResult(value: unknown, maxBytes?: number): string

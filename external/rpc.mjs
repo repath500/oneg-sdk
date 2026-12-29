@@ -10,6 +10,10 @@ export const fail = (code, message, cause) => {
   throw new ExternalHarnessError(code, message, cause && { cause })
 }
 
+/** A relative path that stays inside its folder. */
+export const safePath = path => typeof path === 'string' && path.trim() !== '' && !path.includes('\\') && !path.includes('\0') &&
+  path.split('/').every(part => part && part !== '.' && part !== '..')
+
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 
 // Newline-delimited JSON-RPC over a duplex byte stream. ACP puts jsonrpc: "2.0"

@@ -97,6 +97,62 @@ test("createClient omits Authorization header when token is not provided", async
   assert.equal("Authorization" in calls[0].headers, false);
 });
 
+test("createClient refuses cleartext http for remote hosts when token is set and disables redirects on authenticated calls", async () => {
+  assert.throws(
+    () => createClient({ baseUrl: "http://api.example.com/v1", token: "tok_secret" }),
+    { name: "TypeError", message: /https:/ }
+  );
+  assert.throws(
+    () => createClient({ baseUrl: BASE_URL, allowInsecureHttp: "yes" }),
+    TypeError
+  );
+
+  for (const name of ["authorization", "Cookie", "X-Api-Key", "CF-Access-Client-Secret"]) {
+    assert.throws(() => createClient({ baseUrl: "http://host.example/v1", headers: { [name]: "private" } }), /https:/);
+  }
+  assert.throws(() => createClient({ baseUrl: "https://user:password@host.example/v1" }), /credentials/);
+
+  // Unauthenticated http, loopback http with token, https with token, and explicit opt-in all work.
+  assert.ok(createClient({ baseUrl: "http://api.example.com/v1", fetch: async () => new Response() }));
+  for (const baseUrl of [
+    "http://127.0.0.1:8787/v1",
+    "http://localhost:8787/v1",
+    "http://[::1]:8787/v1",
+    "https://api.example.com/v1",
+  ]) {
+    assert.ok(createClient({ baseUrl, token: "tok_secret", fetch: async () => new Response() }));
+  }
+
+  const seen = [];
+  const sseBody = new ReadableStream({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"kind":"run.finished"}\n\n'));
+      controller.close();
+    },
+  });
+  const recordingFetch = async (url, init = {}) => {
+    seen.push({ url: String(url), redirect: init.redirect, headers: init.headers });
+    if (String(url).includes("/stream")) {
+      return new Response(sseBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return jsonResponse({ id: "run_1", sessionId: "ses_1", phase: "running" });
+  };
+
+  const optedIn = createClient({
+    baseUrl: "http://api.example.com/v1",
+    token: "tok_secret",
+    allowInsecureHttp: true,
+    fetch: recordingFetch,
+  });
+  const handle = await optedIn.runs.get("run_1");
+  for await (const _ of handle.stream()) {
+    // consume stream
+  }
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].redirect, "error");
+  assert.equal(seen[1].redirect, "error");
+});
+
 test("plans.resolve posts nested RunSpec and handles ready and rejected plans", async () => {
   const spec = {
     harness: { id: "blood" },

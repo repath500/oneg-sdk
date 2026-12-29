@@ -1,30 +1,24 @@
 import { randomUUID } from "node:crypto";
 import {
+  existsSync,
   lstatSync,
   mkdirSync,
-  readdirSync,
-  readFileSync,
   realpathSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
 import { exportUnifiedDiff } from "./host/git.mjs";
+import { skippedMatcher } from "./host/local-files.mjs";
 import { scanDisk } from "./host/sandbox-workspace.mjs";
 import { digest, isSnapshotPath } from "./host/workspace.mjs";
-import { oneg } from "./oneg.mjs";
+import { oneg, readDirectoryFiles } from "./oneg.mjs";
+import { autoSandboxes } from "./sandboxes/auto.mjs";
 import { isPlainObject } from "./sandboxes/common.mjs";
 import { createSandboxDriver, parseSandboxShorthand } from "./sandboxes/index.mjs";
 
-const SKIP_DIRS = new Set([".git", "node_modules", ".next", "dist", "build"]);
-const MAX_DIR_FILES = 500;
-const MAX_DIR_TOTAL_BYTES = 4 * 1024 * 1024; // 4 MiB
-const MAX_SINGLE_FILE_BYTES = 1024 * 1024; // 1 MiB
 const DEFAULT_SESSION_TIMEOUT_MS = 600_000;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
-const AUTO_SANDBOX_ORDER = ["boat", "vercel", "e2b", "daytona", "fly", "modal", "docker"];
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * Structured error thrown by createSandboxSession and session methods.
@@ -191,51 +185,6 @@ function normalizeCommand(command, provider) {
   });
 }
 
-function readDirectoryFiles(dirPath) {
-  const root = path.resolve(dirPath);
-  const files = {};
-  let count = 0;
-  let totalBytes = 0;
-
-  function walk(absDir, relPrefix) {
-    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) =>
-      a.name.localeCompare(b.name)
-    );
-    for (const entry of entries) {
-      if (count >= MAX_DIR_FILES) return;
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name)) continue;
-        walk(
-          path.join(absDir, entry.name),
-          relPrefix ? `${relPrefix}/${entry.name}` : entry.name
-        );
-        continue;
-      }
-      if (!entry.isFile()) continue;
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
-      const abs = path.join(absDir, entry.name);
-      const st = statSync(abs);
-      if (st.size > MAX_SINGLE_FILE_BYTES || totalBytes + st.size > MAX_DIR_TOTAL_BYTES) continue;
-      const buf = readFileSync(abs);
-      if (buf.includes(0)) continue;
-      let text;
-      try {
-        text = utf8Decoder.decode(buf);
-      } catch {
-        continue;
-      }
-      if (!text.isWellFormed()) continue;
-      files[rel] = text;
-      count += 1;
-      totalBytes += st.size;
-    }
-  }
-
-  walk(root, "");
-  return files;
-}
-
 function defaultResolveSandbox(sandboxInput, { tier: tierInput, spec: specInput, env = process.env } = {}) {
   if (typeof sandboxInput?.create === "function") return sandboxInput;
 
@@ -264,25 +213,7 @@ function defaultResolveSandbox(sandboxInput, { tier: tierInput, spec: specInput,
   const spec = specInput ?? parsed.spec;
 
   if (!id || id === "auto") {
-    id =
-      AUTO_SANDBOX_ORDER.find((candidate) => {
-        if (candidate === "boat") return Boolean(env?.BOAT_API_KEY?.trim());
-        if (candidate === "vercel") {
-          return Boolean((env?.VERCEL_TOKEN || env?.VERCEL_OIDC_TOKEN)?.trim() && env?.VERCEL_PROJECT_ID?.trim());
-        }
-        if (candidate === "e2b") return Boolean(env?.E2B_API_KEY?.trim());
-        if (candidate === "daytona") return Boolean(env?.DAYTONA_API_KEY?.trim());
-        if (candidate === "fly") return Boolean(env?.FLY_API_TOKEN?.trim() && env?.FLY_APP_NAME?.trim());
-        if (candidate === "modal") {
-          return Boolean(
-            env?.MODAL_TOKEN_ID?.trim() &&
-              env?.MODAL_TOKEN_SECRET?.trim() &&
-              env?.MODAL_BASE_URL?.trim()
-          );
-        }
-        if (candidate === "docker") return true;
-        return false;
-      }) ?? "docker";
+    id = autoSandboxes(env)[0];
   }
 
   const base = { ...parsed, id };
@@ -601,6 +532,7 @@ export async function createSandboxSession(options = {}) {
 
   // Load initial files from optional `dir` and/or `files`.
   const initialFiles = {};
+  const skippedFiles = [];
   if (dir !== undefined) {
     if (typeof dir !== "string" || !dir.trim()) {
       throw new SandboxSessionError("dir must be a non-empty path string", {
@@ -608,7 +540,7 @@ export async function createSandboxSession(options = {}) {
         provider,
       });
     }
-    Object.assign(initialFiles, readDirectoryFiles(dir));
+    Object.assign(initialFiles, readDirectoryFiles(dir, { onSkip: (rel) => skippedFiles.push(rel) }));
   }
   if (rawFiles !== undefined) {
     if (!isPlainObject(rawFiles)) {
@@ -633,6 +565,7 @@ export async function createSandboxSession(options = {}) {
   const setupCommand = setup !== undefined ? normalizeCommand(setup, provider) : null;
 
   const baseFiles = Object.freeze({ ...initialFiles });
+  const wasSkipped = skippedMatcher(skippedFiles);
   const currentFiles = { ...initialFiles };
 
   const vm = await driver.create({
@@ -786,6 +719,8 @@ export async function createSandboxSession(options = {}) {
     get id() {
       return provider;
     },
+    // Every create() gives the same VM, so no check in it counts as a fresh one.
+    shared: true,
     async create(params = {}) {
       assertOpen();
       if (params?.signal?.aborted) {
@@ -866,6 +801,10 @@ export async function createSandboxSession(options = {}) {
 
     get files() {
       return { ...currentFiles };
+    },
+
+    get skippedFiles() {
+      return [...skippedFiles];
     },
 
     get setupResult() {
@@ -954,6 +893,12 @@ export async function createSandboxSession(options = {}) {
       for (const [relPath, content] of Object.entries(currentFiles)) {
         if (!Object.hasOwn(baseFiles, relPath) || baseFiles[relPath] !== content) {
           const absTarget = resolveSafeApplyPath(realRoot, relPath, provider);
+          if (!Object.hasOwn(baseFiles, relPath) && wasSkipped(relPath) && existsSync(absTarget)) {
+            throw new SandboxSessionError(`'${relPath}' exists but was not loaded, so the session did not see what it would replace`, {
+              code: "UNSEEN_FILE",
+              provider,
+            });
+          }
           writes.push({ relPath, absTarget, content });
         }
       }
@@ -1013,13 +958,21 @@ export async function createSandboxSession(options = {}) {
         }
       }
 
+      // Every run of a session shares its one sandbox, so a check there is only as good as
+      // what earlier commands left behind. The receipt says mode 'reuse'.
       const verifyMode =
         restOptions.verifyMode ??
         (restOptions.test || restOptions.verify ? "reuse" : "none");
 
+      // A run cannot hold names such as .gitignore. They stay in the session unchanged.
+      const visible = {};
+      const heldBack = {};
+      for (const [relPath, text] of Object.entries(currentFiles)) {
+        (isSnapshotPath(relPath) ? visible : heldBack)[relPath] = text;
+      }
       const result = await runner(task, {
         ...restOptions,
-        files: { ...currentFiles },
+        files: visible,
         sandbox: borrowedDriver,
         verifyMode,
       });
@@ -1032,7 +985,7 @@ export async function createSandboxSession(options = {}) {
             : null;
 
       if (returnedFiles) {
-        await syncTrackedAndLiveFiles(returnedFiles);
+        await syncTrackedAndLiveFiles({ ...returnedFiles, ...heldBack });
       } else if (typeof result?.patch === "string" && result.patch.length > 0) {
         const patchedFiles = applyUnifiedDiff(currentFiles, result.patch);
         await syncTrackedAndLiveFiles(patchedFiles);

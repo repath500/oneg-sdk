@@ -1,0 +1,512 @@
+/// Google Gemini `generateContent` / `streamGenerateContent?alt=sse` wire codec.
+/// Reference: `cloud-agent/providers/google.mjs`.
+namespace harness.agents.providers
+
+const GEMINI_NO_SIGNATURE: str = "skip_thought_signature_validator"
+
+pub struct GoogleEncodeOpts {
+    pub provider_id: str
+    pub model: str
+    pub stream: bool = true
+}
+
+/// Builds the Gemini endpoint URL for `base_url` and `model`.
+pub fn google_endpoint_url(base_url: str, model: str, stream: bool) -> str fails { harness.agents.ModelError } {
+    if !is_valid_gemini_model(model) {
+        fail .InvalidRequest { message: "invalid Gemini model name" }
+    }
+    let model_path = if model.contains("/") { model.clone() } else { "models/$model" }
+    if stream {
+        "$base_url/$model_path:streamGenerateContent?alt=sse"
+    } else {
+        "$base_url/$model_path:generateContent"
+    }
+}
+
+/// Encodes a `ModelRequest` for Gemini `generateContent`.
+/// Replays `Message.Assistant.opaque` thought signatures ONLY when `opaque.provider == opts.provider_id`.
+pub fn encode_google_request(request: harness.agents.ModelRequest, opts: GoogleEncodeOpts) -> str fails { harness.agents.ModelError } {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_byte(0x7bu8)
+    let first_top = true
+
+    if request.instructions.len() > 0u64 {
+        first_top = false
+        out.push_str("\"systemInstruction\":{\"parts\":[{\"text\":")
+        std.json.push_str(mut out, request.instructions)
+        out.push_str("}]}")
+    }
+
+    if !first_top { out.push_byte(0x2cu8) }
+    out.push_str("\"contents\":[")
+
+    let open_role = ""
+    let first_turn = true
+    let first_part = true
+
+    for msg in request.messages {
+        let target_role = match msg {
+            .Assistant { .. } => "model",
+            .User { .. } => "user",
+            .Tool { .. } => "user",
+        }
+        if open_role != target_role {
+            if open_role.len() > 0u64 {
+                out.push_str("]}")
+            }
+            if !first_turn { out.push_byte(0x2cu8) }
+            first_turn = false
+            out.push_str("{\"role\":")
+            std.json.push_str(mut out, target_role)
+            out.push_str(",\"parts\":[")
+            open_role = target_role
+            first_part = true
+        }
+
+        match msg {
+            .User { text } => {
+                if !first_part { out.push_byte(0x2cu8) }
+                first_part = false
+                out.push_str("{\"text\":")
+                std.json.push_str(mut out, text)
+                out.push_byte(0x7du8)
+            }
+            .Tool { name, content, .. } => {
+                if !first_part { out.push_byte(0x2cu8) }
+                first_part = false
+                out.push_str("{\"functionResponse\":{")
+                json_push_kv_str(mut out, "name", name)
+                out.push_str(",\"response\":")
+                if is_valid_json_object(content) {
+                    out.push_str(content)
+                } else {
+                    out.push_str("{\"result\":")
+                    std.json.push_str(mut out, content)
+                    out.push_byte(0x7du8)
+                }
+                out.push_str("}}")
+            }
+            .Assistant { text, calls, opaque } => {
+                // Extract optional saved thought signature for same provider.
+                let saved_sig = ""
+                if opaque is .Some(op) {
+                    if op.provider == opts.provider_id {
+                        let o_opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+                        if (try std.json.Doc.parse_with(op.data, o_opts)) is .Ok(doc) {
+                            let r = doc.root()
+                            if r.get("thoughtSignature") is .Some(sv) {
+                                if sv.as_str() is .Some(s) { saved_sig = move s }
+                            }
+                        }
+                    }
+                }
+                if text.len() > 0u64 {
+                    if !first_part { out.push_byte(0x2cu8) }
+                    first_part = false
+                    out.push_str("{\"text\":")
+                    std.json.push_str(mut out, text)
+                    out.push_byte(0x7du8)
+                }
+                for i in 0u64..calls.len() {
+                    let c = calls[i]
+                    if !first_part { out.push_byte(0x2cu8) }
+                    first_part = false
+                    out.push_str("{\"functionCall\":{")
+                    json_push_kv_str(mut out, "name", c.name)
+                    out.push_str(",\"args\":")
+                    if is_valid_json_object(c.args) {
+                        out.push_str(c.args)
+                    } else {
+                        out.push_str("{}")
+                    }
+                    out.push_byte(0x7du8)
+                    if i == 0u64 {
+                        let sig = if saved_sig.len() > 0u64 { saved_sig.clone() } else { GEMINI_NO_SIGNATURE }
+                        out.push_byte(0x2cu8)
+                        json_push_kv_str(mut out, "thoughtSignature", sig)
+                    }
+                    out.push_byte(0x7du8)
+                }
+            }
+        }
+    }
+    if open_role.len() > 0u64 {
+        out.push_str("]}")
+    }
+    out.push_byte(0x5du8)
+
+    if request.tools.len() > 0u64 {
+        out.push_str(",\"tools\":[{\"functionDeclarations\":[")
+        for i in 0u64..request.tools.len() {
+            if i > 0u64 { out.push_byte(0x2cu8) }
+            let t = request.tools[i]
+            let sdoc = parse_json_strict(t.schema)?
+            if !sdoc.root().is_object() {
+                fail .InvalidRequest { message: "tool schema must be a JSON object" }
+            }
+            out.push_byte(0x7bu8)
+            json_push_kv_str(mut out, "name", t.name)
+            out.push_byte(0x2cu8)
+            json_push_kv_str(mut out, "description", t.description)
+            if schema_has_properties(t.schema) {
+                out.push_str(",\"parameters\":")
+                strip_gemini_schema_fields(sdoc.root(), mut out)
+            }
+            out.push_byte(0x7du8)
+        }
+        out.push_str("]}],\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}}")
+    }
+
+    if request.max_output_tokens > 0u64 || request.output_schema is .Some(_) {
+        out.push_str(",\"generationConfig\":{")
+        let fg = true
+        if request.max_output_tokens > 0u64 {
+            json_push_kv_u64(mut out, "maxOutputTokens", request.max_output_tokens)
+            fg = false
+        }
+        if request.output_schema is .Some(schema) {
+            let sdoc = parse_json_strict(schema)?
+            if !sdoc.root().is_object() {
+                fail .InvalidRequest { message: "output_schema must be a JSON object" }
+            }
+            if !fg { out.push_byte(0x2cu8) }
+            json_push_kv_str(mut out, "responseMimeType", "application/json")
+            out.push_str(",\"responseSchema\":")
+            strip_gemini_schema_fields(sdoc.root(), mut out)
+        }
+        out.push_byte(0x7du8)
+    }
+
+    out.push_byte(0x7du8)
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => fail .InvalidRequest { message: "failed to encode gemini request" },
+    }
+}
+
+/// Any other reason (safety stops, malformed calls, future values) means the
+/// output is not a finished answer.
+priv fn map_google_finish(reason: str, has_calls: bool, blocked: bool) -> harness.agents.Finish {
+    if blocked { return .Refused }
+    match reason {
+        "STOP" => if has_calls { .Tools } else { .Stop },
+        "MAX_TOKENS" => .Length,
+        _ => .Refused,
+    }
+}
+
+priv fn parse_google_usage(u: std.json.DocNode) -> harness.agents.Usage {
+    let prompt = match u.get("promptTokenCount") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let cached = match u.get("cachedContentTokenCount") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let cand = match u.get("candidatesTokenCount") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    let thoughts = match u.get("thoughtsTokenCount") {
+        .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 },
+        .None => 0u64,
+    }
+    harness.agents.Usage {
+        input: prompt,
+        cached_input: cached,
+        output: cand + thoughts,
+    }
+}
+
+priv fn build_google_opaque(provider_id: str, thought_sig: str) -> Option<harness.agents.Opaque> {
+    if thought_sig.len() == 0u64 { return .None }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(0x7bu8)
+    json_push_kv_str(mut out, "thoughtSignature", thought_sig)
+    out.push_byte(0x7du8)
+    match try out.to_str() {
+        .Ok(data) => .Some(harness.agents.Opaque { provider: provider_id.clone(), data: move data }),
+        .Err(_) => .None,
+    }
+}
+
+/// Decodes a non-streaming Google Gemini JSON response strictly.
+pub fn decode_google_response(body: str, provider_id: str, fallback_model: str) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    let doc = parse_json_strict(body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail .InvalidRequest { message: "gemini response is not an object" }
+    }
+    if root.get("error") is .Some(e) {
+        if !e.is_null() {
+            fail .InvalidRequest { message: "gemini returned an error payload" }
+        }
+    }
+    let model = match root.get("modelVersion") {
+        .Some(v) => match v.as_str() {
+            .Some(s) if s.len() > 0u64 => s,
+            _ => fallback_model.clone(),
+        },
+        .None => fallback_model.clone(),
+    }
+    let usage = match root.get("usageMetadata") {
+        .Some(u) if u.is_object() => parse_google_usage(u),
+        _ => harness.agents.Usage {},
+    }
+    let blocked = match root.get("promptFeedback") {
+        .Some(pf) => match pf.get("blockReason") {
+            .Some(br) => match br.as_str() { .Some(s) => s.len() > 0u64, .None => false },
+            .None => false,
+        },
+        .None => false,
+    }
+
+    let text = ""
+    let calls: Vec<harness.agents.ToolCall> = []
+    let thought_sig = ""
+    let finish_raw = ""
+    let next_call_num: u64 = 1u64
+
+    if root.get("candidates") is .Some(cands) {
+        if cands.is_array() && cands.len() > 0u64 {
+            if cands.at(0u64) is .Some(cand) {
+                if cand.get("finishReason") is .Some(fr) {
+                    if fr.as_str() is .Some(s) { finish_raw = move s }
+                }
+                if cand.get("content") is .Some(content) {
+                    if content.get("parts") is .Some(parts) {
+                        if parts.is_array() {
+                            let pe = parts.elems()
+                            while pe.next(parts) is .Some(part) {
+                                if part.get("thoughtSignature") is .Some(sv) {
+                                    if sv.as_str() is .Some(s) {
+                                        if s.len() > 0u64 && thought_sig.len() == 0u64 {
+                                            thought_sig = move s
+                                        }
+                                    }
+                                }
+                                if part.get("functionCall") is .Some(fc) {
+                                    if calls.len() >= MAX_TOOL_CALLS {
+                                        fail .InvalidRequest { message: "gemini returned too many tool calls" }
+                                    }
+                                    let name = match fc.get("name") {
+                                        .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                                        .None => "",
+                                    }
+                                    let id = match fc.get("id") {
+                                        .Some(v) => match v.as_str() {
+                                            .Some(s) if is_valid_call_id(s) => s,
+                                            _ => {
+                                                let gen = "call_$next_call_num"
+                                                next_call_num += 1u64
+                                                move gen
+                                            }
+                                        },
+                                        .None => {
+                                            let gen = "call_$next_call_num"
+                                            next_call_num += 1u64
+                                            move gen
+                                        }
+                                    }
+                                    let args = match fc.get("args") {
+                                        .Some(v) if v.is_object() => v.encode(),
+                                        .None => "{}",
+                                        _ => fail .InvalidRequest { message: "gemini functionCall.args is not an object" },
+                                    }
+                                    let call = harness.agents.ToolCall { id: move id, name: move name, args: move args }
+                                    validate_tool_call(call)?
+                                    calls.push(move call)
+                                } else {
+                                    let is_thought = match part.get("thought") {
+                                        .Some(t) => match t.as_bool() { .Some(b) => b, .None => false },
+                                        .None => false,
+                                    }
+                                    if !is_thought {
+                                        if part.get("text") is .Some(tv) {
+                                            if tv.as_str() is .Some(s) { text.push(s) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if finish_raw.len() == 0u64 && !blocked {
+        fail .InvalidRequest { message: "gemini response missing finishReason" }
+    }
+    let finish = map_google_finish(finish_raw, calls.len() > 0u64, blocked)
+    harness.agents.ModelReply {
+        text: move text,
+        calls: move calls,
+        finish,
+        usage,
+        opaque: build_google_opaque(provider_id, thought_sig),
+        cost_micros: .None,
+        provider: provider_id.clone(),
+        model: move model,
+    }
+}
+
+/// Streaming accumulator for Google Gemini SSE (`streamGenerateContent?alt=sse`).
+pub struct GoogleStreamAcc {
+    priv provider_id: str
+    priv fallback_model: str
+    priv model: str
+    priv text: str
+    priv calls: Vec<harness.agents.ToolCall>
+    priv thought_sig: str
+    priv finish_raw: str
+    priv blocked: bool
+    priv usage: Option<harness.agents.Usage>
+    priv next_call_num: u64
+    priv sent_delta: bool
+}
+
+pub fn GoogleStreamAcc.new(provider_id: str, fallback_model: str) -> GoogleStreamAcc {
+    GoogleStreamAcc {
+        provider_id: provider_id.clone(),
+        fallback_model: fallback_model.clone(),
+        model: "",
+        text: "",
+        calls: [],
+        thought_sig: "",
+        finish_raw: "",
+        blocked: false,
+        usage: .None,
+        next_call_num: 1u64,
+        sent_delta: false,
+    }
+}
+
+pub fn GoogleStreamAcc.sent_any_delta(acc: GoogleStreamAcc) -> bool { acc.sent_delta }
+
+pub fn GoogleStreamAcc.on_frame(mut acc: GoogleStreamAcc, frame: SseFrame, deltas: std.sync.Channel<str>) fails { harness.agents.ModelError } {
+    if frame.is_done { return }
+    let doc = parse_json_strict(frame.data)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail .InvalidRequest { message: "gemini SSE frame is not an object" }
+    }
+    if root.get("error") is .Some(e) {
+        if !e.is_null() {
+            fail .InvalidRequest { message: "gemini stream emitted error" }
+        }
+    }
+    if root.get("modelVersion") is .Some(mv) {
+        if mv.as_str() is .Some(s) {
+            if s.len() > 0u64 { acc.model = move s }
+        }
+    }
+    if root.get("usageMetadata") is .Some(u) {
+        if u.is_object() { acc.usage = .Some(parse_google_usage(u)) }
+    }
+    if root.get("promptFeedback") is .Some(pf) {
+        if pf.get("blockReason") is .Some(br) {
+            if br.as_str() is .Some(s) {
+                if s.len() > 0u64 { acc.blocked = true }
+            }
+        }
+    }
+    let .Some(cands) = root.get("candidates") else { return }
+    if !cands.is_array() || cands.len() == 0u64 { return }
+    if cands.len() > 1u64 {
+        fail .InvalidRequest { message: "gemini stream returned multiple candidates" }
+    }
+    let .Some(cand) = cands.at(0u64) else { return }
+    if cand.get("finishReason") is .Some(fr) {
+        if fr.as_str() is .Some(s) {
+            if s.len() > 0u64 { acc.finish_raw = move s }
+        }
+    }
+    if cand.get("content") is .Some(content) {
+        if content.get("parts") is .Some(parts) {
+            if parts.is_array() {
+                let pe = parts.elems()
+                while pe.next(parts) is .Some(part) {
+                    if part.get("thoughtSignature") is .Some(sv) {
+                        if sv.as_str() is .Some(s) {
+                            if s.len() > 0u64 && acc.thought_sig.len() == 0u64 {
+                                acc.thought_sig = move s
+                            }
+                        }
+                    }
+                    if part.get("functionCall") is .Some(fc) {
+                        if acc.calls.len() >= MAX_TOOL_CALLS {
+                            fail .InvalidRequest { message: "gemini stream returned too many tool calls" }
+                        }
+                        let name = match fc.get("name") {
+                            .Some(v) => match v.as_str() { .Some(s) => s, .None => "" },
+                            .None => "",
+                        }
+                        let id = match fc.get("id") {
+                            .Some(v) => match v.as_str() {
+                                .Some(s) if is_valid_call_id(s) => s,
+                                _ => {
+                                    let gen = "call_${acc.next_call_num}"
+                                    acc.next_call_num += 1u64
+                                    move gen
+                                }
+                            },
+                            .None => {
+                                let gen = "call_${acc.next_call_num}"
+                                acc.next_call_num += 1u64
+                                move gen
+                            }
+                        }
+                        let args = match fc.get("args") {
+                            .Some(v) if v.is_object() => v.encode(),
+                            .None => "{}",
+                            _ => fail .InvalidRequest { message: "gemini functionCall.args is not an object" },
+                        }
+                        let call = harness.agents.ToolCall { id: move id, name: move name, args: move args }
+                        validate_tool_call(call)?
+                        acc.calls.push(move call)
+                    } else {
+                        let is_thought = match part.get("thought") {
+                            .Some(t) => match t.as_bool() { .Some(b) => b, .None => false },
+                            .None => false,
+                        }
+                        if !is_thought {
+                            if part.get("text") is .Some(tv) {
+                                if tv.as_str() is .Some(s) {
+                                    if s.len() > 0u64 {
+                                        acc.text.push(s)
+                                        acc.sent_delta = true
+                                        let _ = deltas.try_send(move s)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn GoogleStreamAcc.finish(move acc: GoogleStreamAcc) -> harness.agents.ModelReply fails { harness.agents.ModelError } {
+    if acc.finish_raw.len() == 0u64 && !acc.blocked {
+        fail .Ambiguous { message: "gemini stream terminated before finishReason" }
+    }
+    let finish = map_google_finish(acc.finish_raw, acc.calls.len() > 0u64, acc.blocked)
+    let usage = match acc.usage {
+        .Some(u) => u,
+        .None => harness.agents.Usage {},
+    }
+    let model = if acc.model.len() > 0u64 { move acc.model } else { move acc.fallback_model }
+    harness.agents.ModelReply {
+        text: move acc.text,
+        calls: move acc.calls,
+        finish,
+        usage,
+        opaque: build_google_opaque(acc.provider_id, acc.thought_sig),
+        cost_micros: .None,
+        provider: move acc.provider_id,
+        model: move model,
+    }
+}

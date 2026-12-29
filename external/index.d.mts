@@ -1,17 +1,27 @@
 import type { FetchLike } from '../client/index.mjs'
 
 import type { PresetId } from '../providers/index.mjs'
+import type { createSandboxDriver } from '../index.mjs'
 
 type RpcId = 'opencode' | 'codex'
-export type ExternalHarnessId = RpcId | 'claude-code' | 'critique-code' | 'aider' | 'goose' | 'amp' | 'custom'
+export type ExternalHarnessId = RpcId | 'claude-code' | 'critique-code' | 'aider' | 'goose' | 'amp' | 'hermes' | 'openclaw' | 'pi' | 'custom'
 export interface CliInvocation {
   command: string
   args: string[]
   env?: Record<string, string>
   stdin?: string
+  /** Files to write first, as paths relative to the guest HOME. For CLIs that take settings only from a file. */
+  files?: Record<string, string>
+  /** Commit the workspace to a Git repository kept in HOME. Its `.git` pointer is gone before the snapshot. */
+  repository?: boolean
 }
 export interface CliContext {
+  /** `task`, `rules` and a closing line, ready to send. */
   prompt: string
+  /** The caller's task on its own. */
+  task: string
+  /** The workspace rules on their own. */
+  rules: string
   cwd: string
   model: string
   writable: string[]
@@ -21,12 +31,21 @@ export interface CliContext {
   baseUrl: string
   /** A short-lived guest credential, never the upstream API key. */
   token: string
+  maxCalls: number
+  /** Guest HOME, when the session supplies it. */
+  home?: string
+  contextTokens?: number
+  maxOutputTokens?: number
 }
 export interface CliAdapter<Id extends string = string> {
   readonly id: Id
   buildInvocation(context: CliContext): CliInvocation
-  /** Throw or return false to reject a zero exit. */
+  /** Throw or return false to reject the run. */
   parseOutput(stdout: string): Awaitable<boolean | void>
+  /** Text for the error of a failed run. stdout is untrusted, so return your own words and never quote it. */
+  explainFailure?(stdout: string): string | undefined
+  /** Exit codes that let `parseOutput` decide. Default `[0]`. */
+  exitCodes?: readonly number[]
 }
 export declare function createCustomHarness<Id extends string>(definition: CliAdapter<Id>): Readonly<CliAdapter<Id>>
 export declare const claudeCode: CliAdapter<'claude-code'>
@@ -34,6 +53,9 @@ export declare const critiqueCode: CliAdapter<'critique-code'>
 export declare const aider: CliAdapter<'aider'>
 export declare const goose: CliAdapter<'goose'>
 export declare const amp: CliAdapter<'amp'>
+export declare const hermes: CliAdapter<'hermes'>
+export declare const openclaw: CliAdapter<'openclaw'>
+export declare const pi: CliAdapter<'pi'>
 type Selection = Exclude<ExternalHarnessId, 'custom'> | CliAdapter
 export type ShellAccess = 'enabled' | 'disabled'
 type Files = Record<string, string>
@@ -46,6 +68,8 @@ export interface ExternalRunInput {
   task: string
   model: string
   provider: string | { id: string, upstream?: string }
+  /** The pinned OpenRouter upstream, when `provider` is only an ID. */
+  upstream?: string
   files: Files
   /** Existing paths in `files`. Every other input file is read-only. */
   writable: string[]
@@ -82,7 +106,7 @@ export interface SessionPolicy {
   credentials: 'run-scoped'
   /** Must equal the harness option. */
   shell: ShellAccess
-  /** Must be true when the harness option is. */
+  /** Must match the harness option. Omitted means false. */
   allowCreateDelete?: boolean
 }
 
@@ -111,7 +135,7 @@ export interface ExternalSession {
     /** Write to agent stdin, resolving once accepted. */
     write?(data: string): Promise<void>
     /** Required for one-shot CLIs. */
-    relay?: { baseUrl: string, token: string }
+    relay?: { baseUrl: string, token: string, home?: string, contextTokens?: number, maxOutputTokens?: number }
     /** End stdout and resolve with the guest process exit code. */
     launch?(invocation: CliInvocation): Promise<number | null>
     /** Kill the whole guest process tree. Resolve only once it is dead. Idempotent. */
@@ -134,6 +158,8 @@ export type Connect = (request: ConnectRequest) => Awaitable<ExternalSession>
 export interface ExternalHarnessOptions {
   id: Selection
   connect: Connect
+  /** Keep late sandbox cleanup alive after the request returns. */
+  waitUntil?: (cleanup: Promise<unknown>) => void
   /** Provider name in the guest configuration. Default `relay`. */
   modelProvider?: string
   /** Covers connect through the end of the turn. Cleanup has its own limits. */
@@ -225,8 +251,14 @@ interface SandboxClass {
   create: (...args: any[]) => Promise<any>
 }
 
+type BridgedOptions<Id> = Id extends unknown
+  ? Omit<Extract<Parameters<typeof createSandboxDriver>[0], { id: Id }>, 'tier' | 'spec' | 'strictSpec'>
+  : never
+
 export type ConnectorSandbox = GuestOptions & (
-  | { id: 'vercel', credentials: { token: string, teamId: string, projectId: string }, Sandbox?: SandboxClass, image?: string, region?: string }
+  /** These have no network from the start, so the CLI comes preinstalled in the image or snapshot. */
+  | (BridgedOptions<'boat' | 'daytona' | 'docker' | 'fly' | 'modal'> & { binary: string, enforceNetworkPolicy?: true, ci?: false })
+  | { id: 'vercel', credentials: { token: string, teamId: string, projectId: string }, Sandbox?: SandboxClass, snapshotId?: string, image?: string, region?: string }
   | { id: 'e2b', credentials: { apiKey: string, domain?: string }, Sandbox?: SandboxClass, template?: string }
   | {
     create(input: {
@@ -248,7 +280,7 @@ export declare function createSandboxConnector(options: {
   upstream?: string
   shell?: ShellAccess
   allowCreateDelete?: boolean
-  /** Vercel: `{ vcpus }`. E2B: `{ cpuCount, memoryMB }`. */
+  /** Vercel: `{ vcpus }`. E2B: `{ cpuCount, memoryMB }`. Others take their size in `sandbox`. */
   resources?: { vcpus?: number, cpuCount?: number, memoryMB?: number }
   /** Cap for each model call. Default 8192. */
   maxOutputTokens?: number

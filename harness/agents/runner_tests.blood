@@ -1,0 +1,210 @@
+namespace harness.agents
+
+fn bot(name: str) -> Agent { Agent { name: name.clone(), instructions: "Answer.", model: "fake" } }
+fn answer(text: str) -> ModelReply {
+    ModelReply { provider: "script", model: "fake", text: text.clone(), cost_micros: .Some(3), usage: Usage { input: 5, cached_input: 2, output: 1 } }
+}
+fn tools(move calls: Vec<ToolCall>) -> ModelReply { ModelReply { calls: move calls, finish: .Tools, ..answer("") } }
+fn call(id: str, name: str, args: str) -> ToolCall { ToolCall { id: id.clone(), name: name.clone(), args: args.clone() } }
+
+test "quickstart" {
+    let agent = Agent { name: "writer", model: "demo", instructions: "Be brief." }
+    let runner = Runner { agents: [move agent] }
+    let reply = ModelReply { provider: "local", model: "demo", text: "Hello" }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None,
+              std.tasks.Tasks.Deterministic, Model.Script([move reply]) } {
+        let out = runner.run("hello", "Greet me")
+        assert out.reason == .Final
+        assert out.text == "Hello"
+        assert runner.run("hello", "ignored").text == "Hello"
+    }
+}
+
+test "money tokens and turn admission" {
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None,
+              std.tasks.Tasks.Deterministic, Model.Script([answer("yes")]) } {
+        let r = Runner { agents: [bot("a")] }
+        r.limits.usd_micros = .Some(2)
+        assert r.run("money", "Hi").reason == .Money
+        r.limits.usd_micros = .Some(3)
+        assert r.run("ok", "Hi").info.cost_micros == 3
+        r.limits.max_tokens = 20
+        assert r.run("tokens", "Hi").reason == .Tokens
+        r.limits.turns = 0
+        assert r.run("turns", "Hi").reason == .Turns
+    }
+}
+
+test "handoffs and delegated answers share the parent budget and permissions" {
+    let a = Agent { handoffs: ["b"], children: ["b"], ..bot("a") }
+    let b = Agent { handoffs: ["a"], ..bot("b") }
+    let r = Runner { agents: [move a, move b] }
+    let target = "{\"agent\":\"b\",\"input\":\"help\"}"
+    let transfer = tools([call("x", "handoff", target)])
+    let back = tools([call("y", "handoff", "{\"agent\":\"a\",\"input\":\"help\"}")])
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None, std.tasks.Tasks.Deterministic } {
+        provide { Model.Script([tools([call("x", "delegate", target)]), answer("child"), answer("parent")]) } {
+            let out = r.run("child", "Hi")
+            assert out.text == "parent"
+            assert out.info.cost_micros == 9
+            r.limits.usd_micros = .Some(5)
+            assert r.run("capped", "Hi").reason == .Money
+            r.limits.usd_micros = .None
+        }
+        provide { Model.Script([transfer.clone(), move back]) } {
+            r.limits.turns = 2
+            assert r.run("loop", "Hi").reason == .Turns
+            r.agents[1].tools.push(.Write)
+            assert r.run("bad", "Hi").reason == .Forbidden
+        }
+    }
+}
+
+test "guards and structural output schema" {
+    let r = Runner { agents: [Agent { input_guards: [.Deny { phrase: "deny" }], output_guards: [.MaxBytes { bytes: 4 }], ..bot("a") }] }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None, std.tasks.Tasks.Deterministic, Model.Script([answer("hello")]) } {
+        assert r.run("in", "deny").reason == .InputGuard
+        assert r.run("out", "ok").reason == .OutputGuard
+        r.agents[0].output_guards.clear()
+        r.agents[0].output_schema = .Some("{\"type\":\"object\"}")
+        assert r.run("schema", "ok").reason == .Schema
+    }
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json, std.JsonSchema)
+struct Greeting { name: str }
+layer Welcome: Toolbox {
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        if name != "greet" { fail .Denied }
+        let input = arguments<Greeting>(args)?
+        "Hello ${input.name}"
+    }
+}
+
+test "typed toolbox decodes only declared calls and stores results in order" {
+    let r = Runner { agents: [Agent { tools: [custom<Greeting>("greet", "Greet", true)], ..bot("a") }] }
+    let reply = tools([call("a", "greet", "{\"name\":\"Sam\"}"), call("b", "greet", "{\"name\":\"Jo\"}")])
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Welcome,
+              std.tasks.Tasks.Deterministic, Model.Script([move reply, answer("ok")]) } {
+        let out = r.run("hi", "Hi")
+        assert out.reason == .Final
+        let found = false
+        for e in Control.events("hi", 0)? {
+            if e.kind == .ToolResult {
+                found = true
+                assert e.data == "[\"Hello Sam\",\"Hello Jo\"]"
+            }
+        }
+        assert found
+        r.agents[0].tools.push(custom<Greeting>("read", "Greet", true))
+        assert r.run("bad", "Hi").reason == .InvalidConfiguration
+    }
+}
+
+layer FailedTool: Toolbox {
+    fn call(name: str, args: str) -> str fails { ToolError } {
+        fail .Failed { message: "Invalid \"name\"\nTry a shorter value" }
+    }
+}
+
+test "bad arguments, missing tools and handler errors are correctable receipts" {
+    let r = Runner { agents: [Agent { tools: [custom<Greeting>("greet", "Greet", false)], ..bot("a") }] }
+    let script: Vec<ModelReply> = [
+        tools([call("a", "greet", "{\"name\":3}")]),
+        tools([call("b", "write_file", "{}")]),
+        tools([call("c", "greet", "{\"name\":\"Jo\"}")]),
+        answer("fixed")
+    ]
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, FailedTool,
+              std.tasks.Tasks.Deterministic, Model.Script(move script) } {
+        let out = r.run("mistakes", "Hi")
+        assert out.text == "fixed"
+        let intents: u64 = 0
+        let errors: Vec<str> = []
+        for e in Control.events("mistakes", 0)? {
+            if e.kind == .ToolIntent { intents += 1 }
+            if e.kind == .ToolResult {
+                let texts = std.json.decode<Vec<str>>(e.data)?
+                let doc = std.json.Doc.parse(texts[0])?
+                assert doc.root().get("error") is .Some(_)
+                errors.push(texts[0].clone())
+            }
+        }
+        assert intents == 1
+        assert std.text.contains(errors[0], "name")
+        assert std.text.contains(errors[1], "Unavailable")
+        assert std.text.contains(errors[2], "shorter")
+    }
+}
+
+test "crash at every prefix resumes committed work or reports an uncertain intent" {
+    let r = Runner { agents: [Agent { tools: [custom<Greeting>("greet", "Greet", false)], ..bot("a") }] }
+    let reply = tools([call("a", "greet", "{\"name\":\"Sam\"}")])
+    reply.opaque = .Some(Opaque { provider: "script", data: "signed\n\"state\"" })
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Test, Sandbox.Disabled, Welcome,
+              std.tasks.Tasks.Deterministic, Model.Script([move reply, answer("ok")]) } {
+        assert r.run("original", "Hi").reason == .Final
+        let events = Control.events("original", 0)?
+        std.sys.Clock.Test.advance(std.time.millis(31000))
+        for end in 1..events.len() {
+            let id = "prefix$end"
+            for j in 0..end {
+                let e = events[j].clone()
+                if e.info is .Some(info) { e.info = .Some(RunInfo { id: id.clone(), ..info.clone() }) }
+                Journal.append(id, j, e)?
+            }
+            let out = r.run(id, "Hi")
+            if events[end-1].kind is .ModelIntent | .ToolIntent {
+                assert out.reason == .Ambiguous
+                assert out.info.cost_micros >= 3
+                let remaining = Control.events(id, end)?
+                for e in remaining { assert !(e.kind is .ToolIntent | .ModelIntent) }
+            } else {
+                assert out.text == "ok"
+                assert out.info.turns == 2
+            }
+        }
+    }
+}
+
+layer Routed: Model {
+    fn quote(request: ModelRequest) -> Option<u64> { .Some(8) }
+    fn complete(request: ModelRequest, deltas: std.sync.Channel<str>) -> ModelReply fails { ModelError } {
+        if request.turn == 0 {
+            let first = tools([call("a", "list", "{}")])
+            first.opaque = .Some(Opaque { provider: "script", data: "signed\n\\bytes" })
+            return move first
+        }
+        if request.messages.len() != 3 { fail .InvalidRequest { message: "missing result" } }
+        if request.messages[1] is .Assistant { opaque, .. } && opaque is .Some(state) {
+            if state.provider == "script" && state.data == "signed\n\\bytes" { return answer("ok") }
+        }
+        fail .InvalidRequest { message: "opaque state changed" }
+    }
+}
+
+test "opaque turn state survives a restart and actual cost releases unused reservation" {
+    let r = Runner { agents: [Agent { tools: [.List], ..bot("a") }], limits: Limits { usd_micros: .Some(11) } }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Test, Sandbox.Disabled, Toolbox.None, std.tasks.Tasks.Deterministic, Routed } {
+        let out = r.run("signed", "hello")
+        assert out.text == "ok" && out.info.cost_micros == 6
+        let events = Control.events("signed", 0)?
+        for e in events {
+            Journal.append("replay", e.cursor - 1, e)?
+            if e.kind == .ToolResult { break }
+        }
+        std.sys.Clock.Test.advance(std.time.millis(31000))
+        assert r.run("replay", "hello").text == "ok"
+    }
+}
+
+test "an unpriced model is refused before intent on a dollar limit" {
+    let r = Runner { agents: [bot("a")], limits: Limits { usd_micros: .Some(12) } }
+    provide { Journal.Memory, Control.Live, std.sys.Clock.Fixed, Sandbox.Disabled, Toolbox.None,
+              std.tasks.Tasks.Deterministic, Model.Script([ModelReply { provider: "local", model: "test" }]) } {
+        let out = r.run("unpriced", "hello")
+        assert out.reason == .Unpriced && out.info.turns == 0
+        for e in Control.events("unpriced", 0)? { assert e.kind != .ModelIntent }
+    }
+}

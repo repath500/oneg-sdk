@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { withTaskFiles } from '../providers/repo-map.mjs'
 import { validateSchema } from '../providers/json-schema.mjs'
 import { RESULT_TOOL, parseAndValidateArgsObject, validateToolArguments } from '../providers/schema.mjs'
 import { truncateUtf8Tail } from '../sandboxes/common.mjs'
@@ -62,7 +63,7 @@ export function finish(run, outcome, reason, verification = { status: 'skipped' 
   snapCache.delete(run.id)
   run.phase = 'finished'
   const last = run.facts.at(-1)
-  const { patch, open, exported, before, ...workspace } = run.workspace ?? {}
+  const { patch, open, exported, before, extra, ...workspace } = run.workspace ?? {}
   run.result = {
     runId: run.id, outcome, reason, verification, generation: run.generation,
     patch: run.workspace ? patch ?? '' : exportChanges(run.base, run.files), usage: run.usage,
@@ -73,7 +74,7 @@ export function finish(run, outcome, reason, verification = { status: 'skipped' 
     ...(run.continuedFrom && { continuedFrom: run.continuedFrom }),
     ...(run.forkedFrom && { forkedFrom: run.forkedFrom })
   }
-  if (run.workspace) delete run.workspace.patch
+  if (run.workspace) { delete run.workspace.patch; delete run.workspace.extra }
   emit(run, 'run.finished', { outcome })
 }
 
@@ -118,7 +119,7 @@ function isSafeNewPath(path) {
 }
 
 // Tools that change nothing outside the run. approveTool is not asked about them.
-const HARMLESS = new Set(['read', 'read_many', 'list', 'search', 'glob', 'run_recipe', RESULT_TOOL])
+const HARMLESS = new Set(['read', 'read_many', 'list', 'search', 'glob', 'run_recipe', 'skill', RESULT_TOOL])
 
 /** Tools that the sandbox runs itself when it holds the workspace. */
 const WORKSPACE_TOOLS = new Set([
@@ -130,7 +131,9 @@ const WORKSPACE_TOOLS = new Set([
 const needsExport = run => !!run.workspace?.open && !run.workspace.exported
 
 const checked = route => route.verifyMode !== 'none'
-const requestCheck = (run, route) => request(run, route.workspace ? 'workspace_check' : 'verification')
+// A 'reuse' check of a sandbox workspace runs where the agent worked. Any other check
+// gets a sandbox of its own.
+const requestCheck = (run, route) => request(run, route.workspace && route.verifyMode === 'reuse' ? 'workspace_check' : 'verification')
 
 function conclude(run, route) {
   if (needsExport(run)) return request(run, 'workspace_export')
@@ -145,6 +148,32 @@ function concludeExhausted(run, route, reason) {
     return requestCheck(run, route)
   }
   return finish(run, 'budget_exhausted', reason)
+}
+
+// An accepted edit resets Blood's identical-call window. Catch the narrower
+// cross-generation loop at a model boundary, after all queued tools settle.
+// A failed check appends a correction, naturally starting a new window.
+function cycling(run, route) {
+  if (!run.directRepair || route.resultSchema || route.toolRegistry || route.workspace ||
+      run.facts.at(-1)?.name !== 'exec' || run.facts.length < 16) return false
+  let path, exitCode
+  const digests = new Set()
+  for (let i = run.facts.length - 1; i >= run.facts.length - 16; i -= 4) {
+    const test = run.facts[i]
+    const edit = run.facts[i - 2]
+    if (test.kind !== 'result' || test.name !== 'exec' || edit.kind !== 'result' ||
+        !['apply_patch', 'write_file'].includes(edit.name)) return false
+    const receipt = JSON.parse(edit.args)
+    const result = JSON.parse(test.args)
+    if (!receipt.digest || !Number.isInteger(result.exitCode)) return false
+    path ??= receipt.path
+    exitCode ??= result.exitCode
+    if (path !== receipt.path || exitCode !== result.exitCode) return false
+    digests.add(receipt.digest)
+  }
+  // With broader edit permissions require an actual return to a previous
+  // file version. Four distinct versions may be incremental work.
+  return digests.size < 4 || (!route.allowCreate && route.spec.policy.allowedPaths.length === 1)
 }
 
 const MAX_RESULT_RETRIES = 2
@@ -186,6 +215,13 @@ export function prepare(run, route) {
   if (Date.now() >= run.deadline) return finish(run, 'expired', 'wall_limit')
   if (run.phase === 'accepted') {
     run.phase = 'running'
+    // Keep the original prompt policy on journals already in flight. A fork
+    // or continuation can start with edits that aren't in the base map.
+    if (!run.forkedFrom && !run.continuedFrom && !route.external) {
+      run.directRepair = checked(route) && !!route.spec.verification.finalOnly && route.maxRepairRounds > 0
+      run.seedFiles = !!route.repoMapText && !!route.spec.harness.optionalPatchDigest &&
+        !route.workspace && !route.hooks?.beforeTool
+    }
     emit(run, 'attempt.started', { row: route.row })
   }
   if (route.external && run.externalDone) {
@@ -208,6 +244,7 @@ export function prepare(run, route) {
 
   const action = route.external ? { kind: 'model' } : replayStep(route.spec.limits.modelCalls, run.facts, route.externalToolNames)
   if (action.kind === 'model') {
+    if (cycling(run, route)) return requestCheck(run, route)
     if (run.usage.modelCalls >= route.spec.limits.modelCalls || !reserve(run, route)) {
       return concludeExhausted(run, route, 'insufficient_budget')
     }
@@ -402,8 +439,10 @@ async function syncGuest(dev, run, route, { exact = false } = {}) {
   if (!delta) dev.touched = false
 }
 
-// Run verification either in a fresh VM (default) or inside the already-warm
-// dev VM when verifyMode === 'reuse' to avoid a second cold boot.
+// Run verification in a fresh VM (default), which holds only the source and the files
+// that the run returns. With verifyMode 'reuse' it runs in the warm dev VM, which saves
+// a boot. The agent's commands ran there and may have replaced the test runner, so the
+// receipt names the mode.
 async function verify(run, route, signal, recordLease, devSandbox) {
   let guest
   let cleanup = 'unknown'
@@ -432,9 +471,10 @@ async function verify(run, route, signal, recordLease, devSandbox) {
       guest = await route.create({ runId: run.id, timeoutMs: remaining(), signal, onAllocated })
       onAllocated(guest.id)
       signal.throwIfAborted()
-      await guest.writeFiles({ ...run.files })
+      if (route.workspace) await route.workspace.openResult(guest, { ...run.workspace, files: run.files }, { signal })
+      else await guest.writeFiles({ ...run.files })
     }
-    if (route.verifyReadback !== false) {
+    if (route.verifyReadback !== false && !route.workspace) {
       await Promise.all(Object.entries(run.files).map(async ([path, text]) => {
         signal.throwIfAborted()
         if (await guest.readFile(path) !== text) throw new Error('Guest source mismatch')
@@ -444,8 +484,8 @@ async function verify(run, route, signal, recordLease, devSandbox) {
     const { exitCode } = await guest.run({ ...structuredClone(route.command), timeoutMs: remaining(), signal })
     if (!Number.isInteger(exitCode)) throw new Error('Missing exit code')
     verification = {
-      status: exitCode === 0 ? 'passed' : 'failed', suite: 'verify',
-      exitCode, tree: digest(JSON.stringify(run.files))
+      status: exitCode === 0 ? 'passed' : 'failed', suite: 'verify', mode: reuseWarm || route.sharedSandbox ? 'reuse' : 'fresh',
+      exitCode, tree: digest(route.workspace ? run.workspace?.patch ?? '' : JSON.stringify(run.files))
     }
   } catch (error) {
     if (!guest && allocated && error?.details?.cleanupFailed === false) cleanup = 'confirmed'
@@ -498,7 +538,7 @@ async function useWorkspace(run, route, signal, recordLease, devSandbox) {
       if (!Number.isInteger(exitCode)) throw new Error('Missing exit code')
       return {
         verification: {
-          status: exitCode === 0 ? 'passed' : 'failed', suite: 'verify', exitCode, tree: digest(run.workspace?.patch ?? '')
+          status: exitCode === 0 ? 'passed' : 'failed', suite: 'verify', mode: 'reuse', exitCode, tree: digest(run.workspace?.patch ?? '')
         }
       }
     }
@@ -684,12 +724,16 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     }
     const [result, devCleanup] = await Promise.all([
       verify(run, route, signal, recordLease, devSandbox),
-      run.pending.kind === 'verification' && devSandbox ? devSandbox.close() : Promise.resolve('not_started')
+      // A sandbox workspace stays open, because a failed check sends the agent back to it.
+      run.pending.kind === 'verification' && devSandbox && !route.workspace ? devSandbox.close() : Promise.resolve('not_started')
     ])
     if (devCleanup === 'unconfirmed') result.cleanup = 'unconfirmed'
     return result
   }
   const { model, task, harness: h } = route.spec
+  const repoMap = run.seedFiles && !hooks?.beforeTool
+    ? withTaskFiles(route.repoMapText, run.base, task.text, spec.policy.allowedPaths)
+    : route.repoMapText
   const remainingCalls = Math.max(1, spec.limits.modelCalls - run.usage.modelCalls + 1)
   const about = { runId: run.id, call: run.usage.modelCalls, model: model.id }
   await observe(hooks, 'beforeModel', { ...about, task: task.text, remainingCalls }, signal)
@@ -709,7 +753,8 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     ...(h.concisePrompt && { concisePrompt: true }),
     ...(h.promptCache && { promptCache: true }),
     ...(route.readOnly && { readOnly: true }),
-    ...(route.repoMapText && { repoMap: route.repoMapText }),
+    ...(repoMap && { repoMap }),
+    ...(run.directRepair && { directRepair: true }),
     ...(route.resultSchema && { resultSchema: route.resultSchema.parameters }),
     ...(run.turnContext && Object.keys(run.turnContext).length ? { turnContext: run.turnContext } : {}),
     ...(route.exec ? { execAllow: route.exec.allow } : {}),
@@ -906,6 +951,15 @@ export function settle(run, response, route) {
     run.phase = 'running'
     // Remove the trailing `done` fact and append a bounded verification-failure
     // feedback turn so the agent can repair and retry cleanly.
+    if (cycling(run, route)) {
+      // No model turn ended here. Charging a synthetic model_error would
+      // consume one of the remaining repair calls in the reducer.
+      run.facts.push({
+        kind: 'steer', callId: '', name: '',
+        args: `The final check failed (exit ${response.verification.exitCode}) after repeated edit/test cycles. Try a different repair, then finish.`
+      })
+      return
+    }
     if (run.facts.at(-1)?.kind === 'done') run.facts.pop()
     delete run.data
     run.facts.push({

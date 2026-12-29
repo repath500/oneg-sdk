@@ -55,7 +55,7 @@ const TRANSLATORS = Object.freeze({ anthropic, google, "openai-responses": respo
 const FLAGS = Object.freeze([
   "parallelReads", "finalOnly", "preserveReasoning", "writeFile", "deleteFile", "glob",
   "lineReads", "optionalPatchDigest", "multiTool", "recoverableErrors",
-  "moveFile", "enhancedTools", "concisePrompt", "promptCache", "compactLarge", "readOnly",
+  "moveFile", "enhancedTools", "directRepair", "concisePrompt", "promptCache", "compactLarge", "readOnly",
 ]);
 /** OpenRouter models that cache a prefix only where the request marks one. */
 const MARKED_CACHE_MODELS = /^(?:anthropic|google)\//;

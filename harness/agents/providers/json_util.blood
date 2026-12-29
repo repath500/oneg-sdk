@@ -1,0 +1,191 @@
+/// Shared JSON encoding and strict validation helpers for provider wire codecs.
+namespace harness.agents.providers
+
+pub const MAX_JSON_DEPTH: u64 = 32u64
+pub const MAX_TOOL_CALLS: u64 = 64u64
+pub const MAX_CALL_ID_LEN: u64 = 256u64
+pub const MAX_TOOL_NAME_LEN: u64 = 128u64
+
+pub fn json_push_key(mut out: std.bytes.Bytes, key: str) {
+    std.json.push_str(mut out, key)
+    out.push_byte(0x3au8)
+}
+
+pub fn json_push_kv_str(mut out: std.bytes.Bytes, key: str, val: str) {
+    json_push_key(mut out, key)
+    std.json.push_str(mut out, val)
+}
+
+pub fn json_push_kv_u64(mut out: std.bytes.Bytes, key: str, val: u64) {
+    json_push_key(mut out, key)
+    out.push_u64(val)
+}
+
+pub fn json_push_kv_bool(mut out: std.bytes.Bytes, key: str, val: bool) {
+    json_push_key(mut out, key)
+    if val { out.push_str("true") } else { out.push_str("false") }
+}
+
+/// Validates that `text` is a single complete JSON object within `MAX_JSON_DEPTH`.
+/// Used to guarantee incomplete or truncated tool-call arguments are never returned.
+pub fn is_valid_json_object(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(text, opts) else { return false }
+    doc.root().is_object()
+}
+
+/// Validates that `text` is any complete valid JSON value within `MAX_JSON_DEPTH`.
+pub fn is_valid_json(text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+    let .Ok(_) = try std.json.Doc.parse_with(text, opts) else { return false }
+    true
+}
+
+/// Validates a tool call ID: 1..256 visible ASCII bytes.
+pub fn is_valid_call_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > MAX_CALL_ID_LEN { return false }
+    for i in 0u64..id.len() {
+        let b = id.byte(i)
+        if b < 0x21u8 || b > 0x7eu8 { return false }
+    }
+    true
+}
+
+/// Validates a tool name: 1..128 ASCII letters, digits, `_`, `-`, `.`.
+pub fn is_valid_tool_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > MAX_TOOL_NAME_LEN { return false }
+    for i in 0u64..name.len() {
+        let b = name.byte(i)
+        let ok = std.text.is_ascii_alnum(b) || b == 0x5fu8 || b == 0x2du8 || b == 0x2eu8
+        if !ok { return false }
+    }
+    true
+}
+
+/// Parses a JSON string with strict depth and surrogate rejection.
+pub fn parse_json_strict(text: str) -> std.json.Doc fails { harness.agents.ModelError } {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+    match try std.json.Doc.parse_with(text, opts) {
+        .Ok(doc) => move doc,
+        .Err(_) => fail .InvalidRequest { message: "provider returned malformed JSON" },
+    }
+}
+
+/// Strict validation of a completed `ToolCall` before returning it to the runner.
+pub fn validate_tool_call(call: harness.agents.ToolCall) fails { harness.agents.ModelError } {
+    if !is_valid_call_id(call.id) {
+        fail .InvalidRequest { message: "provider returned invalid tool call id" }
+    }
+    if !is_valid_tool_name(call.name) {
+        fail .InvalidRequest { message: "provider returned invalid tool call name" }
+    }
+    if !is_valid_json_object(call.args) {
+        fail .InvalidRequest { message: "provider returned incomplete or invalid tool call JSON arguments" }
+    }
+}
+
+/// One entry of a provider turn kept in its original order.
+pub enum NativeItem { Raw { json: str }, Call { id: str } }
+
+/// Records a provider turn in order for replay. Providers that sign or encrypt
+/// reasoning check its position, so it cannot simply be moved to the front.
+/// Tool calls are stored by id; `ToolCall` stays the one copy of their arguments.
+pub struct NativeTurn {
+    priv buf: std.bytes.Bytes
+    priv has_reasoning: bool
+}
+
+pub fn NativeTurn.new() -> NativeTurn {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte(0x5bu8)
+    NativeTurn { buf: move buf, has_reasoning: false }
+}
+
+priv fn NativeTurn.separate(mut t: NativeTurn) {
+    if t.buf.len() > 1u64 { t.buf.push_byte(0x2cu8) }
+}
+
+pub fn NativeTurn.push_raw(mut t: NativeTurn, json: str, is_reasoning: bool) {
+    t.separate()
+    t.buf.push_str(json)
+    if is_reasoning { t.has_reasoning = true }
+}
+
+pub fn NativeTurn.push_call(mut t: NativeTurn, id: str) {
+    t.separate()
+    t.buf.push_byte(0x7bu8)
+    json_push_kv_str(mut t.buf, "callId", id)
+    t.buf.push_byte(0x7du8)
+}
+
+/// `None` when the turn has no reasoning, since text and calls replay without it.
+pub fn NativeTurn.into_opaque(move t: NativeTurn, provider_id: str) -> Option<harness.agents.Opaque> {
+    if !t.has_reasoning { return .None }
+    t.buf.push_byte(0x5du8)
+    match try t.buf.to_str() {
+        .Ok(data) => .Some(harness.agents.Opaque { provider: provider_id.clone(), data }),
+        .Err(_) => .None,
+    }
+}
+
+/// Reads back a `NativeTurn` written by the same provider.
+pub fn native_items(opaque: Option<harness.agents.Opaque>, provider_id: str) -> Option<Vec<NativeItem>> {
+    let .Some(op) = opaque else { return .None }
+    if op.provider != provider_id { return .None }
+    let .Ok(doc) = try parse_json_strict(op.data) else { return .None }
+    let root = doc.root()
+    if !root.is_array() { return .None }
+    let out: Vec<NativeItem> = []
+    let elems = root.elems()
+    while elems.next(root) is .Some(el) {
+        match el.get("callId") {
+            .Some(v) => if v.as_str() is .Some(id) { out.push(.Call { id }) },
+            .None => out.push(.Raw { json: el.encode() }),
+        }
+    }
+    .Some(move out)
+}
+
+/// Strips `additionalProperties` and `uniqueItems` recursively from a JSON schema
+/// so Google Gemini's OpenAPI subset accepts it.
+pub fn strip_gemini_schema_fields(node: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if node.is_object() {
+        out.push_byte(0x7bu8)
+        let first = true
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            let k = f.key_str()
+            if k == "additionalProperties" || k == "uniqueItems" { continue }
+            if !first { out.push_byte(0x2cu8) }
+            first = false
+            json_push_key(mut out, k)
+            strip_gemini_schema_fields(f.value, mut out)
+        }
+        out.push_byte(0x7du8)
+        return
+    }
+    if node.is_array() {
+        out.push_byte(0x5bu8)
+        let first = true
+        let elems = node.elems()
+        while elems.next(node) is .Some(el) {
+            if !first { out.push_byte(0x2cu8) }
+            first = false
+            strip_gemini_schema_fields(el, mut out)
+        }
+        out.push_byte(0x5du8)
+        return
+    }
+    node.encode_into(mut out)
+}
+
+/// Returns whether a JSON schema object has at least one property under `properties`.
+pub fn schema_has_properties(schema_json: str) -> bool {
+    let opts = std.json.ParseOptions { max_depth: MAX_JSON_DEPTH, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(schema_json, opts) else { return false }
+    let root = doc.root()
+    let .Some(props) = root.get("properties") else { return false }
+    props.is_object() && props.len() > 0u64
+}

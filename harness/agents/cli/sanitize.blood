@@ -1,0 +1,326 @@
+/// Terminal output sanitization, exact decimal USD->micro-dollars parsing,
+/// safe log event summarization, opaque data stripping, and per-user 0700 state path.
+namespace harness.agents.cli
+
+@derive(Eq, Show)
+pub enum CliError {
+    Usage { message: str }
+    Config { message: str }
+    Runtime { message: str }
+}
+
+/// Drops the type name from a shown enum value: `Status.Completed` -> `Completed`.
+pub fn plain_name(shown: str) -> str {
+    let dot = std.bytes.find_byte(shown, 0u64, shown.len(), 0x2eu8)
+    for i in 0u64..dot {
+        if !std.text.is_ascii_alpha(shown.byte(i)) { return shown.clone() }
+    }
+    if dot >= shown.len() { return shown.clone() }
+    shown[dot + 1u64..shown.len()].clone()
+}
+
+/// Strips ANSI escape sequences (`ESC [ ...`, `ESC ] ... BEL/ST`, 2-byte ESC)
+/// and C0/C1 control characters (keeping only printable chars, `\n` and `\t` if allowed; otherwise each becomes a space).
+pub fn strip_terminal_controls(text: str, keep_newlines: bool = false, keep_tabs: bool = false) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let raw = std.bytes.of_str(text)
+    let n = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        // ESC sequence
+        if b == 0x1bu8 {
+            i += 1u64
+            if i < n && raw[i] == 0x5bu8 {
+                // CSI: ESC [ ... final byte 0x40..0x7e
+                i += 1u64
+                while i < n && !(raw[i] >= 0x40u8 && raw[i] <= 0x7eu8) { i += 1u64 }
+                if i < n { i += 1u64 }
+                continue
+            }
+            if i < n && raw[i] == 0x5du8 {
+                // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                i += 1u64
+                while i < n {
+                    if raw[i] == 0x07u8 { i += 1u64; break }
+                    if raw[i] == 0x1bu8 && i + 1u64 < n && raw[i + 1u64] == 0x5cu8 { i += 2u64; break }
+                    i += 1u64
+                }
+                continue
+            }
+            if i < n { i += 1u64 }
+            continue
+        }
+        // C1 control codes in UTF-8: U+0080..U+009F => 0xC2 0x80..0x9F
+        if b == 0xc2u8 && i + 1u64 < n && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9fu8 {
+            i += 2u64
+            continue
+        }
+        if b == 0x0au8 {
+            if keep_newlines { out.push_byte(0x0au8) } else { out.push_byte(0x20u8) }
+            i += 1u64
+            continue
+        }
+        if b == 0x09u8 {
+            out.push_byte(if keep_tabs { 0x09u8 } else { 0x20u8 })
+            i += 1u64
+            continue
+        }
+        if b < 0x20u8 || b == 0x7fu8 {
+            i += 1u64
+            continue
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => std.text.from_utf8_lossy(out.view_of()),
+    }
+}
+
+/// Parses an exact non-negative decimal USD string into integer micro-dollars (`1 USD = 1_000_000 micros`)
+/// WITHOUT floating point. Accepts e.g. `"5"`, `"0.05"`, `"1.25"`, `"0.000001"`.
+/// Rejects negative values, empty strings, >6 fractional digits, or overflow.
+pub fn parse_usd_micros(raw: str) -> u64 fails { CliError } {
+    let s = raw.trim()
+    if s.len() == 0u64 {
+        fail .Usage { message: "budget must be a non-negative decimal USD amount (e.g. 0.05)" }
+    }
+    // Optional leading `$`
+    let start: u64 = if s.byte(0u64) == 0x24u8 { 1u64 } else { 0u64 }
+    let body = s[start..s.len()]
+    if body.len() == 0u64 {
+        fail .Usage { message: "budget must contain digits" }
+    }
+    let dot = std.bytes.find_byte(body, 0u64, body.len(), 0x2eu8)
+    let whole_str = body[0u64..dot]
+    let frac_str = if dot < body.len() { body[dot + 1u64..body.len()] } else { "" }
+
+    if whole_str.len() == 0u64 && frac_str.len() == 0u64 {
+        fail .Usage { message: "budget must contain digits" }
+    }
+    if frac_str.len() > 6u64 {
+        fail .Usage { message: "budget supports at most 6 decimal places (micro-dollars)" }
+    }
+    for i in 0u64..whole_str.len() {
+        if !std.text.is_ascii_digit(whole_str.byte(i)) {
+            fail .Usage { message: "invalid budget value: must be non-negative decimal USD" }
+        }
+    }
+    for i in 0u64..frac_str.len() {
+        if !std.text.is_ascii_digit(frac_str.byte(i)) {
+            fail .Usage { message: "invalid budget value: must be non-negative decimal USD" }
+        }
+    }
+    let whole: u64 = if whole_str.len() == 0u64 {
+        0u64
+    } else {
+        let parsed: Option<u64> = try std.num.parse_u64(whole_str)
+        let .Some(w) = parsed else { fail .Usage { message: "budget amount overflows u64" } }
+        w
+    }
+    if whole > 1000000000u64 {
+        fail .Usage { message: "budget amount is too large" }
+    }
+    let frac: u64 = 0u64
+    let scale: u64 = 100000u64
+    for i in 0u64..frac_str.len() {
+        let digit = (frac_str.byte(i) - 0x30u8).to_u64()
+        frac += digit * scale
+        scale = scale / 10u64
+    }
+    whole * 1000000u64 + frac
+}
+
+/// Formats integer micro-dollars as `$X.XXXXXX` without floats.
+pub fn format_usd_micros(micros: u64) -> str {
+    let whole = micros / 1000000u64
+    let rem = micros % 1000000u64
+    let out = "$$$whole."
+    let div: u64 = 100000u64
+    for _i in 0u64..6u64 {
+        let d = (rem / div) % 10u64
+        out.push("$d")
+        div = div / 10u64
+    }
+    move out
+}
+
+/// Recursively removes `"opaque"` fields from any JSON payload so opaque provider
+/// state is NEVER printed, even under `agentred logs --raw`.
+pub fn redact_opaque_json(raw: str) -> str {
+    if raw.len() == 0u64 { return "" }
+    let opts = std.json.ParseOptions { max_depth: 32u64, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(raw, opts) else {
+        return strip_terminal_controls(raw)
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    strip_opaque_node(doc.root(), mut out)
+    let text = match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    strip_terminal_controls(text)
+}
+
+priv fn strip_opaque_node(node: std.json.DocNode, mut out: std.bytes.Bytes) {
+    if node.is_object() {
+        out.push_byte(0x7bu8)
+        let first = true
+        let fields = node.fields()
+        while fields.next(node) is .Some(f) {
+            let k = f.key_str()
+            if k == "opaque" { continue }
+            if !first { out.push_byte(0x2cu8) }
+            first = false
+            harness.agents.providers.json_push_key(mut out, k)
+            strip_opaque_node(f.value, mut out)
+        }
+        out.push_byte(0x7du8)
+        return
+    }
+    if node.is_array() {
+        out.push_byte(0x5bu8)
+        let first = true
+        let elems = node.elems()
+        while elems.next(node) is .Some(el) {
+            if !first { out.push_byte(0x2cu8) }
+            first = false
+            strip_opaque_node(el, mut out)
+        }
+        out.push_byte(0x5du8)
+        return
+    }
+    node.encode_into(mut out)
+}
+
+priv fn extract_safe_tool_path(call_node: std.json.DocNode) -> str {
+    let .Some(args_node) = call_node.get("args") else { return "" }
+    let .Some(args_str) = args_node.as_str() else { return "" }
+    let opts = std.json.ParseOptions { max_depth: 8u64, surrogates: .Reject }
+    let .Ok(doc) = try std.json.Doc.parse_with(args_str, opts) else { return "" }
+    let .Some(path_node) = doc.root().get("path") else { return "" }
+    let .Some(path_str) = path_node.as_str() else { return "" }
+    strip_terminal_controls(path_str)
+}
+
+/// Formats a concise, safe summary line for a journal `Event` without exposing
+/// private tool arguments, file contents, or opaque provider data.
+pub fn summarize_event(ev: harness.agents.Event, raw: bool) -> str {
+    let agent_clean = strip_terminal_controls(ev.agent)
+    let agent_part = if agent_clean.len() > 0u64 { " agent=$agent_clean" } else { "" }
+    let kind_str = plain_name("${ev.kind}")
+    let base = "#${ev.cursor} t=${ev.at_ms}ms$agent_part kind=$kind_str"
+
+    if raw {
+        let safe_data = redact_opaque_json(ev.data)
+        if safe_data.len() > 0u64 {
+            return "$base data=$safe_data"
+        }
+        return move base
+    }
+
+    // Short safe summary by EventKind (no raw args/file contents/opaque).
+    let extra = match ev.kind {
+        .ModelReply => {
+            let opts = std.json.ParseOptions { max_depth: 16u64, surrogates: .Reject }
+            match try std.json.Doc.parse_with(ev.data, opts) {
+                .Ok(doc) => {
+                    let r = doc.root()
+                    let prov = match r.get("provider") { .Some(v) => match v.as_str() { .Some(s) => strip_terminal_controls(s), .None => "" }, .None => "" }
+                    let mdl = match r.get("model") { .Some(v) => match v.as_str() { .Some(s) => strip_terminal_controls(s), .None => "" }, .None => "" }
+                    let fin = match r.get("finish") { .Some(v) => match v.as_str() { .Some(s) => strip_terminal_controls(s), .None => "" }, .None => "" }
+                    let usage_s = match r.get("usage") {
+                        .Some(u) => {
+                            let inp = match u.get("input") { .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 }, .None => 0u64 }
+                            let outp = match u.get("output") { .Some(v) => match v.as_u64() { .Some(n) => n, .None => 0u64 }, .None => 0u64 }
+                            " tokens=${inp}in/${outp}out"
+                        }
+                        .None => "",
+                    }
+                    " provider=$prov model=$mdl finish=$fin$usage_s"
+                }
+                .Err(_) => "",
+            }
+        }
+        .ToolIntent => {
+            let opts = std.json.ParseOptions { max_depth: 16u64, surrogates: .Reject }
+            match try std.json.Doc.parse_with(ev.data, opts) {
+                .Ok(doc) => {
+                    let r = doc.root()
+                    if r.is_array() {
+                        let names = ""
+                        let elems = r.elems()
+                        while elems.next(r) is .Some(el) {
+                            if el.get("name") is .Some(nv) {
+                                if nv.as_str() is .Some(s) {
+                                    if names.len() > 0u64 { names.push(",") }
+                                    let safe_name = strip_terminal_controls(s)
+                                    let path_part = extract_safe_tool_path(el)
+                                    if path_part.len() > 0u64 {
+                                        names.push("$safe_name(path=$path_part)")
+                                    } else {
+                                        names.push(safe_name)
+                                    }
+                                }
+                            }
+                        }
+                        if names.len() > 0u64 { " tools=[$names]" } else { "" }
+                    } else { "" }
+                }
+                .Err(_) => "",
+            }
+        }
+        .ToolResult => " results=recorded",
+        .Finished => match ev.info {
+            .Some(info) => " status=${plain_name("${info.status}")} turns=${info.turns} tokens=${info.usage.input}in/${info.usage.output}out cost=${format_usd_micros(info.cost_micros)}",
+            .None => "",
+        },
+        .Requested | .Applied => {
+            if ev.data.contains("Stop") { " cmd=Stop" }
+            else if ev.data.contains("Steer") { " cmd=Steer" }
+            else { "" }
+        }
+        _ => "",
+    }
+    "$base$extra"
+}
+
+/// Computes the default per-user SQLite journal path (`$XDG_STATE_HOME/agentred/runs.sqlite`
+/// or `$HOME/.local/state/agentred/runs.sqlite`) and creates its parent directories with
+/// owner-only (`0o700`) permissions.
+pub fn resolve_default_db_path() -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let state_base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) if v.trim().len() > 0u64 => v.trim().clone(),
+        _ => match std.sys.Env.var("HOME") {
+            .Some(h) if h.trim().len() > 0u64 => "${h.trim()}/.local/state",
+            _ => fail .Config { message: "cannot determine per-user state directory (set HOME, XDG_STATE_HOME, or --db)" },
+        },
+    }
+    let dir = "$state_base/agentred"
+    ensure_owner_only_dir(state_base)?
+    ensure_owner_only_dir(dir)?
+    "$dir/runs.sqlite"
+}
+
+priv fn ensure_owner_only_dir(dir_path: str) needs { std.sys.Fs } fails { CliError } {
+    // Create ancestors if missing (e.g. ~/.local then ~/.local/state then .../agentred).
+    let os_p = std.path.OsPath.from_str(dir_path)
+    if (try std.sys.Fs.lstat(dir_path)) is .Ok(st) {
+        if st.kind == .Dir { return }
+        fail .Config { message: "state path exists and is not a directory: $dir_path" }
+    }
+    // Ensure parent exists first.
+    let parent = harness.agents.sandboxes.posix_dirname(dir_path)
+    if parent.len() > 1u64 && (try std.sys.Fs.lstat(parent)) is .Err(_) {
+        ensure_owner_only_dir(parent)?
+    }
+    if (try std.sys.Fs.create_dir_mode_os(os_p, 0o700u32)) is .Err(_) {
+        // Re-check in case another process created it concurrently.
+        if (try std.sys.Fs.lstat(dir_path)) is .Ok(st) {
+            if st.kind == .Dir { return }
+        }
+        fail .Config { message: "failed to create owner-only state directory: $dir_path" }
+    }
+}

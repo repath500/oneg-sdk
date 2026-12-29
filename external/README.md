@@ -24,9 +24,11 @@ Three options loosen or tighten a run. All are off by default.
 
 The worker in [`host/`](../host/worker.mjs) accepts edits to existing files only, so leave `allowCreateDelete` off there.
 
+For Cloudflare Workers, see the [Workers quickstart](../WORKERS.md). Worker Vercel sessions use the HTTPS API with a preinstalled CLI and the same file bridge as Boat.
+
 ## Ready-made `connect`
 
-`createSandboxConnector` runs the CLI in a fresh Vercel or E2B sandbox.
+`createSandboxConnector` runs the CLI in a fresh sandbox from Vercel, E2B, Boat, Daytona, Docker, Fly or Modal.
 
 ```js
 import { createExternalHarness, createSandboxConnector } from './external/index.mjs'
@@ -38,13 +40,29 @@ const connect = createSandboxConnector({
 const harness = createExternalHarness({ id: 'opencode', connect })
 ```
 
-- **Provider key.** It stays in your process. A small bridge in the guest serves the model endpoint on loopback and passes each request over the command's own stdio. The host checks the run token, model and tools, counts the call, adds the key and calls the provider. No public relay URL is needed.
-- **Network.** The guest can reach only `registry.npmjs.org` while npm installs the pinned CLI version. Access is then removed and tested before any source arrives. Set `sandbox.binary` to a CLI in your own image to skip the install and never open the network.
+- **Provider key.** It stays in your process. A small bridge in the guest serves the model endpoint on loopback and passes each request over the command's own stdio. The host checks the run token, model, tools and `tool_choice`, allow-lists request fields per protocol, strips unknown or cost-multiplying fields (`n`, `service_tier`), refuses remote state (`previous_response_id`, `conversation`, `prompt`, `preset`) and remote content references (`image_url`, `video_url`, `file_url`, `file_id`, an address in `file_data`, Anthropic `url`/`file` sources) while allowing inline `data:` URLs and base64 sources, forces `store: false` on Responses, counts the call, adds the key and calls the provider. No public relay URL is needed.
+- **Network.** The guest can reach only `registry.npmjs.org` while npm installs the pinned CLI version. Access is then removed and probed before any source arrives. Set `sandbox.binary` to a CLI in your own image to skip the install; the network policy check and reachability probe still run before any source arrives.
 - **Providers.** OpenCode needs Chat Completions and Codex needs Responses. `openai-direct`, `openrouter` and `vercel-gateway` offer both. `openai-responses` works with Codex. `{ id: 'openai-compatible', baseUrl }` must offer the one your CLI uses. Claude Code uses Anthropic Messages. Aider, Goose and custom Chat Completions clients can use any compatible preset, including keyless Ollama and LM Studio on the host.
 - **Usage.** A call that ends without a token count makes the whole receipt unavailable. A 4xx counts as a call with no tokens.
 - **Matching options.** `shell` and `allowCreateDelete` must be the same on the connector and the harness, or the run stops with `policy_unavailable`.
 - **Time.** The install counts toward `wallMs`, which defaults to two minutes.
 - **Other sandboxes.** Pass an object with `create()` as `sandbox`. `GuestSandbox` in [index.d.mts](index.d.mts) is the contract.
+
+### Boat, Daytona, Docker, Fly and Modal
+
+These have no network from the moment they start, so nothing can be installed in them. Put Node.js and the CLI in an image or saved snapshot and name the CLI with `binary`. The other options are those of the [sandbox driver](../sandboxes/README.md).
+
+```js
+sandbox: { id: 'docker', image: 'my-agents:latest', binary: '/usr/local/bin/codex' }
+sandbox: { id: 'boat', credentials: { apiKey }, from: 'my-snapshot', binary: '/usr/local/bin/codex' }
+sandbox: { id: 'daytona', credentials: { apiKey }, snapshot: 'my-snapshot', binary: '/usr/local/bin/codex' }
+sandbox: { id: 'fly', credentials: { apiToken, appName }, image: 'registry.fly.io/my-agents', binary: '/usr/local/bin/codex' }
+sandbox: { id: 'modal', credentials: { tokenId, tokenSecret, baseUrl }, image: 'my-agents:latest', binary: '/usr/local/bin/codex' }
+```
+
+On Fly, use a dedicated app without secrets. The app policy permits TCP port 9, so ONeg also starts the CLI and relay inside a loopback-only network namespace. The image needs util-linux `unshare`, iproute2 `ip` and permission to create user and network namespaces. Setup stops before uploading the workspace if these are unavailable. On Boat and Fly, the connector rejects `enforceNetworkPolicy: false`.
+
+The drivers run one command at a time, so the bridge's input and output move through files in `/tmp` ([bridged.mjs](bridged.mjs)). Each round trip is a provider API call, and on Boat those count toward your limits.
 
 The guest image needs Node.js 18 or later and, without `binary`, npm. With a shell, the agent can read its run token and spend calls directly, but only within `maxCalls`.
 
@@ -55,10 +73,13 @@ Install a trusted CLI in the sandbox image and specify its absolute path. The br
 | ID | Adapter | Guest requirements |
 | --- | --- | --- |
 | `claude-code` | `claudeCode` | `claude` with `dontAsk` and stream JSON support. Reads and edits are allowed. Bash requires explicit shell access. Use `provider: 'anthropic'`. |
-| `critique-code` | `critiqueCode` | [CritiqueCode](https://github.com/repath500/critique-code) (`@critiquedotsh/harness`, `critique-code` binary) running its controller-owned author, forced review, and verified repair loop in plain JSON mode (`chat --new --json`). Routes inference through the host relay via `CRITIQUE_INFERENCE_BASE_URL` / `OPENROUTER_BASE_URL` / `OPENAI_BASE_URL`. Set `shell: 'enabled'` on both sides. |
+| `critique-code` | `critiqueCode` | [CritiqueCode](https://github.com/repath500/critique-code) with Git, and tests it can find, such as a `test` script in `package.json`. It runs those tests, so set `shell: 'enabled'` on both sides. See [CritiqueCode](#critiquecode). |
 | `aider` | `aider` | Aider with Git, auto-commits, lint and shell suggestions disabled. Omit project `.env` and `.aider.*` configuration. |
 | `goose` | `goose` | Goose with the developer extension. Its shell and file tools ship together, so set `shell: 'enabled'` on both sides. |
 | `amp` | `amp` | Amp execute mode requires shell access and your own `connect` with an Amp-compatible broker. The built-in relay cannot pin models or account for calls on Amp's proprietary service and rejects this route. |
+| `hermes` | `hermes` | [Hermes Agent](https://github.com/NousResearch/hermes-agent) in its own Python 3.14 environment. Gets file tools, plus its terminal with a shell. Project rules, memory and titles are off. |
+| `openclaw` | `openclaw` | [OpenClaw](https://github.com/openclaw/openclaw) on Node.js 24.16 or later. Runs `agent exec --isolated`, without its gateway. Gets file tools, plus `exec` and `process` with a shell. |
+| `pi` | `pi` | [Pi](https://github.com/earendil-works/pi) on Node.js 22.19 or later. Extensions, skills, project settings and `AGENTS.md` are off. Gets file and search tools, plus `bash` with a shell. |
 
 ```js
 import { createExternalHarness, createSandboxConnector } from './external/index.mjs'
@@ -72,7 +93,27 @@ const agent = createExternalHarness({ id: 'aider', connect })
 await agent.run({ runId, task, files, writable, maxCalls: 8, provider: 'ollama', model })
 ```
 
-Aider and Goose use plain text and must produce nonempty output. Claude Code and Amp must end with a successful JSON result. stdout is limited to 1 MiB per line and 16 MiB total by default. The final snapshot enforces file rules. Verify edits independently. Tests cover scripted processes and session doubles. Validate the installed CLI version in your image before production use.
+Aider, Goose and Hermes use plain text and must produce nonempty output. Claude Code, Amp, OpenClaw and Pi must end with a successful JSON result. stdout is limited to 1 MiB per line and 16 MiB total by default. The final snapshot enforces file rules. Verify edits independently. Tests cover scripted processes and session doubles. Validate the installed CLI version in your image before production use.
+
+### Installing them
+
+These versions each fixed a small bug in a Boat VM with the network blocked, through `createSandboxConnector`, on 29 December 2026. The model was DeepSeek V4.1 Flash on OpenRouter. Put the install in your image or snapshot, because the guest has no network when the agent runs.
+
+| CLI | Install | `sandbox.binary` |
+| --- | --- | --- |
+| CritiqueCode 0.1.17 | `npm install --prefix /opt/critique --ignore-scripts @critiquedotsh/harness@0.1.17` | `/opt/critique/node_modules/.bin/critique-code` |
+| Hermes 1.1.2 | `git clone --depth 1 --branch v1.1.2 https://github.com/NousResearch/hermes-agent /opt/hermes && cd /opt/hermes && uv sync --frozen --no-dev --python 3.14` | `/opt/hermes/.venv/bin/hermes` |
+| OpenClaw 2026.12.23 | `npm install --prefix /opt/openclaw --ignore-scripts openclaw@2026.12.23` | `/opt/openclaw/node_modules/.bin/openclaw` |
+| Pi 1.12.0 | `npm install --prefix /opt/pi --ignore-scripts @earendil-works/pi-coding-agent@1.12.0` | `/opt/pi/node_modules/.bin/pi` |
+
+Hermes' own `install.sh` does not work here. It keeps its Python environment under the Hermes home folder, and each run gets a new, empty home. The Hermes on PyPI is an old version, and the npm package is unofficial.
+
+### CritiqueCode
+
+- **Tests are required.** CritiqueCode refuses to edit a workspace in which it finds no tests. The error then says `CritiqueCode found no tests it can run`.
+- **What counts as success.** The published CLI marks its own test results as unproven, because its local runner cannot show that the network is off. It therefore ends an edit as `incomplete` even when everything passed. The guest does block the network, so the adapter also accepts an edit when every check that CritiqueCode's controller ran on the final files passed, and at least one required check was a repository test. A failed test, an edit after the tests or a regression is still a failure.
+- **No review.** CritiqueCode's separate review step starts only after a proven result, so it does not run here. Your own verification is the second opinion.
+- **One turn.** Version 0.1.17 sends every turn it is allowed, even when the work is done, so the adapter allows one. The agent can still run tests and correct itself within it.
 
 ### Bring your own CLI
 
@@ -96,6 +137,13 @@ const connect = createSandboxConnector({ sandbox: { ...sandbox, binary: '/opt/bi
 const harness = createExternalHarness({ id: cli, connect })
 ```
 
+An invocation can also ask for two things that some CLIs need:
+
+- `files` maps paths, relative to the guest's `HOME`, to text. Use it for settings a CLI reads only from a file. Refer to the token through an environment variable there.
+- `repository: true` commits the workspace to a new Git repository before the CLI starts. Its data is in `HOME`, and the `.git` pointer is removed when the CLI exits, so the final snapshot does not see it. The guest needs Git, and a workspace with its own `.git` is refused.
+
+An adapter can set `exitCodes` when a CLI uses a nonzero code for a usable result, and `explainFailure(stdout)` to put a reason in the error. stdout is untrusted, so return fixed text and never quote it.
+
 The sandbox connector always launches the pinned `sandbox.binary`. A custom session may use `command` to select an approved binary. Reject unsupported policy combinations in your builder. Return false or throw from `parseOutput` to reject a run. Output cannot override the model, usage or workspace.
 
 ## What `connect` must supply
@@ -112,7 +160,7 @@ Read this if you write your own.
 | `receipt()` | The broker's final ledger, read after `stop()`. Revoke the run credential and settle in-flight calls first. |
 | `close()` | Destroys the guest and returns `{ cleanup: 'confirmed' }` only when that is known. |
 
-For one-shot CLIs supply `transport.relay = { baseUrl, token }` and `transport.launch({ command, args, env, stdin })`. Start in the isolated workspace with a clean environment, feed stdin, close it, end the stdout iterable and resolve with the exit code. For Amp, supply the root URL of your restricted Amp service and a run-scoped Amp credential. Enforce the requested model and call budget in that service.
+For one-shot CLIs supply `transport.relay = { baseUrl, token, home }` and `transport.launch({ command, args, env, stdin, files, repository })`. `home` is the guest's `HOME`. `files` and `repository` are described above and absent when unused. Pi and Hermes need `files`, and CritiqueCode needs all three. Start in the isolated workspace with a clean environment, feed stdin, close it, end the stdout iterable and resolve with the exit code. For Amp, supply the root URL of your restricted Amp service and a run-scoped Amp credential. Enforce the requested model and call budget in that service.
 
 The adapter can check these claims for consistency but cannot prove them. The relay has to enforce these rules:
 
@@ -143,6 +191,7 @@ Every failure throws `ExternalHarnessError` with a `code`, a `cleanup` status an
 - Codex cannot limit edits to individual files, so read-only violations are caught in the final snapshot.
 - Codex keeps its own `workspace-write` sandbox. If the guest kernel cannot support it, the run fails. Do not switch it off to get past that.
 - `createSandboxConnector` has not run in a live Vercel or E2B sandbox. Its tests use mock SDKs with real local processes. Both published CLIs have also made an edit through it on macOS with scripted model replies. The Linux process search in `stop()` has not been run.
+- The bridge for Boat, Daytona, Docker, Fly and Modal ran in a live Vercel sandbox with a stand-in CLI on 29 December 2026. Its tests use local processes. It has not run on a live Daytona, Docker, Fly or Modal account.
 - The connector delivers each model reply whole, after the provider finishes it.
 
 ## Checks

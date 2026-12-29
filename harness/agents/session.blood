@@ -1,0 +1,117 @@
+namespace harness.agents
+
+@derive(Eq, Show, std.Json)
+pub enum Reason {
+    Final, Cancelled, Turns, Tokens, Money, Unpriced, InvalidReply, InvalidTool,
+    Forbidden, InvalidConfiguration, InputGuard, OutputGuard, Schema,
+    Engine { code: str }, Model { error: ModelError }, Ambiguous, Store { error: str }
+}
+@derive(std.Json)
+pub struct Outcome { pub reason: Reason, pub text: str = "", pub info: RunInfo }
+
+@derive(std.Json)
+struct Start { runner: Runner, input: str }
+@derive(Copy, std.Json)
+struct Reservation { quote: Option<u64> }
+
+/// The cursor is local to this replay. Durable control and lease records never
+/// count as assistant messages. Only append when the committed prefix ends.
+struct Session {
+    lease: Lease
+    info: RunInfo
+    tape: Vec<Event> = []
+    pos: u64 = 0
+}
+
+fn status(reason: Reason) -> Status {
+    match reason {
+        .Final => .Completed,
+        .Ambiguous => .Ambiguous,
+        .Cancelled => .Cancelled,
+        .Store { .. } => .Interrupted,
+        _ => .Failed,
+    }
+}
+
+fn store_error(e: StoreError) -> Reason { .Store { error: "$e" } }
+
+fn Session.next_is(s: Session, kind: EventKind) -> bool {
+    s.pos < s.tape.len() && s.tape[s.pos].kind == kind
+}
+
+fn Session.take(mut s: Session, kind: EventKind) -> str fails { Reason } {
+    if !s.next_is(kind) { fail .InvalidConfiguration }
+    s.pos += 1
+    s.tape[s.pos - 1].data.clone()
+}
+
+fn Session.record(mut s: Session, kind: EventKind, data: str) needs { Control } fails { Reason } {
+    if s.pos < s.tape.len() {
+        if s.take(kind)? != data { fail .InvalidConfiguration }
+        return
+    }
+    let event = Event { kind, agent: s.info.agent.clone(), data: data.clone(), info: .Some(s.info.clone()) }
+    if (try Control.commit(s.lease, event)) is .Err(err) { fail store_error(err) }
+}
+
+fn exceeded(current: u64, add: u64, cap: u64) -> bool { current > cap || add > cap - current }
+
+fn Session.infer(mut s: Session, req: ModelRequest, limits: Limits, deltas: std.sync.Channel<str>) -> ModelReply
+    needs { Control, Model } fails { Reason } {
+    if s.info.turns >= limits.turns { fail .Turns }
+    let tokens = s.info.usage.input + s.info.usage.output
+    if exceeded(tokens, limits.max_input_tokens, limits.max_tokens) ||
+        exceeded(tokens + limits.max_input_tokens, req.max_output_tokens, limits.max_tokens) { fail .Tokens }
+    let replay = s.next_is(.ModelIntent)
+    let reservation = if replay {
+        let .Ok(saved) = try std.json.decode<Reservation>(s.take(.ModelIntent)?) else { fail .InvalidConfiguration }
+        saved
+    } else { Reservation { quote: Model.quote(req) } }
+    if limits.usd_micros is .Some(cap) {
+        let .Some(cost) = reservation.quote else { fail .Unpriced }
+        if exceeded(s.info.cost_micros, cost, cap) { fail .Money }
+    }
+    let prior = s.info.cost_micros
+    let reserved = reservation.quote ?? 0
+    if exceeded(prior, reserved, std.u64.MAX) { fail .Money }
+    s.info.cost_micros += reserved
+    s.info.turns += 1
+    if !replay { s.record(.ModelIntent, std.json.encode(reservation))? }
+    let answer: Result<ModelReply, ModelError> = if replay {
+        if s.next_is(.ModelFailure) {
+            let .Ok(error) = try std.json.decode<ModelError>(s.take(.ModelFailure)?) else { fail .InvalidConfiguration }
+            .Err(move error)
+        } else {
+            if !s.next_is(.ModelReply) { fail .Ambiguous }
+            let .Ok(reply) = try std.json.decode<ModelReply>(s.take(.ModelReply)?) else { fail .InvalidConfiguration }
+            .Ok(move reply)
+        }
+    } else if std.tasks.scope_cancelled() { .Err(.Cancelled) } else { try Model.complete(req, deltas) }
+    match move answer {
+        .Err(error) => {
+            if !(error is .Ambiguous { .. } | .Cancelled) { s.info.cost_micros = prior }
+            if !replay { s.record(.ModelFailure, std.json.encode(error))? }
+            if error is .Ambiguous { .. } { fail .Ambiguous }
+            if error is .Cancelled { fail .Cancelled }
+            fail .Model { error: move error }
+        },
+        .Ok(reply) => {
+            let cost = reply.cost_micros ?? reserved
+            s.info.cost_micros = prior + std.num.min(cost, std.u64.MAX - prior)
+            let u = reply.usage
+            let bad = exceeded(u.cached_input, u.cache_write, u.input) || u.input > limits.max_input_tokens || u.output > req.max_output_tokens
+            if !bad {
+                s.info.usage.input += u.input
+                s.info.usage.cached_input += u.cached_input
+                s.info.usage.cache_write += u.cache_write
+                s.info.usage.output += u.output
+            }
+            if !replay { s.record(.ModelReply, std.json.encode(reply))? }
+            if reservation.quote is .Some(q) && cost > q { fail .Money }
+            if bad { fail .Tokens }
+            if reply.model == "" || reply.provider == "" { fail .InvalidReply }
+            if reply.opaque is .Some(o) && o.provider != reply.provider { fail .InvalidReply }
+            move reply
+        },
+    }
+}
