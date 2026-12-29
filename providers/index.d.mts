@@ -13,7 +13,7 @@ export declare const PROVIDER_PRESETS: Readonly<Record<PresetId, Readonly<{
   capabilities: Readonly<{ chatCompletions: true, streaming: true, tools: true }>
 }>>>
 export declare const SUPPORTED_PROVIDERS: readonly ProviderId[]
-export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string, upstream?: string }
+export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string }
 type LocalId = 'ollama' | 'lmstudio'
 type Options = Parameters<typeof original>[0] | ({
   fetch?: Parameters<typeof original>[0]['fetch']
@@ -26,6 +26,7 @@ export declare function createProvider<T extends Options>(options: T): Provider 
 export declare const DEFAULT_TIMEOUT_MS: number
 export declare const MAX_REQUEST_BYTES: number
 export declare const MAX_RESPONSE_BYTES: number
+export declare const MAX_STREAM_BYTES: number
 export declare const HARNESS_TOOLS: readonly OpenAIToolDefinition[]
 
 export declare class ProviderError extends Error {

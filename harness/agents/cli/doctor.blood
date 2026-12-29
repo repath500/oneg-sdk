@@ -117,8 +117,6 @@ pub fn collect_doctor_report(args: DoctorArgs) -> DoctorReport needs { std.sys.E
             "local / keyless endpoint"
         } else if p.id == "openai-compatible" {
             if configured { "key set (requires base_url)" } else { "unset (requires key + base_url)" }
-        } else if p.requires_upstream {
-            if configured { "key set (requires upstream slug)" } else { "env var not set" }
         } else if configured {
             "key set"
         } else {

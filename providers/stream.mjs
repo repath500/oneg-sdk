@@ -1,3 +1,5 @@
+const MAX_EVENT_CHARS = 8 << 20
+
 // Split a server-sent event body into parsed JSON events. `handler.event` gets
 // each one. `handler.finish` runs at the end and returns the merged response.
 export function eventStream(handler) {
@@ -7,6 +9,8 @@ export function eventStream(handler) {
     buffer += input
     const blocks = buffer.split(/\r?\n\r?\n/)
     buffer = blocks.pop()
+    // One event is kept until it ends, so bound it apart from the whole stream.
+    check(buffer.length <= MAX_EVENT_CHARS)
     for (const block of blocks) {
       const data = block.split(/\r?\n/).filter(line => line.startsWith('data:'))
         .map(line => line.slice(5).trimStart()).join('\n')

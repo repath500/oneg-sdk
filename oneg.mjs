@@ -228,10 +228,13 @@ function firstEnv(env, keys) {
 
 /**
  * Parse compact model strings like:
- * - "openrouter/tencent/hy4.1-flash" -> { providerId: "openrouter", model: "tencent/hy4.1-flash", upstream: "tencent" }
+ * - "openrouter/tencent/hy4.1-flash" -> { providerId: "openrouter", model: "tencent/hy4.1-flash" }
  * - "anthropic/claude-sonnet-4-6"    -> { providerId: "anthropic", model: "claude-sonnet-4-6" }
  * - "groq/llama-3.3-70b-versatile"   -> { providerId: "groq", model: "llama-3.3-70b-versatile" }
  * - "openai/gpt-4.1-mini"            -> { providerId: "openai-responses", model: "gpt-4.1-mini" }
+ *
+ * A model's author is often not a host that OpenRouter can route to, so no
+ * upstream is taken from the name. Pin one with `provider.upstream`.
  */
 export function parseModelString(spec) {
   if (typeof spec !== 'string' || !spec.trim()) {
@@ -248,11 +251,6 @@ export function parseModelString(spec) {
   if (prefix === 'openai') {
     return { providerId: 'openai-responses', model: rest }
   }
-  if (prefix === 'openrouter') {
-    const subSlash = rest.indexOf('/')
-    const upstream = subSlash > 0 ? rest.slice(0, subSlash) : undefined
-    return { providerId: 'openrouter', model: rest, ...(upstream ? { upstream } : {}) }
-  }
   return { providerId: prefix, model: rest }
 }
 
@@ -265,12 +263,7 @@ export function parseModelFor(spec, provider) {
   const id = typeof provider === 'string' ? provider : provider?.id
   const other = parsed.providerId && KNOWN_PROVIDER_PREFIXES.has(id) && id !== parsed.providerId &&
     !(id.startsWith('openai') && parsed.providerId.startsWith('openai'))
-  if (!other) {
-    if (id === 'openrouter' && !parsed.providerId && parsed.model.includes('/')) return { ...parsed, upstream: parsed.model.split('/')[0] }
-    return parsed
-  }
-  const model = spec.trim()
-  return { providerId: id, model, ...(id === 'openrouter' && { upstream: model.split('/')[0] }) }
+  return other ? { providerId: id, model: spec.trim() } : parsed
 }
 
 /**
@@ -302,9 +295,6 @@ export function resolveProviderOption(providerInput, parsedModel = {}, env = pro
     }
   }
   const base = typeof providerInput === 'object' && providerInput ? { ...providerInput, id } : { id }
-  if (id === 'openrouter' && !base.upstream && parsedModel.upstream) {
-    base.upstream = parsedModel.upstream
-  }
   if (!base.apiKey && !NO_KEY_PROVIDERS.has(id)) {
     const key = firstEnv(env, PROVIDER_ENV_MAP[id] ?? [])
     if (!key) throw new Error(`Missing API key in environment for provider '${id}'`)

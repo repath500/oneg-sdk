@@ -15,7 +15,7 @@ Add these settings to your existing Wrangler configuration. Keep a newer compati
 }
 ```
 
-Store provider keys and sandbox tokens as Worker secrets. Set the snapshot ID, model ID, OpenRouter upstream, project ID and team ID through bindings. Call this helper from an authenticated handler after checking the caller's access to the workspace. Keep the provider, binary, credentials and budgets under your control.
+Store provider keys and sandbox tokens as Worker secrets. Set the snapshot ID, model ID, project ID and team ID through bindings. Call this helper from an authenticated handler after checking the caller's access to the workspace. Keep the provider, binary, credentials and budgets under your control.
 
 ```js
 import { oneg } from 'oneg-sdk/workers'
@@ -34,7 +34,7 @@ export async function fixSum(env, ctx, signal) {
       binary: '/usr/local/bin/opencode'
     },
     provider: 'openrouter',
-    upstream: env.OPENROUTER_UPSTREAM,
+    upstream: env.OPENROUTER_UPSTREAM, // optional: pins one OpenRouter host
     apiKey: env.OPENROUTER_API_KEY,
     model: env.OPENROUTER_MODEL,
     files: { 'sum.js': 'export const sum = (a, b) => a - b\n' },

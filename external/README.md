@@ -166,7 +166,7 @@ The adapter can check these claims for consistency but cannot prove them. The re
 
 - Accept only the run token, the pinned model and one endpoint: `POST /v1/chat/completions` for Chat Completions clients, `POST /v1/responses` for Codex or `POST /v1/messages` for Claude Code.
 - Count a call before forwarding it. Refuse calls over `maxCalls` with HTTP 403 and add them to `deniedCalls`.
-- Pin the upstream, cap output tokens and concurrency, and reject hosted tools. `run()` has no output token setting.
+- Pin the upstream if the code may only reach one host, cap output tokens and concurrency, and reject hosted tools. `run()` has no output token setting.
 - Add the provider key outside the guest. The guest holds only the short-lived run token.
 
 `guestConfig({ id, model, writable, baseUrl, home, cwd })` returns the command, arguments, environment and config files used in the smoke check. Write its `files`, merge its `env` and set `MODEL_RELAY_TOKEN` to the run token. Start from an empty environment. Keep `home` outside both `cwd` and the temporary directory.

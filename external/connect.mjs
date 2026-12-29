@@ -11,7 +11,7 @@ import { createVercelSandboxDriver } from '../sandboxes/vercel.mjs'
 import { loadE2BSandboxClass } from '../sandboxes/e2b.mjs'
 import { resolveCli } from './adapters.mjs'
 import { BRIDGED_DRIVERS, bridgedDriver } from './bridged.mjs'
-import { PROVIDER_PRESETS, validateBaseUrl } from '../providers/index.mjs'
+import { MAX_STREAM_BYTES, PROVIDER_PRESETS, validateBaseUrl } from '../providers/index.mjs'
 import { guestConfig, TESTED_VERSIONS } from './guest.mjs'
 import { ExternalHarnessError, fail } from './rpc.mjs'
 
@@ -20,7 +20,6 @@ const PACKAGES = { opencode: 'opencode-ai', codex: '@openai/codex' }
 const RELAY_PORT = 43117
 const ALL_TRAFFIC = '0.0.0.0/0'
 const MAX_REQUEST_BYTES = 8 << 20
-const MAX_RESPONSE_BYTES = 8 << 20
 const MAX_FRAME_BYTES = 24 << 20
 const STDIN_CHUNK = 256 << 10
 const BASE_URLS = {
@@ -456,7 +455,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
     out[field] = Math.min(maxOutputTokens, ...asked)
     if (responses) out.store = false
     if (!messages && !responses && out.stream) out.stream_options = { include_usage: true }
-    if (route.id === 'openrouter') out.provider = { only: [upstream], allow_fallbacks: false }
+    if (upstream) out.provider = { only: [upstream], allow_fallbacks: false }
     return out
   }
 
@@ -480,7 +479,7 @@ function createRelay({ route, apiKey, model, upstream, harness, maxCalls, maxOut
       let size = 0
       for await (const chunk of response.body) {
         size += chunk.byteLength
-        if (size > MAX_RESPONSE_BYTES) throw new Error('Response too large')
+        if (size > MAX_STREAM_BYTES) throw new Error('Response too large')
         chunks.push(chunk)
       }
       received = Buffer.concat(chunks)
@@ -557,7 +556,7 @@ export function createSandboxConnector({
   }
   if (providerId === 'openai-responses' && harness !== 'codex') fail('invalid_input', 'OpenCode needs Chat Completions')
   if (compatible && !preset?.requiresApiKey ? apiKey !== undefined && !text(apiKey) : !text(apiKey)) fail('invalid_input', 'Missing provider API key')
-  if ((providerId === 'openrouter') !== text(upstream)) fail('invalid_input', 'OpenRouter, and only OpenRouter, needs an upstream')
+  if (upstream !== undefined && (providerId !== 'openrouter' || !text(upstream))) fail('invalid_input', 'Only OpenRouter takes an upstream')
   const route = { id: providerId }
   try { route.baseUrl = compatible ? validateBaseUrl(baseUrl === undefined ? preset?.baseUrl : baseUrl) : BASE_URLS[providerId] } catch (error) {
     fail('invalid_input', error.message)

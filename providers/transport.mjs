@@ -7,6 +7,10 @@ import { noRedirect } from "../client/redirect.mjs";
 export const DEFAULT_TIMEOUT_MS = 60_000;
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
 export const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+// A stream repeats its JSON framing for every token, roughly 450 bytes for one
+// reasoning token, and only the merged reply is kept.
+export const MAX_STREAM_BYTES = 32 * 1024 * 1024;
+export const MAX_STREAM_MS = 10 * 60_000;
 
 const SAFE_REQUEST_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
@@ -167,7 +171,7 @@ function isRedirectRejection(err) {
  * }} opts
  * @returns {Promise<string>}
  */
-async function readBoundedText(response, { stream, maxBytes, signal, makeAbortError, providerId, requestId }) {
+async function readBoundedText(response, { stream, onChunk, maxBytes, signal, makeAbortError, providerId, requestId }) {
   const status = response.status;
   const contentLengthHeader = getHeader(response.headers, "content-length");
   if (contentLengthHeader !== undefined) {
@@ -213,6 +217,7 @@ async function readBoundedText(response, { stream, maxBytes, signal, makeAbortEr
             requestId,
           });
         }
+        onChunk?.();
         if (stream) stream.write(chunk);
         else chunks.push(chunk);
       }
@@ -382,6 +387,9 @@ function classifyHttpStatus(status) {
  * Executes a single bounded, redirect-free JSON POST request.
  * No retries are performed on any failure.
  *
+ * With `stream`, `timeoutMs` limits each silence rather than the whole reply,
+ * which may run for up to MAX_STREAM_MS (or `timeoutMs`, if that is longer).
+ *
  * @param {{
  *   url: string,
  *   providerId: string,
@@ -408,7 +416,7 @@ export async function postJson({
   headers = apiKey === undefined ? {} : { Authorization: `Bearer ${apiKey}` },
   stream,
   maxRequestBytes = MAX_REQUEST_BYTES,
-  maxResponseBytes = MAX_RESPONSE_BYTES,
+  maxResponseBytes = stream ? MAX_STREAM_BYTES : MAX_RESPONSE_BYTES,
 }) {
   if (userSignal?.aborted) {
     throw new ProviderError(`Request to provider '${providerId}' was aborted`, {
@@ -428,6 +436,7 @@ export async function postJson({
   const controller = new AbortController();
   let timedOut = false;
   let userAborted = false;
+  let expiredAfter = timeoutMs;
 
   const makeAbortError = () => {
     if (userAborted || userSignal?.aborted) {
@@ -436,7 +445,7 @@ export async function postJson({
         provider: providerId,
       });
     }
-    return new ProviderError(`Request to provider '${providerId}' timed out after ${timeoutMs}ms`, {
+    return new ProviderError(`Request to provider '${providerId}' timed out after ${expiredAfter}ms`, {
       code: "TIMEOUT",
       provider: providerId,
     });
@@ -455,10 +464,17 @@ export async function postJson({
     };
   }
 
-  const timer = setTimeout(() => {
+  const expireAfter = (ms) => setTimeout(() => {
     timedOut = true;
+    expiredAfter = ms;
     controller.abort();
-  }, timeoutMs);
+  }, ms);
+  let timer = expireAfter(timeoutMs);
+  const ceiling = stream ? expireAfter(Math.max(timeoutMs, MAX_STREAM_MS)) : undefined;
+  const onChunk = stream && (() => {
+    clearTimeout(timer);
+    timer = expireAfter(timeoutMs);
+  });
 
   try {
     let response;
@@ -538,6 +554,7 @@ export async function postJson({
     }
     const rawText = await readBoundedText(response, {
       stream,
+      onChunk: onChunk || undefined,
       maxBytes: maxResponseBytes,
       signal: controller.signal,
       makeAbortError,
@@ -571,6 +588,7 @@ export async function postJson({
     return { data, requestId };
   } finally {
     clearTimeout(timer);
+    clearTimeout(ceiling);
     if (cleanupUserListener) {
       cleanupUserListener();
     }

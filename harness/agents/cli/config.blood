@@ -120,10 +120,11 @@ pub fn validate_config(cfg: AgentRedConfig) fails { CliError } {
         } else if preset.base_url.len() == 0u64 {
             fail .Config { message: "providers[$i] ('${p.vendor}') requires base_url" }
         }
-        if preset.requires_upstream {
-            match p.upstream {
-                .Some(up) if harness.agents.providers.is_valid_upstream(up) => {}
-                _ => fail .Config { message: "providers[$i] ('openrouter') requires a valid upstream slug" },
+        if preset.accepts_upstream {
+            if p.upstream is .Some(up) {
+                if !harness.agents.providers.is_valid_upstream(up) {
+                    fail .Config { message: "providers[$i] ('openrouter') has an invalid upstream slug" }
+                }
             }
         }
         match (p.input_micros_per_m, p.output_micros_per_m) {
@@ -158,7 +159,7 @@ pub fn validate_config(cfg: AgentRedConfig) fails { CliError } {
 /// Supports:
 /// - `vendor` (e.g. `openai-direct`, `anthropic`, `groq`, `ollama`)
 /// - `vendor/model` (e.g. `groq/llama-3.3-70b-versatile`)
-/// - `openrouter/upstream/model`
+/// - `openrouter/author/model`
 /// - `vendor@http://127.0.0.1:PORT/v1` or `vendor/model@http://127.0.0.1:PORT/v1`
 pub fn parse_provider_flag(spec: str) -> ProviderConfigEntry fails { CliError } {
     if spec.len() == 0u64 {
@@ -184,7 +185,6 @@ pub fn parse_provider_flag(spec: str) -> ProviderConfigEntry fails { CliError } 
             vendor: parsed.vendor.clone(),
             model: parsed.model.clone(),
             base_url: move custom_url,
-            upstream: parsed.upstream.clone(),
         }
     }
     let vendor = if left == "openai" { "openai-responses" } else { left.clone() }

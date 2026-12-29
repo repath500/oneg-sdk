@@ -350,7 +350,7 @@ test('rejects unusable connector options before allocating anything', async () =
     { sandbox: { id: 'e2b', credentials: { apiKey: 'key' } }, resources: { envs: { PRIVATE: 'bad' } } },
     { sandbox: { id: 'e2b', credentials: { apiKey: 'key' } }, resources: { memoryMB: -1 } },
     { harness: 'other' }, { provider: 'anthropic' }, { provider: undefined }, { apiKey: '' }, { model: '' }, { shell: true },
-    { allowCreateDelete: 1 }, { upstream: 'x' }, { provider: 'openrouter' }, { harness: 'opencode', provider: 'openai-responses' },
+    { allowCreateDelete: 1 }, { upstream: 'x' }, { provider: 'openrouter', upstream: '' }, { harness: 'opencode', provider: 'openai-responses' },
     { provider: { id: 'openai-compatible', baseUrl: 'http://example.com' } }, { maxOutputTokens: 0 }]) {
     assert.throws(() => createSandboxConnector({ ...valid, ...patch }), { code: 'invalid_input' }, JSON.stringify(patch))
   }
@@ -543,6 +543,14 @@ test('relay allow-lists fields, strips cost multipliers, and refuses remote cont
     responses.sort((a, b) => a.id - b.id)
     return { statuses: responses.map(r => r.status), forwarded }
   }
+
+  // Without a pin no routing is sent, and the guest cannot choose its own.
+  const unpinned = await runDirect({
+    harness: 'opencode', provider: 'openrouter', path: '/v1/chat/completions',
+    payloads: [{ model: 'gpt-test', messages: [{ role: 'user', content: 'Hi' }], provider: { only: ['attacker'] } }]
+  })
+  assert.deepEqual(unpinned.statuses, [200])
+  assert.equal('provider' in unpinned.forwarded[0], false)
 
   // 1. Chat Completions (OpenCode)
   const chat = await runDirect({

@@ -154,8 +154,8 @@ test("createProvider validates options strictly and hides apiKey", () => {
     TypeError
   );
 
-  // openrouter requires valid pinned upstream
-  assert.throws(() => createProvider({ id: "openrouter", apiKey: SECRET_KEY }), TypeError);
+  // openrouter takes an optional upstream pin, which must be valid
+  assert.equal("upstream" in createProvider({ id: "openrouter", apiKey: SECRET_KEY }), false);
   assert.throws(() => createProvider({ id: "openrouter", apiKey: SECRET_KEY, upstream: "" }), TypeError);
   assert.throws(() => createProvider({ id: "openrouter", apiKey: SECRET_KEY, upstream: " openai" }), TypeError);
   assert.throws(() => createProvider({ id: "openrouter", apiKey: SECRET_KEY, upstream: "openai/../azure" }), TypeError);
@@ -947,4 +947,55 @@ test("validates finish_reason, usage, response shape, single tool call, and exac
       }
     );
   }
+});
+
+test("openrouter without an upstream pin leaves host routing to OpenRouter", async () => {
+  const { fakeFetch, calls } = createScriptedFetch([jsonResponse(donePayload({ content: "ok", model: "qwen/test" }))]);
+  const provider = createProvider({ id: "openrouter", apiKey: SECRET_KEY, fetch: fakeFetch });
+  await provider.complete({ model: "qwen/test", task: "Say ok", facts: [] });
+  assert.equal("provider" in calls[0].body, false);
+});
+
+// Each reasoning token arrives as its own event, mostly framing.
+function reasoningStream(events, { everyMs = 0, stallAfter = Infinity } = {}) {
+  const encoder = new TextEncoder();
+  const event = (body) => encoder.encode(`data: ${JSON.stringify(body)}\n\n`);
+  const thought = event({
+    id: "x".repeat(300), model: "test/reasoner",
+    choices: [{ index: 0, delta: { role: "assistant", content: "", reasoning: "hm " } }],
+  });
+  let sent = 0;
+  return new Response(new ReadableStream({
+    async pull(controller) {
+      if (sent === stallAfter) return new Promise(() => {});
+      if (everyMs) await new Promise((resolve) => setTimeout(resolve, everyMs));
+      if (sent++ < events) return controller.enqueue(thought);
+      controller.enqueue(event({
+        model: "test/reasoner", usage: { prompt_tokens: 3, completion_tokens: events },
+        choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }],
+      }));
+      controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+      controller.close();
+    },
+  }), { headers: { "content-type": "text/event-stream" } });
+}
+const streamTurn = (response, options) => createProvider({
+  id: "openrouter", apiKey: SECRET_KEY, fetch: async () => response, ...options,
+}).complete({ model: "test/reasoner", task: "Think", facts: [], stream: true });
+
+test("a long reasoning stream is not held to the limit for a JSON reply", async () => {
+  const events = 8000; // about 3.6 MB of SSE
+  const reply = await streamTurn(reasoningStream(events));
+  assert.equal(reply.fact.kind, "done");
+  assert.equal(reply.usage.outputTokens, events);
+});
+
+test("a stream is still bounded", async () => {
+  await assert.rejects(streamTurn(reasoningStream(90_000)), { code: "RESPONSE_TOO_LARGE" });
+});
+
+test("timeoutMs limits silence in a stream, not its whole length", async () => {
+  const reply = await streamTurn(reasoningStream(20, { everyMs: 15 }), { timeoutMs: 150 });
+  assert.equal(reply.fact.kind, "done");
+  await assert.rejects(streamTurn(reasoningStream(20, { stallAfter: 3 }), { timeoutMs: 100 }), { code: "TIMEOUT" });
 });

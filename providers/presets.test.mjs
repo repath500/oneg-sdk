@@ -2,13 +2,13 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createProvider, parseModelSpec, PROVIDER_PRESETS, SUPPORTED_PROVIDERS } from './index.mjs'
 
-test('model shorthand preserves nested names, tags and OpenRouter pins', () => {
+test('model shorthand preserves nested names and tags, and pins no OpenRouter upstream', () => {
   for (const [provider, model] of [['anthropic', 'claude-sonnet-4-6'], ['groq', 'llama-3.3-70b-versatile'],
     ['ollama', 'qwen2.5-coder:32b'], ['fireworks', 'accounts/fireworks/models/name']]) {
     assert.deepEqual(parseModelSpec(provider + '/' + model), { provider, model })
   }
   assert.deepEqual(parseModelSpec('openrouter/tencent/hy4.1-flash'),
-    { provider: 'openrouter', model: 'tencent/hy4.1-flash', upstream: 'tencent' })
+    { provider: 'openrouter', model: 'tencent/hy4.1-flash' })
   for (const spec of [null, 'unknown-provider/m', 'constructor/m', 'groq/', 'groq', 'openrouter/m', 'groq/a//b', 'groq/x\n']) {
     assert.throws(() => parseModelSpec(spec), TypeError)
   }

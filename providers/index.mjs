@@ -29,6 +29,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
+  MAX_STREAM_BYTES,
   ProviderError,
   isProviderError,
   postJson,
@@ -39,6 +40,7 @@ export {
   HARNESS_TOOLS,
   MAX_REQUEST_BYTES,
   MAX_RESPONSE_BYTES,
+  MAX_STREAM_BYTES,
   ProviderError,
   isProviderError,
 };
@@ -226,7 +228,8 @@ export function createProvider(options) {
   /** @type {string | undefined} */
   let pinnedUpstream;
   if (id === "openrouter") {
-    pinnedUpstream = validateUpstream(upstream);
+    // Without a pin, OpenRouter picks the host.
+    if (upstream !== undefined) pinnedUpstream = validateUpstream(upstream);
   } else if (upstream !== undefined) {
     throw new TypeError("upstream is only supported when id is 'openrouter'");
   }
@@ -368,7 +371,7 @@ export function createProvider(options) {
     // Other OpenAI-compatible servers may refuse a field they do not know.
     if (cacheKey && (id === "openai-direct" || id === "openrouter")) body.prompt_cache_key = cacheKey;
     if (promptCacheRetention) body.prompt_cache_retention = promptCacheRetention;
-    if (id === "openrouter") body.provider = { only: [pinnedUpstream], allow_fallbacks: false };
+    if (pinnedUpstream) body.provider = { only: [pinnedUpstream], allow_fallbacks: false };
     return body;
   }
 

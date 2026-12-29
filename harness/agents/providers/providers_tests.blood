@@ -527,7 +527,7 @@ test "all 16 vendor presets construct valid routes and execute through their wir
     assert presets.len() == 16u64
     for p in presets {
         let base_override: Option<str> = if p.base_url.len() == 0u64 { .Some("http://127.0.0.1:8080/v1") } else { .None }
-        let up: Option<str> = if p.requires_upstream { .Some("openai") } else { .None }
+        let up: Option<str> = if p.accepts_upstream { .Some("openai") } else { .None }
         let model = match p.codec {
             .GoogleGemini => "gemini-2.5-flash",
             _ => "test-model",
@@ -610,6 +610,26 @@ test "after HTTP 200 every decode/SSE/UTF-8/oversized failure is Ambiguous even 
         defer std.sync.Channel.release(move ch)
         assert (try harness.agents.Model.complete(make_req("m1"), ch)) is .Err(.Ambiguous { .. })
         assert http.ClientStubCtrl.request_count() == 1u64
+    }
+
+    // A long stream is not held to the 2 MiB limit for a JSON reply.
+    let padding = ": "
+    for _i in 0u64..128u64 { padding.push("abcdefgh") }
+    padding.push("\n\n")
+    let long_stream = ""
+    for _i in 0u64..5000u64 { long_stream.push(padding) }
+    long_stream.push("data: {\"model\":\"m1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"long\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let cfg_long = http.ClientStubConfig.empty()
+        .with_default_reply(stub_sse_reply(long_stream))
+    let h4 = RouterHandle.new(RouterConfig {
+        routes: [ProviderRoute { vendor: "openrouter", model: "m1", api_key: .Some(std.Redacted.new("k1")) }],
+    })?
+    defer h4.release()
+    provide { http.Client.Stub(move cfg_long), std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, ModelRouter(h4) } {
+        let ch = std.sync.Channel.new<str>(16u64)
+        defer std.sync.Channel.release(move ch)
+        let rep = harness.agents.Model.complete(make_req("m1"), ch)?
+        assert rep.text == "long"
     }
 
     // 3. Oversized SSE line (> SseLimits.max_line_bytes) after HTTP 200 -> Ambiguous (no failover)
@@ -811,7 +831,7 @@ test "single provider retries bounded 429/Connect errors, caps huge retry-after,
     let st = validate_router_config(RouterConfig {
         routes: [ProviderRoute { vendor: "openai-direct", model: "gpt-4.1", api_key: .Some(std.Redacted.new("k1")) }],
     })?
-    let built = build_http_request(st.routes[0u64], "gpt-4.1", make_req("gpt-4.1"), st.routes[0u64].api_key.clone())?
+    let built = build_http_request(st.routes[0u64], "gpt-4.1", make_req("gpt-4.1"), st.routes[0u64].api_key.clone(), DEFAULT_MAX_STREAM_BYTES)?
     assert built.timeout.headers_ms == 60000u64
     assert built.timeout.idle_ms == 60000u64
     assert built.timeout.total_ms == 600000u64

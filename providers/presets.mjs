@@ -29,11 +29,11 @@ export function parseModelSpec(spec) {
   const model = parts.join('/')
   if (!SUPPORTED_PROVIDERS.includes(provider) || !model || Buffer.byteLength(model) > 256 ||
       parts.some(part => !part || part === '.' || part === '..')) throw new TypeError('Invalid provider/model')
+  if (provider === 'openrouter' && parts.length < 2) throw new TypeError('Expected openrouter/author/model')
   if (provider === 'openrouter') {
     if (parts.length < 2 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(parts[0])) {
       throw new TypeError('Expected openrouter/upstream/model')
     }
-    return { provider, model, upstream: parts[0] }
   }
   return { provider, model }
 }

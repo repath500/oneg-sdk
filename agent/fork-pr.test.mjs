@@ -38,9 +38,9 @@ test('the MCP server reads its defaults from the environment', async () => {
     launchFn: async options => { launched = options; throw new Error('stop here') }
   })
   await assert.rejects(toolset.execute('cloud_agent_launch', { task: 't', files }), /stop here/)
-  assert.deepEqual([launched.model, launched.provider.id, launched.provider.upstream], ['tencent/hy4.1-flash', 'openrouter', 'tencent'])
+  assert.deepEqual([launched.model, launched.provider.id, launched.provider.upstream], ['tencent/hy4.1-flash', 'openrouter', undefined])
   await assert.rejects(toolset.execute('cloud_agent_launch', { task: 't', files, provider: 'openrouter', model: 'anthropic/claude-sonnet-5-6' }), /stop here/)
-  assert.deepEqual([launched.model, launched.provider.upstream], ['anthropic/claude-sonnet-5-6', 'anthropic'])
+  assert.deepEqual([launched.model, launched.provider.upstream], ['anthropic/claude-sonnet-5-6', undefined])
   await server.stop()
 })
 

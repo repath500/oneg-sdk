@@ -38,7 +38,7 @@ pub struct ProviderRoute {
     pub model: str = ""
     /// Optional custom base URL (required for `openai-compatible`, optional for compatible presets).
     pub base_url: Option<str> = .None
-    /// Required for `openrouter` (pinned upstream provider slug).
+    /// Optional pin for `openrouter`. Without one, OpenRouter picks the host.
     pub upstream: Option<str> = .None
     /// Optional override for the environment variable name holding the API key.
     pub key_env: Option<str> = .None
@@ -162,7 +162,7 @@ pub fn validate_router_config(move config: RouterConfig) -> RouterState fails { 
         let base_url = validate_base_url(raw_base)?
         let upstream: Option<str> = match r.upstream {
             .Some(u) => {
-                if !preset.requires_upstream {
+                if !preset.accepts_upstream {
                     fail .InvalidRequest { message: "upstream is only supported for openrouter" }
                 }
                 if !is_valid_upstream(u) {
@@ -170,12 +170,7 @@ pub fn validate_router_config(move config: RouterConfig) -> RouterState fails { 
                 }
                 .Some(move u)
             }
-            .None => {
-                if preset.requires_upstream {
-                    fail .InvalidRequest { message: "openrouter route requires an upstream provider slug" }
-                }
-                .None
-            }
+            .None => .None,
         }
         let key_env = match r.key_env {
             .Some(k) if k.len() > 0u64 => move k,
@@ -536,6 +531,7 @@ priv fn build_http_request(
     model: str,
     request: harness.agents.ModelRequest,
     api_key: Option<std.Redacted<str>>,
+    max_stream_bytes: u64,
 ) -> http.ClientRequest fails { harness.agents.ModelError } {
     let url = match route.preset.codec {
         .OpenAiChat => "${route.base_url}/chat/completions",
@@ -576,7 +572,7 @@ priv fn build_http_request(
             total_ms: route.total_timeout_ms,
             idle_ms: route.timeout_ms,
         })
-        .with_max_response_bytes(MAX_NON_STREAM_BYTES)
+        .with_max_response_bytes(if route.stream { max_stream_bytes } else { MAX_NON_STREAM_BYTES })
 
     let accept = if route.stream { "text/event-stream" } else { "application/json" }
     req = match try req.with_header("Accept", accept) {
@@ -806,7 +802,7 @@ priv fn execute_single_route(
         fail .InvalidRequest { message: "model must be a non-empty single-line string" }
     }
     let api_key = check_route_api_key(route)?
-    let req = build_http_request(route, model, request, api_key)?
+    let req = build_http_request(route, model, request, api_key, sse_limits.max_stream_bytes)?
 
     let opened = match try http.Client.open(req) {
         .Ok(resp) => move resp,

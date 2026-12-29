@@ -922,8 +922,7 @@ export function createAgentToolset(options = {}) {
       if (providerId && (providerId === 'openrouter' || detectEnvironment(env).providers[providerId])) wanted = providerId
     }
     const provider = resolveProviderConfigFromEnv(wanted, env, defaults)
-    const { model, upstream } = parseModelFor(spec, provider)
-    return { model, provider: provider.id === 'openrouter' && !provider.upstream && upstream ? { ...provider, upstream } : provider }
+    return { model: parseModelFor(spec, provider).model, provider }
   }
 
   async function runLaunch(args, signal, fork) {

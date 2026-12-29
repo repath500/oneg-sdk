@@ -9,7 +9,7 @@ Use this skill whenever the user wants to install, configure, or launch cloud co
 
 ## Cloudflare Workers
 
-Use `oneg-sdk/workers` with Wrangler's `nodejs_compat` flag. No native build is needed for an external CLI. Call `oneg(task, { harness, sandbox, provider, apiKey, model, files, writable, maxCalls, ctx, signal })` inside the request, reading secrets from bindings. OpenRouter also requires `upstream`. Vercel, Boat, Fly, Daytona and Modal require a preinstalled `sandbox.binary`. E2B can install pinned OpenCode or Codex. For AgentRed or Docker, use `createClient` from `oneg-sdk/client` with a Node Cloud Host. See `WORKERS.md` before using the Node instructions below.
+Use `oneg-sdk/workers` with Wrangler's `nodejs_compat` flag. No native build is needed for an external CLI. Call `oneg(task, { harness, sandbox, provider, apiKey, model, files, writable, maxCalls, ctx, signal })` inside the request, reading secrets from bindings. OpenRouter takes an optional `upstream` to pin one host. Vercel, Boat, Fly, Daytona and Modal require a preinstalled `sandbox.binary`. E2B can install pinned OpenCode or Codex. For AgentRed or Docker, use `createClient` from `oneg-sdk/client` with a Node Cloud Host. See `WORKERS.md` before using the Node instructions below.
 
 ## 1. Prerequisites & Build
 
@@ -41,7 +41,7 @@ npm install --no-save @vercel/sandbox@5.4.1 e2b@2.68.0
 Provider API keys **always stay on the host** and are never injected into sandboxes.
 
 - **Model provider (16 built-in — pick one or more):**
-  - `OPENROUTER_API_KEY` (OpenRouter — 300+ models, pinned upstream)
+  - `OPENROUTER_API_KEY` (OpenRouter — 300+ models; it picks the host unless you set `provider.upstream`)
   - `ANTHROPIC_API_KEY` (Anthropic Messages API)
   - `OPENAI_API_KEY` (OpenAI Chat Completions or Responses API)
   - `GOOGLE_API_KEY` or `GEMINI_API_KEY` (Google Gemini)

@@ -90,8 +90,9 @@ test "config file validation accepts valid config and rejects bad fields clearly
     assert (try parse_config_json("{\"bogus\":true}")) is .Err(_)
     // Unknown vendor rejected
     assert (try parse_config_json("{\"providers\":[{\"vendor\":\"not-a-vendor\"}]}")) is .Err(_)
-    // OpenRouter without upstream rejected
-    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"openrouter\"}]}")) is .Err(_)
+    // The OpenRouter upstream is an optional pin, checked when given
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"openrouter\"}]}")) is .Ok(_)
+    assert (try parse_config_json("{\"providers\":[{\"vendor\":\"openrouter\",\"upstream\":\"a b\"}]}")) is .Err(_)
     // Partial price card rejected
     assert (try parse_config_json("{\"providers\":[{\"vendor\":\"ollama\",\"input_micros_per_m\":100}]}")) is .Err(_)
     // Invalid strategy rejected

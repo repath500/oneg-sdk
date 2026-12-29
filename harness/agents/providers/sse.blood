@@ -7,7 +7,8 @@ namespace harness.agents.providers
 
 pub const DEFAULT_MAX_LINE_BYTES: u64 = 524288u64
 pub const DEFAULT_MAX_EVENT_BYTES: u64 = 1048576u64
-pub const DEFAULT_MAX_STREAM_BYTES: u64 = 4194304u64
+// Every reasoning token arrives in its own frame, so a stream is far larger than its reply.
+pub const DEFAULT_MAX_STREAM_BYTES: u64 = 33554432u64
 
 @derive(Copy, Eq, Show)
 pub enum SseError {

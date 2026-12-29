@@ -121,7 +121,7 @@ export declare const PROVIDER_PRESETS: Readonly<Record<ProviderPresetId, Readonl
 }>>>
 
 export declare const SUPPORTED_PROVIDERS: readonly ProviderId[]
-export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string, upstream?: string }
+export declare function parseModelSpec(spec: string): { provider: ProviderId, model: string }
 
 export interface AssistantContext {
   content?: string
@@ -193,7 +193,7 @@ export declare function createProvider(options: {
   /** An hour costs more to write, and pays off when turns are more than five minutes apart. */
   | { id: 'anthropic', apiKey: string, cacheTtl?: '5m' | '1h', upstream?: never, baseUrl?: never }
   | { id: 'vercel-gateway' | 'google', apiKey: string, upstream?: never, baseUrl?: never }
-  | { id: 'openrouter', apiKey: string, upstream: string, baseUrl?: never }
+  | { id: 'openrouter', apiKey: string, upstream?: string, baseUrl?: never }
   | { id: 'openai-compatible', baseUrl: string, apiKey?: string, upstream?: never }
   | { id: 'groq' | 'together' | 'deepseek' | 'xai' | 'fireworks' | 'mistral' | 'cerebras', apiKey: string, baseUrl?: string, upstream?: never }
   | { id: 'ollama' | 'lmstudio', apiKey?: string, baseUrl?: string, upstream?: never }

@@ -30,7 +30,7 @@ pub struct VendorPreset {
     pub fallback_key_env: str = ""
     pub requires_key: bool = true
     pub allows_custom_base_url: bool = false
-    pub requires_upstream: bool = false
+    pub accepts_upstream: bool = false
     pub use_max_tokens_field: bool = false
     pub extra_headers: Vec<(str, str)> = []
 }
@@ -175,7 +175,7 @@ pub fn all_vendor_presets() -> Vec<VendorPreset> {
         codec: .OpenAiChat,
         auth: .Bearer,
         key_env: "OPENROUTER_API_KEY",
-        requires_upstream: true,
+        accepts_upstream: true,
     })
     list.push(VendorPreset {
         id: "vercel-gateway",
@@ -309,7 +309,6 @@ pub fn lookup_vendor(id: str) -> Option<VendorPreset> {
 pub struct ParsedModelSpec {
     pub vendor: str
     pub model: str
-    pub upstream: Option<str>
 }
 
 pub fn has_control_or_space(s: str) -> bool {
@@ -416,7 +415,8 @@ pub fn validate_base_url(raw: str) -> str fails { harness.agents.ModelError } {
     raw[0u64..end].clone()
 }
 
-/// Parses `vendor/model` (or `openrouter/upstream/model`).
+/// Parses `vendor/model` (or `openrouter/author/model`). No upstream is taken from
+/// the name: a model's author is often not a host that OpenRouter can route to.
 pub fn parse_model_spec(spec: str) -> ParsedModelSpec fails { harness.agents.ModelError } {
     if spec.len() == 0u64 || has_control_or_space(spec) {
         fail .InvalidRequest { message: "expected provider/model" }
@@ -447,15 +447,10 @@ pub fn parse_model_spec(spec: str) -> ParsedModelSpec fails { harness.agents.Mod
     if vendor == "openrouter" {
         let sub = std.bytes.find_byte(model, 0u64, model.len(), 0x2fu8)
         if sub == 0u64 || sub >= model.len() {
-            fail .InvalidRequest { message: "expected openrouter/upstream/model" }
+            fail .InvalidRequest { message: "expected openrouter/author/model" }
         }
-        let up = model[0u64..sub].clone()
-        if !is_valid_upstream(up) {
-            fail .InvalidRequest { message: "invalid openrouter upstream" }
-        }
-        return ParsedModelSpec { vendor: move vendor, model: model.clone(), upstream: .Some(move up) }
     }
-    ParsedModelSpec { vendor: move vendor, model: model.clone(), upstream: .None }
+    ParsedModelSpec { vendor: move vendor, model: model.clone() }
 }
 
 test "all 16 vendors are registered as data with valid base URLs" {
@@ -475,12 +470,10 @@ test "parse_model_spec and URL validation" {
     let p1 = parse_model_spec("openrouter/tencent/hy4.1-flash")?
     assert p1.vendor == "openrouter"
     assert p1.model == "tencent/hy4.1-flash"
-    assert p1.upstream == .Some("tencent")
 
     let p2 = parse_model_spec("anthropic/claude-sonnet-4-6")?
     assert p2.vendor == "anthropic"
     assert p2.model == "claude-sonnet-4-6"
-    assert p2.upstream is .None
 
     assert (try validate_base_url("http://api.example.com/v1")) is .Err(_)
     assert (try validate_base_url("https://user:pass@api.example.com/v1")) is .Err(_)

@@ -91,7 +91,7 @@ export function registerRoute({
   requireValid(compactAboveBytes === undefined || (Number.isInteger(compactAboveBytes) && compactAboveBytes >= 1024), 'compactAboveBytes')
   requireValid(onExecOutput === undefined || typeof onExecOutput === 'function', 'onExecOutput')
   if (provider.id === 'openrouter') {
-    requireValid(text(provider.upstream, 128) && provider.upstream.trim(), 'pinned upstream')
+    requireValid(provider.upstream === undefined || (text(provider.upstream, 128) && provider.upstream.trim()), 'pinned upstream')
   }
   requireValid(within(modelCalls, 200) && within(maxOutputTokens, 65536) && within(wallSeconds, 3600) &&
     (rateLimitRetries === 0 || within(rateLimitRetries, 10)), 'limits')
@@ -222,7 +222,7 @@ export function registerRoute({
   }
   const spec = {
     harness: harnessSpec, sandbox: { id: sandbox.id },
-    provider: provider.id === 'openrouter' ? { id: provider.id, upstream: provider.upstream } : { id: provider.id },
+    provider: provider.id === 'openrouter' && provider.upstream ? { id: provider.id, upstream: provider.upstream } : { id: provider.id },
     model: { id: model, maxOutputTokens, ...(stream && { stream }), ...(preserveReasoning && { preserveReasoning }) },
     source: { repository, commit: commit ?? tree, tree },
     task: { text: task },

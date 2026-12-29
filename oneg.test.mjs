@@ -69,8 +69,7 @@ function scriptedProvider(steps, { id = 'openrouter', upstream = 'tencent' } = {
 test('parseModelString and parseSandboxString parse compact shorthands cleanly', () => {
   assert.deepEqual(parseModelString('openrouter/tencent/hy4.1-flash'), {
     providerId: 'openrouter',
-    model: 'tencent/hy4.1-flash',
-    upstream: 'tencent'
+    model: 'tencent/hy4.1-flash'
   })
   assert.deepEqual(parseModelString('anthropic/claude-sonnet-4-6'), {
     providerId: 'anthropic',
@@ -388,4 +387,22 @@ test('launch() supports Symbol.asyncDispose for automatic cleanup', async () => 
   assert.equal(res.outcome, 'succeeded')
   await job[Symbol.asyncDispose]()
   assert.equal(sandbox.stats.created, sandbox.stats.closed)
+})
+
+test('oneg() runs an OpenRouter model whose author is not a host, and pins only on request', async () => {
+  const bodies = []
+  const fetch = async (_url, init) => {
+    bodies.push(JSON.parse(init.body))
+    const chunk = { model: 'deepseek/test', usage: { prompt_tokens: 3, completion_tokens: 1 }, choices: [{ index: 0, delta: { content: 'Done.' }, finish_reason: 'stop' }] }
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+  }
+  for (const upstream of [undefined, 'azure']) {
+    const res = await oneg('Look', {
+      files: { 'a.txt': 'a\n' }, model: 'openrouter/deepseek/test', sandbox: mockSandbox('boat'),
+      provider: { id: 'openrouter', apiKey: 'sk-test', fetch, upstream }
+    })
+    assert.equal(res.ok, true)
+  }
+  assert.equal('provider' in bodies[0], false)
+  assert.deepEqual(bodies.at(-1).provider, { only: ['azure'], allow_fallbacks: false })
 })

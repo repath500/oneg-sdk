@@ -13,8 +13,8 @@ const provider = createProvider({
   id: "openai-direct", // see Wire Contract for the others
   apiKey: process.env.PROVIDER_API_KEY,
   fetch: globalThis.fetch, // optional (defaults to globalThis.fetch)
-  timeoutMs: 60_000,       // optional positive safe integer (default 60000)
-  upstream: undefined,     // required provider slug for "openrouter", rejected otherwise
+  timeoutMs: 60_000,       // optional (default 60000); for a stream, the longest silence
+  upstream: undefined,     // optional host pin for "openrouter", rejected otherwise
   baseUrl: undefined,      // required API root for "openai-compatible", rejected otherwise
   cacheTtl: undefined,     // "5m" (default) or "1h", "anthropic" only
   promptCacheRetention: undefined, // "in_memory" or "24h", OpenAI only
@@ -100,7 +100,7 @@ Additional named exports: `ProviderError`, `isProviderError`, `HARNESS_TOOLS`, `
 | --- | --- | --- |
 | `openai-direct` | `https://api.openai.com/v1/chat/completions` | Direct; `upstream` option is rejected. |
 | `vercel-gateway` | `https://ai-gateway.vercel.sh/v1/chat/completions` | Accepts a Gateway key or a short-lived project OIDC token. Gateway chooses the upstream. Sends `max_tokens`. |
-| `openrouter` | `https://openrouter.ai/api/v1/chat/completions` | Requires pinned `upstream` slug; sends `provider: { only: [upstream], allow_fallbacks: false }`. |
+| `openrouter` | `https://openrouter.ai/api/v1/chat/completions` | OpenRouter picks the host. With `upstream`, sends `provider: { only: [upstream], allow_fallbacks: false }`. |
 | `openai-compatible` | `<baseUrl>/chat/completions` | For vLLM, Ollama, LiteLLM and similar. `baseUrl` must be `https://`, or `http://` on `127.0.0.1` or `localhost`. `apiKey` is optional. Sends `max_tokens`. |
 | `anthropic` | `https://api.anthropic.com/v1/messages` | `x-api-key` and `anthropic-version: 2023-06-01`. Caches the tools and system prompt. `max_tokens` defaults to 16000. |
 | `openai-responses` | `https://api.openai.com/v1/responses` | Sends `store: false` and `strict: false` tools. |
@@ -129,7 +129,7 @@ Notes on reasoning:
 
 ## Bounds, Safety & Errors
 
-- **Bounded payloads:** `MAX_REQUEST_BYTES` (8 MiB, checked before `fetch`) and `MAX_RESPONSE_BYTES` (2 MiB, checked via `Content-Length` and streaming chunk count with reader cancellation).
+- **Bounded payloads:** `MAX_REQUEST_BYTES` (8 MiB, checked before `fetch`) and `MAX_RESPONSE_BYTES` (2 MiB for a JSON reply) or `MAX_STREAM_BYTES` (32 MiB for a stream), checked via `Content-Length` and chunk count with reader cancellation. A stream may run for 10 minutes, or `timeoutMs` if that is longer.
 - **Harness parity:** Validates `callId` (1–256 visible ASCII bytes, unique across history) and JSON object `args` (≤ 1 MiB, depth ≤ 32, ≤ 64 unique top-level keys, no duplicate top-level keys, no lone UTF-16 surrogates).
 - **No redirects, no retries:** `redirect: "error"` (or `"manual"` on Workers) plus explicit 3xx/`redirected` rejection; `fetch` is called at most once per `complete()`.
 - **No secret or response-text leaks:** `ProviderError` never includes `apiKey`, raw upstream error objects, `SyntaxError` snippets, or HTTP response body text.
