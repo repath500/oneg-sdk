@@ -11,6 +11,9 @@ const KEEP_TURNS = 4
 const MIN_RESULT_BYTES = 512
 /** A trim costs one cache miss, so it has to free at least this share of the limit. */
 const MIN_SAVING = 1 / 4
+/** With `trimLarge`, an old result above this is cut to its start and end. */
+const LARGE_RESULT_BYTES = 8192
+const PREVIEW_CHARS = 1024
 
 export const TRIMMED_RESULT = JSON.stringify({
   trimmed: true,
@@ -18,12 +21,29 @@ export const TRIMMED_RESULT = JSON.stringify({
 })
 const TRIMMED_BYTES = Buffer.byteLength(TRIMMED_RESULT)
 
-const EDITS = new Set(['apply_patch', 'write_file', 'delete_file'])
+const EDITS = new Set(['apply_patch', 'write_file', 'delete_file', 'move_file'])
 // Their output describes the whole workspace, so any accepted edit outdates it.
 const WORKSPACE_READS = new Set(['list', 'glob', 'search', 'exec', 'run_recipe'])
+/** The other built-in tools return little, or a listing that a repeat of the call replaces. */
+const SMALL_RESULTS = new Set([...EDITS, 'list', 'glob', 'search', 'run_recipe', 'submit_result'])
 
 function parse(args) {
   try { return JSON.parse(args) ?? {} } catch { return {} }
+}
+
+// A file that failed in a batch looks like { path, error }. File contents may hold
+// that text too, so look at the entries and not at the string.
+function hasFailedFile(result) {
+  const entries = parse(result)
+  return Array.isArray(entries) && entries.some(entry => entry?.error !== undefined)
+}
+
+function preview(result) {
+  const head = result.slice(0, PREVIEW_CHARS).toWellFormed()
+  const tail = result.slice(-PREVIEW_CHARS).toWellFormed()
+  return JSON.stringify({
+    trimmed: true, originalBytes: Buffer.byteLength(result), preview: `${head}\n[...]\n${tail}`
+  })
 }
 
 // The turn after which each call's output is obsolete. Walking backwards means
@@ -47,15 +67,13 @@ function findReplacements(turns) {
         // A batch goes only when every file in it has been replaced.
         staleAt = Math.min(paths.length ? Math.max(...replaced) : Infinity, repeatedAt.get(signature) ?? Infinity)
         const whole = args.startLine === undefined && args.endLine === undefined
-        if (!failed && whole) {
-          // One failed file in a batch looks like { path, error }.
-          const missing = name === 'read_many' && call.result.includes('"error":')
-          if (!missing) for (const path of paths) readAt.set(path, turn)
+        if (!failed && whole && !(name === 'read_many' && hasFailedFile(call.result))) {
+          for (const path of paths) readAt.set(path, turn)
         }
       } else if (WORKSPACE_READS.has(name)) {
         staleAt = Math.min(anyEditAt, repeatedAt.get(signature) ?? Infinity)
       } else if (EDITS.has(name) && !failed) {
-        editedAt.set(args.path, turn)
+        for (const path of name === 'move_file' ? [args.from, args.to] : [args.path]) editedAt.set(path, turn)
         anyEditAt = turn
       }
       if (!failed) repeatedAt.set(signature, turn)
@@ -71,26 +89,40 @@ function findReplacements(turns) {
  *
  * @param {Array<{ calls?: Array<{ name: string, args: string, result: string }> }>} turns
  * @param {number} limit
+ * @param {{ minSaving?: number, trimLarge?: boolean }} [options] `trimLarge` also cuts old
+ *   results that are still current, once removing the obsolete ones is not enough.
  * @returns {number} bytes removed
  */
-export function compactTurns(turns, limit) {
+export function compactTurns(turns, limit, { minSaving = MIN_SAVING, trimLarge = false } = {}) {
   const sizes = turns.map(({ calls = [] }) =>
     calls.reduce((sum, { args, result }) => sum + Buffer.byteLength(args) + Buffer.byteLength(result), 0))
   if (sizes.reduce((sum, size) => sum + size, 0) <= limit) return 0
 
-  let candidates = findReplacements(turns).filter(({ staleAt, bytes }) =>
-    staleAt !== Infinity && bytes >= MIN_RESULT_BYTES)
+  const calls = findReplacements(turns)
+  let obsolete = calls.filter(({ staleAt, bytes }) => staleAt !== Infinity && bytes >= MIN_RESULT_BYTES)
+  let large = trimLarge
+    ? calls.filter(({ call, bytes }) => bytes > LARGE_RESULT_BYTES && !SMALL_RESULTS.has(call.name))
+      .map(entry => ({ ...entry, short: preview(entry.call.result) }))
+    : []
   let live = 0
   let removed = 0
-  for (let last = 0; last < turns.length && candidates.length; last++) {
+  for (let last = 0; last < turns.length && (obsolete.length || large.length); last++) {
     live += sizes[last]
     if (live <= limit) continue
-    const ready = ({ turn, staleAt }) => staleAt <= last && turn <= last - KEEP_TURNS
-    const stale = candidates.filter(ready)
-    const saving = stale.reduce((sum, { bytes }) => sum + bytes - TRIMMED_BYTES, 0)
-    if (saving < limit * MIN_SAVING) continue
+    const old = ({ turn }) => turn <= last - KEEP_TURNS
+    const stale = obsolete.filter(entry => entry.staleAt <= last && old(entry))
+    const gone = new Set(stale.map(({ call }) => call))
+    let saving = stale.reduce((sum, { bytes }) => sum + bytes - TRIMMED_BYTES, 0)
+    const cut = live - saving > limit ? large.filter(entry => old(entry) && !gone.has(entry.call)) : []
+    saving += cut.reduce((sum, { bytes, short }) => sum + bytes - Buffer.byteLength(short), 0)
+    if (saving < limit * minSaving) continue
     for (const { call } of stale) call.result = TRIMMED_RESULT
-    candidates = candidates.filter(entry => !ready(entry))
+    for (const { call, short } of cut) {
+      call.result = short
+      gone.add(call)
+    }
+    obsolete = obsolete.filter(({ call }) => !gone.has(call))
+    large = large.filter(({ call }) => !gone.has(call))
     live -= saving
     removed += saving
   }

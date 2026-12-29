@@ -1,8 +1,13 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs'
 import { createClient, isCloudAgentError } from './index.mjs'
+import { UsageError, localUsage, runLocal } from './local.mjs'
 
-const usage = `oneg plan <spec.json>
+const usage = `${localUsage}
+
+With a server (CLOUD_AGENT_URL and CLOUD_AGENT_TOKEN):
+
+oneg plan <spec.json>
 oneg start <plan-id> <digest> <launch-key>
 oneg recover <launch-key>
 oneg list [phase]
@@ -15,6 +20,37 @@ oneg patch <run-id>
 oneg handoff <run-id> <spec.json> <launch-key>
 oneg interrupt <run-id> <operation-id>
 oneg cancel <run-id>`
+
+const COMMANDS = ['plan', 'start', 'recover', 'list', 'inspect', 'events', 'stream', 'wait', 'result', 'patch', 'handoff', 'interrupt', 'cancel']
+
+// A single bare word is more likely a mistyped command than a task, and a run costs
+// money. `oneg run <word>` still accepts one.
+function isTask([first, ...rest]) {
+  if (first === 'run') return true
+  if (process.env.CLOUD_AGENT_URL || !first || first === '--help' || COMMANDS.includes(first)) return false
+  return [first, ...rest].some(argument => /\s/.test(argument.trim()) && !argument.startsWith('--'))
+}
+
+async function local(args) {
+  const controller = new AbortController()
+  // The first Ctrl-C cancels the run and closes its sandbox. The second one quits.
+  const stop = () => { process.stderr.write('\nCancelling. Press Ctrl-C again to quit at once.\n'); controller.abort() }
+  process.once('SIGINT', stop)
+  process.once('SIGTERM', stop)
+  try {
+    return await runLocal(args, { signal: controller.signal })
+  } catch (error) {
+    if (error instanceof UsageError) {
+      console.error(`${error.message}\nSee oneg --help`)
+      return 2
+    }
+    console.error(error?.message ?? 'The run failed')
+    return controller.signal.aborted ? 6 : 5
+  } finally {
+    process.off('SIGINT', stop)
+    process.off('SIGTERM', stop)
+  }
+}
 
 const print = data => process.stdout.write(JSON.stringify(data) + '\n')
 async function main([command, value, ...args]) {
@@ -83,8 +119,9 @@ async function main([command, value, ...args]) {
   return 0
 }
 
+const args = process.argv.slice(2)
 try {
-  process.exitCode = await main(process.argv.slice(2))
+  process.exitCode = isTask(args) ? await local(args[0] === 'run' ? args.slice(1) : args) : await main(args)
 } catch (cause) {
   const api = isCloudAgentError(cause)
   console.error(JSON.stringify({ code: api ? cause.code : 'INVALID_INPUT', status: api ? cause.status : undefined }))

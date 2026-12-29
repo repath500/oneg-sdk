@@ -1,17 +1,48 @@
 import { DatabaseSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
+import { createTelemetry } from './otel.mjs'
+import { createStore } from './store.mjs'
 import { emit, error, id, reply, summary, transport } from './transport.mjs'
 import { registerRoute, registerTemplate } from './workspace.mjs'
-import { dispatch, finish, prepare, settle } from './worker.mjs'
+import { bootDevGuest, dispatch, finish, prepare, replayEdits, reportTools, settle } from './worker.mjs'
 
 const reject = code => reply({ ready: false, resourcesAllocated: false, issues: [{ code, path: '/' }] })
+// One model turn holds at most 32 calls, then one step asks for the next turn.
+const MAX_LOCAL_STEPS = 64
+const BUILTIN_TOOLS = new Set([
+  'read', 'read_many', 'list', 'search', 'glob', 'apply_patch', 'write_file', 'delete_file', 'move_file', 'run_recipe', 'exec'
+])
+
+// The part of a turn's context that any provider can read. Reasoning and native
+// content are signed or encoded by the vendor that wrote them.
+const portable = ({ content, callIds, toolArguments }) => ({
+  ...(content && { content }), ...(callIds && { callIds }), ...(toolArguments && { toolArguments })
+})
+
+// Cuts a history at the end of a model turn. A turn is one response of the model,
+// with the results of every call in it.
+function keepTurns(facts, { atFactIndex, atStep }) {
+  const ends = []
+  let turns = 0
+  facts.forEach((fact, i) => {
+    if (fact.kind === 'call' || fact.kind === 'model_error') turns++
+    // The turn goes on while another call of the same response follows.
+    if (fact.kind !== 'done' && fact.kind !== 'call' && fact.kind !== 'next_call' && facts[i + 1]?.kind !== 'next_call') {
+      ends.push({ count: i + 1, turns })
+    }
+  })
+  const kept = ends.findLast(end => atStep !== undefined ? end.turns <= atStep : end.count <= (atFactIndex ?? Infinity))
+  return { facts: facts.slice(0, kept?.count ?? 0), turns: kept?.turns ?? 0 }
+}
 const progress = run => run && ({ ...summary(run), generation: run.generation, pending: run.pending })
 
 // A trusted process registers complete routes and/or reusable policy templates.
 // Requests can select a route or instantiate a registered template within its
 // policy bounds, but cannot install adapters or widen allowed commands/limits.
 // onDelta receives live provisional text. It is never journaled or replayed.
-export function createCloudHost({ database = ':memory:', routes = [], templates = [], onDelta }) {
+// synchronous 'NORMAL' survives a process crash. 'FULL' also survives power loss,
+// at the cost of one disk flush a commit.
+export function createCloudHost({ database = ':memory:', routes = [], templates = [], synchronous = 'NORMAL', onDelta, telemetry: exporter }) {
   if (!Array.isArray(routes) || !Array.isArray(templates) || (!routes.length && !templates.length)) {
     throw new TypeError('Expected registered routes or templates')
   }
@@ -25,6 +56,8 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
   if (new Set(templateList.map(t => t.id)).size !== templateList.length) {
     throw new TypeError('Ambiguous templates')
   }
+  if (!['NORMAL', 'FULL'].includes(synchronous)) throw new TypeError("Expected synchronous 'NORMAL' or 'FULL'")
+  const telemetry = createTelemetry(exporter)
   const active = new Map()
   const devGuests = new Map()
   const subscribers = new Map()
@@ -32,23 +65,17 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
   db.exec(`
     PRAGMA busy_timeout = 3000;
     PRAGMA journal_mode = WAL;
-    PRAGMA synchronous = FULL;
+    PRAGMA synchronous = ${synchronous};
     CREATE TABLE IF NOT EXISTS cloud_plans (id TEXT PRIMARY KEY, digest TEXT, expires INTEGER);
-    CREATE TABLE IF NOT EXISTS cloud_runs (id TEXT PRIMARY KEY, launchKey TEXT UNIQUE, state TEXT);
   `)
   const stmtBegin = db.prepare('BEGIN IMMEDIATE')
   const stmtCommit = db.prepare('COMMIT')
   const stmtRollback = db.prepare('ROLLBACK')
-  const stmtRead = db.prepare('SELECT state FROM cloud_runs WHERE id = ?')
-  const stmtByKey = db.prepare('SELECT state FROM cloud_runs WHERE launchKey = ?')
-  const stmtListRuns = db.prepare('SELECT state FROM cloud_runs')
+  let store
+  store = createStore(db, atomic)
+  const { read, save, getByKey } = store
   const stmtSavedPlan = db.prepare('SELECT * FROM cloud_plans WHERE id = ?')
-  const stmtUpdate = db.prepare('UPDATE cloud_runs SET state = ? WHERE id = ?')
   const stmtInsertPlan = db.prepare('INSERT INTO cloud_plans VALUES (?, ?, ?)')
-  const stmtInsertRun = db.prepare('INSERT INTO cloud_runs VALUES (?, ?, ?)')
-  const decode = row => row && JSON.parse(row.state)
-  const read = runId => decode(stmtRead.get(runId))
-  const getByKey = key => decode(stmtByKey.get(key))
   const savedPlan = planId => stmtSavedPlan.get(planId)
 
   function notify(runId, events) {
@@ -83,6 +110,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       return result
     } catch (cause) {
       stmtRollback.run()
+      store?.forget()
       throw cause
     }
   }
@@ -94,11 +122,25 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       const before = current.events.length
       change(current)
       emitted = current.events.slice(before)
-      stmtUpdate.run(JSON.stringify(current), runId)
+      save(current)
       return current
     })
     if (emitted.length) notify(runId, emitted)
+    // A guest that is still open adds its cleanup to the journal first.
+    if (emitted.length && run.result && !devGuests.has(runId)) report(runId)
     return run
+  }
+
+  // Send the trace of a finished run once. Content leaves the host only on request.
+  function report(runId) {
+    if (!telemetry) return
+    const run = store.meta(runId)
+    const events = []
+    for (let page; !page || page.hasMore;) {
+      page = store.page(runId, events.length, 200)
+      events.push(...page.events)
+    }
+    telemetry.record({ run, events, facts: telemetry.captureContent ? read(runId).facts : [] })
   }
   function resolveSpecRoute(spec) {
     const exact = catalog.find(entry => isDeepStrictEqual(entry.spec, spec))
@@ -134,18 +176,20 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     stmtInsertPlan.run(planId, route.hash, Date.now() + 300000)
     return getPlan(planId)
   }
-  function insert(route, planId, key, extra = {}) {
+  function insert(route, planId, key, extra = {}, modelCalls = 0) {
     const run = {
       id: id('run'), attemptId: id('attempt'), sessionId: id('session'), phase: 'accepted',
       planId, digest: route.hash, row: route.row, facts: [], events: [],
       base: route.source, files: route.source, generation: 0, cleanup: 'not_started',
       deadline: Date.now() + route.spec.limits.wallSeconds * 1000,
-      usage: { modelCalls: 0, inputTokens: 0, outputTokens: 0, inferenceMicrosUSD: route.pricing ? 0 : null },
+      usage: { modelCalls, inputTokens: 0, outputTokens: 0, inferenceMicrosUSD: route.pricing ? 0 : null },
       scope: { source: route.spec.source, policy: route.spec.policy, task: route.spec.task },
+      engine: { provider: route.spec.provider.id, model: route.spec.model.id, sandbox: route.spec.sandbox.id },
       ...extra
     }
-    emit(run, 'run.accepted', { row: route.row, ...(run.continuedFrom && { continuedFrom: run.continuedFrom }) })
-    stmtInsertRun.run(run.id, key, JSON.stringify(run))
+    emit(run, 'run.accepted', { row: route.row, ...(run.continuedFrom && { continuedFrom: run.continuedFrom }),
+      ...(run.forkedFrom && { forkedFrom: run.forkedFrom }) })
+    save(run, key)
     return run
   }
   function start(body, key) {
@@ -176,31 +220,16 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     if (!Number.isSafeInteger(rawLimit) || rawLimit < 1 || rawLimit > 200) {
       throw new TypeError('limit must be an integer between 1 and 200')
     }
-    const rows = stmtListRuns.all()
-    const runs = []
-    for (const row of rows) {
-      const run = JSON.parse(row.state)
-      if (phaseFilter && run.phase !== phaseFilter) continue
-      runs.push({
-        ...summary(run),
-        generation: run.generation,
-        ...(run.result?.outcome && { outcome: run.result.outcome }),
-        ...(run.continuedFrom && { continuedFrom: run.continuedFrom })
-      })
-      if (runs.length >= rawLimit) break
-    }
+    const runs = store.list(phaseFilter, rawLimit).map(run => ({
+      ...summary(run),
+      generation: run.generation,
+      ...(run.result?.outcome && { outcome: run.result.outcome }),
+      ...(run.continuedFrom && { continuedFrom: run.continuedFrom })
+    }))
     return { runs }
   }
 
-  function listActiveRuns() {
-    const rows = stmtListRuns.all()
-    const out = []
-    for (const row of rows) {
-      const run = JSON.parse(row.state)
-      if (run.phase !== 'finished' && !run.pending) out.push(summary(run))
-    }
-    return out
-  }
+  const listActiveRuns = () => store.active().map(summary)
 
   // Continue a stopped run on another registered route. Only host-journaled
   // files move. Provider transcripts, guest state and call IDs never do. The
@@ -218,6 +247,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       const from = read(runId)
       if (!from?.result) throw new Error('Only a finished run can be handed off')
       if (from.result.outcome === 'succeeded') throw new Error('Run already succeeded')
+      if (from.workspace || route.workspace) throw new Error('A run whose files live in a sandbox cannot be handed off')
       const { source, policy, task } = route.spec
       const same = isDeepStrictEqual(from.base, route.source) && from.scope &&
         isDeepStrictEqual(from.scope, { source, policy, task })
@@ -225,6 +255,55 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       return progress(insert(route, null, key, {
         continuedFrom: runId, files: from.files, generation: from.generation
       }))
+    })
+  }
+
+  // Start a new run from any point of an earlier one, on the same route or another
+  // one with the same source. The kept part of the journal is copied, so the model
+  // continues the conversation, and the files are rebuilt from the edits in it.
+  function fork(runId, { atFactIndex, atStep, spec, idempotencyKey: key, hint } = {}) {
+    if (typeof key !== 'string' || !/^[!-~]{1,200}$/.test(key)) throw new TypeError('Expected idempotencyKey')
+    for (const [name, value] of Object.entries({ atFactIndex, atStep })) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new TypeError(`${name} must be a non-negative integer`)
+    }
+    if (atFactIndex !== undefined && atStep !== undefined) throw new TypeError('Pass atFactIndex or atStep, not both')
+    if (hint !== undefined && (typeof hint !== 'string' || !hint.trim() || !hint.isWellFormed() || Buffer.byteLength(hint) > 16384)) {
+      throw new TypeError('hint must be a non-empty string of at most 16 KiB')
+    }
+    const request = JSON.stringify([runId, atFactIndex ?? null, atStep ?? null, hint ?? null])
+    return atomic(() => {
+      const from = read(runId)
+      if (!from) throw new Error('Unknown run')
+      const route = spec === undefined ? byHash.get(from.digest) : resolveSpecRoute(spec)
+      if (!route) throw new Error('Route not registered')
+      const prior = getByKey(key)
+      if (prior) {
+        if (prior.forkRequest !== request || prior.digest !== route.hash) throw new Error('Launch key already bound')
+        return progress(prior)
+      }
+      if (from.workspace || route.workspace || route.external) throw new Error('Only a run whose files are in the journal can be forked')
+      if (!isDeepStrictEqual(from.base, route.source)) throw new Error('Route differs in source files')
+
+      const { facts, turns } = keepTurns(from.facts, { atFactIndex, atStep })
+      const known = new Set(route.externalToolNames)
+      for (const { kind, name } of facts) {
+        if (kind !== 'result' && name && !BUILTIN_TOOLS.has(name) && !known.has(name)) {
+          throw new Error(`The new route lacks the tool '${name}' that the kept history uses`)
+        }
+      }
+      if (turns >= route.spec.limits.modelCalls) throw new Error('The kept history already uses every model call of the route')
+      const start = store.start(runId)
+      const { files, edits } = replayEdits(start, facts)
+      const seeded = !isDeepStrictEqual(start, from.base)
+      const { engine } = from
+      const sameModel = engine?.provider === route.spec.provider.id && engine?.model === route.spec.model.id
+      const turnContext = Object.fromEntries(facts.filter(({ callId }) => from.turnContext?.[callId])
+        .map(({ callId }) => [callId, sameModel ? from.turnContext[callId] : portable(from.turnContext[callId])]))
+      if (hint) facts.push({ kind: 'steer', callId: '', name: '', args: hint })
+      return progress(insert(route, null, key, {
+        facts, turnContext, start: seeded ? start : route.source, files: edits || seeded ? files : route.source, generation: edits + (seeded ? 1 : 0),
+        forkRequest: request, forkedFrom: { runId, facts: facts.length - (hint ? 1 : 0), modelCalls: turns }
+      }, turns))
     })
   }
 
@@ -303,11 +382,13 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
   function prepareNext(state) {
     const route = byHash.get(state.digest)
     if (!route) { finish(state, 'interrupted', 'route_changed'); return undefined }
+    // Edits that only the sandbox had are gone when it is, for instance after a restart.
+    if (state.workspace?.open && !devGuests.has(state.id)) { finish(state, 'interrupted', 'workspace_lost'); return undefined }
     try { return prepare(state, route) } catch { finish(state, 'failed', 'engine_error'); return undefined }
   }
 
   function advanceToAsync(state) {
-    for (let i = 0; i < 16 && !state.result && !state.pending; i++) {
+    for (let i = 0; i < MAX_LOCAL_STEPS && !state.result && !state.pending; i++) {
       const intent = prepareNext(state)
       if (intent) return intent
     }
@@ -336,9 +417,9 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     const dev = devHandle(runId)
     // Pre-warm the dev sandbox in parallel with the first model call so exec()
     // or verifyMode === 'reuse' starts immediately with zero cold-boot wait.
-    if (intent.kind === 'model' && route?.prewarmSandbox && (route.exec || route.verifyMode === 'reuse') && run.usage.modelCalls === 1 && !devGuests.has(runId)) {
-      const remaining = Math.max(1000, run.deadline - Date.now())
-      dev.prewarm(() => route.create({ runId: run.id + '-dev', timeoutMs: remaining, signal: controller.signal }))
+    const usesDev = route?.exec || route?.verifyMode === 'reuse' || route?.workspace
+    if (intent.kind === 'model' && route?.prewarmSandbox && usesDev && run.usage.modelCalls === 1 && !devGuests.has(runId)) {
+      dev.prewarm(() => bootDevGuest(run, route, controller.signal))
     }
     let response
     try {
@@ -366,10 +447,11 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       if (current.result) current.result.cleanup = merged
       emit(current, 'sandbox.cleanup', { status })
       emitted = current.events.slice(before)
-      stmtUpdate.run(JSON.stringify(current), runId)
+      save(current)
       return current
     })
     if (emitted.length) notify(runId, emitted)
+    report(runId)
     return updated
   }
 
@@ -381,11 +463,13 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       if (state.pending) return
       intent = prepareNext(state)
     })
+    await reportTools(run, byHash.get(run?.digest))
     if (!intent) return progress(await ensureDevClosed(runId, run))
     const { response, route } = await executeIntent(runId, run, intent)
     const settled = update(runId, state => {
       if (state.pending?.id === intent.id) settle(state, response, route)
     })
+    await reportTools(settled, route)
     return progress(await ensureDevClosed(runId, settled))
   }
 
@@ -398,7 +482,10 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
       if (state.pending) return
       intent = advanceToAsync(state)
     })
-    for (let i = 0; i < 512; i++) {
+    await reportTools(run, byHash.get(run?.digest))
+    // Enough for a long run whose every turn queues several sandbox or external calls.
+    const ceiling = Math.max(512, (byHash.get(run?.digest)?.spec.limits.modelCalls ?? 0) * 32)
+    for (let i = 0; i < ceiling; i++) {
       if (!intent) return progress(await ensureDevClosed(runId, run))
       const current = intent
       const { response, route } = await executeIntent(runId, run, current)
@@ -407,6 +494,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
         if (state.pending?.id === current.id) settle(state, response, route)
         if (!state.result && !state.pending) intent = advanceToAsync(state)
       })
+      await reportTools(run, route)
       if (!run || run.phase === 'finished') return progress(await ensureDevClosed(runId, run))
       if (!intent && run.pending) return progress(run)
     }
@@ -417,7 +505,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     if (active.has(runId)) throw new Error('Operation still running')
     const res = progress(update(runId, state => {
       if (!state.pending || state.pending.id !== operationId) throw new Error('Operation mismatch')
-      if (!['model', 'reads'].includes(state.pending.kind)) state.cleanup = 'unknown'
+      if (!['model', 'reads', 'hook'].includes(state.pending.kind)) state.cleanup = 'unknown'
       finish(state, 'interrupted', 'worker_lost')
     }))
     if (devGuests.has(runId)) void closeDevGuest(runId)
@@ -426,20 +514,23 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
 
   return {
     specs: catalog.map(route => structuredClone(route.spec)),
-    fetch: transport({ plan, start, read, listRuns, getPlan, getByKey, cancel, handoff, interrupt }),
+    fetch: transport({ plan, start, read: store.meta, page: store.page, listRuns, getPlan, getByKey, cancel, handoff, interrupt }),
     step,
+    listRuns,
     handoff,
+    fork,
     drain,
     interrupt,
     subscribe,
     listActiveRuns,
     getFiles(runId) {
-      const run = read(runId)
-      return run ? { ...run.files } : undefined
+      const files = store.head(runId)
+      return files && { ...files }
     },
     getBaseFiles(runId) {
-      const run = read(runId)
-      return run ? { ...run.base } : undefined
+      // A sandbox workspace journals only the files that changed.
+      const files = store.meta(runId)?.workspace?.before ?? store.base(runId)
+      return files && { ...files }
     },
     close() {
       if (active.size) throw new Error('Wait for pending operations before closing')
@@ -449,6 +540,7 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     async shutdown() {
       if (active.size) throw new Error('Wait for pending operations before closing')
       await Promise.allSettled([...devGuests.keys()].map(id => closeDevGuest(id)))
+      await telemetry?.flush()
       db.close()
     }
   }

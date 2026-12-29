@@ -5,6 +5,25 @@ export type JsonSchema = Record<string, unknown>
 export interface ToolExecutionOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  /** The rest is set when a run calls the tool. */
+  runId?: string
+  callId?: string
+  /** Time left for the whole run. */
+  remainingMs?: number
+  /** The files as they are now. Do not change the object. */
+  files?: Readonly<Record<string, string>>
+  /** The original source, when the files live in the sandbox. */
+  workspace?: unknown
+  purse?: Purse
+}
+
+/** The run's budget, in millionths of a US dollar, for a tool that calls models itself. */
+export interface Purse {
+  /** Sets an amount aside and returns what was granted, which may be less, or Infinity without a limit. */
+  take(wanted?: number): number
+  /** Gives back what was not used of a grant. */
+  settle(granted: number, used: number): void
+  readonly spent: number
 }
 
 export class ToolError extends Error {
@@ -86,13 +105,26 @@ export interface McpClient {
 
 export function connectMcpServer(config: McpServerConfig): Promise<McpClient>
 
-export interface GitHubToolsConfig {
+export interface GitHubApiConfig {
   token: string
-  allowedRepos: string[]
-  allowWrite?: boolean
   apiBaseUrl?: string
   fetch?: FetchLike
   timeoutMs?: number
+}
+
+/** A bounded GitHub REST client. It refuses redirects and removes the token from errors. */
+export interface GitHubApi {
+  request(method: string, path: string, options?: {
+    query?: Record<string, string | number | boolean | undefined>, body?: unknown, signal?: AbortSignal, timeoutMs?: number
+  }): Promise<any>
+  readonly secrets: readonly string[]
+}
+
+export function createGitHubApi(config: GitHubApiConfig): GitHubApi
+
+export interface GitHubToolsConfig extends GitHubApiConfig {
+  allowedRepos: string[]
+  allowWrite?: boolean
   maxResultBytes?: number
 }
 

@@ -106,7 +106,7 @@ function validateRepoPath(filePath) {
   return segments.map((s) => encodeURIComponent(s)).join('/')
 }
 
-function validateGitRef(ref, label = 'ref') {
+export function validateGitRef(ref, label = 'ref') {
   if (
     typeof ref !== 'string' ||
     ref.length === 0 ||
@@ -126,7 +126,7 @@ function validateGitRef(ref, label = 'ref') {
   return ref
 }
 
-function encodeRefPath(ref) {
+export function encodeRefPath(ref) {
   return ref.split('/').map((s) => encodeURIComponent(s)).join('/')
 }
 
@@ -169,19 +169,11 @@ function createReadOnlySet(values) {
 }
 
 /**
- * Creates host-side GitHub REST API tools strictly scoped to `allowedRepos`.
- * The token stays exclusively inside this closure and is redacted from errors.
+ * A bounded GitHub REST client. It refuses redirects, so the token cannot follow
+ * one to another host, and removes the token from every error.
  */
-export function createGitHubTools(config) {
-  if (!isPlainObject(config)) {
-    throw new TypeError('config must be a plain object')
-  }
+export function createGitHubApi(config) {
   const token = validateSecret(config.token, 'token')
-  const allowlist = validateAllowedRepos(config.allowedRepos)
-  const allowWrite = config.allowWrite === undefined ? false : Boolean(config.allowWrite)
-  if (config.allowWrite !== undefined && typeof config.allowWrite !== 'boolean') {
-    throw new TypeError('allowWrite must be a boolean')
-  }
   const apiBaseUrl = validateEndpointUrl(config.apiBaseUrl ?? DEFAULT_API_BASE_URL, 'apiBaseUrl', {
     stripTrailingSlash: true,
   })
@@ -190,11 +182,6 @@ export function createGitHubTools(config) {
     throw new TypeError('fetch must be a function')
   }
   const defaultTimeoutMs = validateTimeoutMs(config.timeoutMs, 'timeoutMs', DEFAULT_TIMEOUT_MS)
-  const maxResultBytes = validatePositiveInt(config.maxResultBytes, 'maxResultBytes', {
-    min: 256,
-    max: 4 * 1024 * 1024,
-    fallback: DEFAULT_MAX_RESULT_BYTES,
-  })
   const secrets = [token]
 
   async function ghRequest(method, path, { query, body, signal, timeoutMs } = {}) {
@@ -310,6 +297,29 @@ export function createGitHubTools(config) {
     }
   }
 
+  return { request: ghRequest, secrets }
+}
+
+/**
+ * Creates host-side GitHub REST API tools strictly scoped to `allowedRepos`.
+ * The token stays exclusively inside this closure and is redacted from errors.
+ */
+export function createGitHubTools(config) {
+  if (!isPlainObject(config)) {
+    throw new TypeError('config must be a plain object')
+  }
+  validateSecret(config.token, 'token')
+  const allowlist = validateAllowedRepos(config.allowedRepos)
+  const allowWrite = config.allowWrite === undefined ? false : Boolean(config.allowWrite)
+  if (config.allowWrite !== undefined && typeof config.allowWrite !== 'boolean') {
+    throw new TypeError('allowWrite must be a boolean')
+  }
+  const { request: ghRequest, secrets } = createGitHubApi(config)
+  const maxResultBytes = validatePositiveInt(config.maxResultBytes, 'maxResultBytes', {
+    min: 256,
+    max: 4 * 1024 * 1024,
+    fallback: DEFAULT_MAX_RESULT_BYTES,
+  })
   function formatBounded(value) {
     const serialized = typeof value === 'string' ? value : JSON.stringify(value)
     return boundJsonResult(redactSecrets(serialized, secrets), maxResultBytes)

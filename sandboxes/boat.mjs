@@ -21,6 +21,7 @@ import {
 } from "./common.mjs";
 
 const PROVIDER_ID = "boat";
+const WRITE_CONCURRENCY = 16;
 const DEFAULT_BASE_URL = "https://boat.dev/api/v1";
 const DEFAULT_WORKSPACE_BASE_DIR = "/tmp/cloud-agent-runs";
 const BOAT_SIZES = Object.freeze(["small", "default", "large", "xlarge"]);
@@ -362,13 +363,23 @@ export function createBoatSandboxDriver(options) {
               }
             }
 
-            await Promise.all(
-              entries.map((entry) =>
-                apiRequest("PUT", `/sandboxes/${encodeURIComponent(sandboxId)}/files`, {
-                  body: { path: entry.absPath, content: entry.content, encoding: "utf8" },
-                })
-              )
-            );
+            // Boat takes one file per request. A cap keeps a large upload under its
+            // rate limit, and the first failure stops the rest.
+            let next = 0;
+            const upload = async () => {
+              while (next < entries.length) {
+                const entry = entries[next++];
+                try {
+                  await apiRequest("PUT", `/sandboxes/${encodeURIComponent(sandboxId)}/files`, {
+                    body: { path: entry.absPath, content: entry.content, encoding: "utf8" },
+                  });
+                } catch (err) {
+                  next = entries.length;
+                  throw err;
+                }
+              }
+            };
+            await Promise.all(Array.from({ length: Math.min(WRITE_CONCURRENCY, entries.length) }, upload));
           } catch (err) {
             throw sanitizeError(err, {
               provider: PROVIDER_ID,

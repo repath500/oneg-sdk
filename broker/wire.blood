@@ -21,11 +21,17 @@ pub struct File {
 
 @std.Json(deny_unknown_fields)
 @derive(std.Json, Copy)
-pub struct ListArgs {}
+pub struct ListArgs { pub digests: bool = true }
 
 @std.Json(deny_unknown_fields)
 @derive(std.Json)
-pub struct SearchArgs { pub query: str }
+pub struct SearchArgs {
+    pub query: str
+    @std.Json(rename: "caseInsensitive") pub insensitive: bool = false
+    @std.Json(rename: "pathGlob") pub glob: str = ""
+    @std.Json(rename: "filesOnly") pub files_only: bool = false
+    @std.Json(rename: "countOnly") pub count_only: bool = false
+}
 
 @std.Json(deny_unknown_fields)
 @derive(std.Json)
@@ -36,6 +42,8 @@ pub struct GlobArgs { pub pattern: str }
 @derive(std.Json)
 pub struct ReadArgs {
     pub path: str
+    @std.Json(rename: "lineNumbers") pub numbers: bool = false
+    pub hashline: bool = false
     @std.Json(rename: "startLine") pub start_line: Option<u64> = .None
     @std.Json(rename: "endLine") pub end_line: Option<u64> = .None
 }
@@ -48,6 +56,37 @@ pub struct PatchArgs {
     pub expected: str = ""
     pub before: str
     pub after: str
+}
+
+/// Every form apply_patch accepts. `apply_patch` checks that exactly one is used.
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct PatchForm {
+    pub path: str
+    pub expected: str = ""
+    pub before: str = ""
+    @std.Json(rename: "startAnchor") pub start: str = ""
+    @std.Json(rename: "endAnchor") pub end: str = ""
+    pub after: Option<str> = .None
+    pub edits: Vec<PatchEdit> = []
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct PatchEdit {
+    pub before: str = ""
+    @std.Json(rename: "startAnchor") pub start: str = ""
+    /// Empty means the start line alone.
+    @std.Json(rename: "endAnchor") pub end: str = ""
+    pub after: str
+}
+
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct MoveArgs {
+    pub from: str
+    pub to: str
+    pub expected: str = ""
 }
 
 @std.Json(deny_unknown_fields)
@@ -82,6 +121,20 @@ pub struct ListOutput { pub files: Vec<ListEntry> }
 @derive(std.Json)
 pub struct ListEntry { pub path: str, pub digest: str, pub bytes: u64, pub writable: bool }
 
+/// `list` without digests.
+@derive(std.Json)
+pub struct ShortList { pub files: Vec<ShortEntry> }
+
+@derive(std.Json)
+pub struct ShortEntry { pub path: str, pub bytes: u64, pub writable: bool }
+
+@derive(std.Json)
+pub struct SearchFiles { pub files: Vec<str>, pub truncated: bool }
+
+/// Matching lines, and the files that hold them.
+@derive(std.Json, Copy)
+pub struct SearchCount { pub matches: u64, pub files: u64 }
+
 @derive(std.Json)
 pub struct SearchOutput { pub matches: Vec<SearchMatch>, pub truncated: bool }
 
@@ -106,7 +159,10 @@ pub struct ReadRangeOutput {
 struct WireResult { kind: str, output: str }
 
 @derive(std.Json)
-struct WireEdit { kind: str, path: str, text: str }
+struct WireEdit { kind: str, path: str, text: str, @std.Json(omit_empty) hashline: str }
+
+@derive(std.Json)
+struct WireMove { kind: str, from: str, to: str }
 
 @derive(std.Json)
 struct WireDelete { kind: str, path: str }
@@ -135,10 +191,12 @@ pub fn reject_json(code: str, message: str) -> str {
     std.json.encode(WireReject { kind: "reject", code: code.clone(), message: message.clone() })
 }
 
-fn encode_reply(move reply: Reply) -> str {
+pub fn encode_reply(move reply: Reply) -> str {
     match move reply {
         .Result { output } => std.json.encode(WireResult { kind: "result", output: move output }),
-        .Edit { path, text } => std.json.encode(WireEdit { kind: "edit", path: move path, text: move text }),
+        .Edit { path, text, hashline } =>
+            std.json.encode(WireEdit { kind: "edit", path: move path, text: move text, hashline: move hashline }),
+        .Move { from, to } => std.json.encode(WireMove { kind: "move", from: move from, to: move to }),
         .Delete { path } => std.json.encode(WireDelete { kind: "delete", path: move path }),
         .Recipe => std.json.encode(WireRecipe { kind: "recipe" }),
         .Exec { cmd, args } => std.json.encode(WireExec { kind: "exec", cmd: move cmd, args: move args }),

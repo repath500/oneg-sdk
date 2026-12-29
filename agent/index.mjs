@@ -1,16 +1,22 @@
 import { randomUUID } from 'node:crypto'
 import { createClient } from '../client/index.mjs'
 import { launch } from '../host/launch.mjs'
+import { createProvider } from '../providers/index.mjs'
+import { oneg, parseModelFor, parseModelString } from '../oneg.mjs'
 import {
   DEFAULT_SANDBOX_TIER,
   SANDBOX_TIERS,
   SUPPORTED_SANDBOX_DRIVERS,
+  createSandboxDriver,
   getSandboxCatalog,
   resolveSandboxSpec,
   selectSandboxProvider
 } from '../sandboxes/index.mjs'
 
-const SDK_VERSION = '0.3.0'
+export const SDK_VERSION = '0.4.0'
+
+/** A setting of this SDK. TURNKEEP_ is the prefix it had before 0.4.0. */
+export const settingFrom = (env, name) => env?.[`ONEG_${name}`]?.trim() || env?.[`TURNKEEP_${name}`]?.trim() || undefined
 
 const PROVIDER_CATALOG = Object.freeze([
   {
@@ -234,6 +240,7 @@ const BUILTIN_TOOLS = Object.freeze([
   'apply_patch',
   'write_file',
   'delete_file',
+  'move_file',
   'exec',
   'run_recipe'
 ])
@@ -285,7 +292,7 @@ export function detectEnvironment(env = process.env) {
     },
     integrations: {
       github: has('GITHUB_TOKEN') || has('GH_TOKEN'),
-      remoteServer: has('TURNKEEP_URL')
+      remoteServer: !!settingFrom(env, 'URL')
     }
   }
 }
@@ -320,7 +327,13 @@ export function getCapabilities(options = {}) {
       freshSandboxVerification: true,
       spendingCaps: true,
       unifiedDiffExport: true,
-      streamingSse: true
+      streamingSse: true,
+      forking: true,
+      pullRequests: true,
+      structuredResults: true,
+      readOnlyRuns: true,
+      sandboxWorkspaces: true,
+      openTelemetry: true
     },
     ...(detectEnv ? { environment: detectEnvironment(env) } : {})
   }
@@ -504,13 +517,16 @@ function summarizeRunResult(result, meta = {}) {
     runId: result.runId ?? meta.runId,
     outcome: result.outcome,
     reason: result.reason,
+    ...(result.summary !== undefined && { summary: result.summary }),
+    ...(result.data !== undefined && { data: result.data }),
+    ...(result.forkedFrom && { forkedFrom: result.forkedFrom }),
     cleanup: result.cleanup,
     verification: result.verification,
     usage: result.usage,
     // Null when the run had no price card, because the cost is then unknown.
-    estimatedCostUSD: Number.isFinite(micros) ? micros / 1e6 : null,
+    estimatedCostUSD: Number.isFinite(micros) ? (micros + (result.usage.delegatedMicrosUSD ?? 0)) / 1e6 : null,
     // Every line of file content in a diff starts with a space, + or -.
-    changedFiles: [...patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map(match => match[1]),
+    changedFiles: result.workspace?.changedFiles ?? [...patch.matchAll(/^diff --git a\/(.+) b\/\1$/gm)].map(match => match[1]),
     patch: result.patch
   }
 }
@@ -652,8 +668,56 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         wallSeconds: { type: 'integer', minimum: 10, maximum: 3600, description: 'Wall-clock timeout in seconds (default 300).' },
         multiTool: { type: 'boolean', description: 'Allow parallel/multi-tool calls per turn (default true).' },
         allowCreate: { type: 'boolean', description: 'Allow creating new files (default true).' },
+        repo: { type: 'string', description: 'GitHub repository "owner/repo" to work on inside the sandbox, for code too large to inline. Use instead of files or git.' },
+        ref: { type: 'string', description: 'Branch, tag or commit of repo.' },
+        readOnly: { type: 'boolean', description: 'Only investigate and answer. Removes every tool that edits files and uses no sandbox for files or git.' },
+        schema: { type: 'object', description: 'JSON Schema that the final answer must fit. The answer is returned as data.' },
         wait: { type: 'boolean', description: 'If true, wait for the cloud agent to finish and return the verified result and unified diff.' },
         idempotencyKey: { type: 'string', description: 'Optional idempotency key for safe retries.' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'cloud_agent_fork',
+    description:
+      'Start a new run from any point of an earlier one that this server launched. It keeps the files and conversation up to that point, so a wrong turn costs only what came after it. Another model or provider needs ONEG_DATABASE on the server.',
+    inputSchema: {
+      type: 'object',
+      required: ['runId'],
+      properties: {
+        runId: { type: 'string' },
+        atStep: { type: 'integer', minimum: 0, description: 'How many model turns to keep (default all).' },
+        hint: { type: 'string', description: 'Guidance the agent reads before it goes on.' },
+        model: { type: 'string' },
+        provider: { type: 'string' },
+        sandbox: { type: 'string' },
+        wait: { type: 'boolean', description: 'If true, wait for the result.' },
+        idempotencyKey: { type: 'string' }
+      },
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'cloud_agent_pr',
+    description:
+      'Run an agent on a GitHub repository, then push its changes to a new branch and open a pull request. Waits for the result. Nothing is pushed when the run fails or changes nothing. Needs GITHUB_TOKEN on the server.',
+    inputSchema: {
+      type: 'object',
+      required: ['task', 'repo'],
+      properties: {
+        task: { type: 'string' },
+        repo: { type: 'string', description: 'GitHub repository "owner/repo".' },
+        base: { type: 'string', description: 'Branch to start from and to target (default: the default branch).' },
+        title: { type: 'string', description: 'Pull request title (default: the task).' },
+        draft: { type: 'boolean', description: 'Open as a draft (default true).' },
+        test: { type: 'array', items: { type: 'string' }, minItems: 1, description: 'Command argv that must pass, such as ["npm", "test"].' },
+        model: { type: 'string' },
+        provider: { type: 'string' },
+        sandbox: { type: 'string' },
+        sandboxTier: { type: 'string', enum: ['micro', 'small', 'medium', 'large', 'xlarge'] },
+        maxCalls: { type: 'integer', minimum: 1, maximum: 200 },
+        wallSeconds: { type: 'integer', minimum: 10, maximum: 3600 }
       },
       additionalProperties: false
     }
@@ -731,6 +795,7 @@ export function createAgentToolset(options = {}) {
     baseUrl,
     token,
     launchFn = launch,
+    prFn = oneg.pr,
     sandboxCatalog,
     resolveSandboxExtra
   } = options
@@ -780,7 +845,25 @@ export function createAgentToolset(options = {}) {
     token
   ]
 
-  async function runLaunch(args, signal) {
+  // One answer for "which model where". A prefix such as anthropic/ picks the provider
+  // only when none is named and there is a key for it.
+  function chooseEngine(args) {
+    const spec = args.model ?? defaults.model
+    if (!spec || typeof spec !== 'string') {
+      throw new Error('model is required (pass args.model or configure defaults.model / ONEG_MODEL)')
+    }
+    if (defaults.provider && !args.provider) return { model: parseModelFor(spec, defaults.provider).model, provider: defaults.provider }
+    let wanted = args.provider ?? defaults.providerId ?? 'auto'
+    if (wanted === 'auto') {
+      const { providerId } = parseModelString(spec)
+      if (providerId && (providerId === 'openrouter' || detectEnvironment(env).providers[providerId])) wanted = providerId
+    }
+    const provider = resolveProviderConfigFromEnv(wanted, env, defaults)
+    const { model, upstream } = parseModelFor(spec, provider)
+    return { model, provider: provider.id === 'openrouter' && !provider.upstream && upstream ? { ...provider, upstream } : provider }
+  }
+
+  async function runLaunch(args, signal, fork) {
     if (!isPlainObject(args)) throw new Error('cloud_agent_launch requires an arguments object')
     const key = typeof args.idempotencyKey === 'string' && args.idempotencyKey ? args.idempotencyKey : null
     while (key && launching.has(key)) await launching.get(key)
@@ -804,15 +887,7 @@ export function createAgentToolset(options = {}) {
       }
     }
 
-    const model = args.model ?? defaults.model
-    if (!model || typeof model !== 'string') {
-      throw new Error('model is required (pass args.model or configure defaults.model / TURNKEEP_MODEL)')
-    }
-
-    const providerConfig =
-      defaults.provider && !args.provider
-        ? defaults.provider
-        : resolveProviderConfigFromEnv(args.provider ?? defaults.providerId ?? 'auto', env, defaults)
+    const { model, provider: providerConfig } = chooseEngine(args)
 
     const effectiveTier = args.sandboxTier ?? defaults.sandboxTier
     const effectiveSpecInput =
@@ -861,14 +936,19 @@ export function createAgentToolset(options = {}) {
       }
     }
 
-    const hasVerify = Boolean(args.verify ?? defaults.verify)
-    const execPolicy =
+    const inSandbox = args.repo !== undefined
+    const readOnly = Boolean(args.readOnly)
+    if (inSandbox && (args.files || args.git)) throw new Error('Pass repo, files or git, not more than one')
+    if (readOnly && (args.verify || args.execCommands?.length)) throw new Error('A readOnly run takes no verify and no execCommands')
+    if (readOnly && githubConfig) githubConfig = { ...githubConfig, allowWrite: false }
+    const hasVerify = !readOnly && Boolean(args.verify ?? defaults.verify)
+    const execPolicy = readOnly ? undefined :
       Array.isArray(args.execCommands) && args.execCommands.length
         ? { allow: args.execCommands }
         : defaults.exec
           ? defaults.exec
           : undefined
-    const verifyMode = args.verifyMode ?? defaults.verifyMode ?? (hasVerify ? (execPolicy ? 'reuse' : 'fresh') : 'none')
+    const verifyMode = readOnly ? 'none' : args.verifyMode ?? defaults.verifyMode ?? (hasVerify ? (execPolicy || inSandbox ? 'reuse' : 'fresh') : 'none')
     const prewarm = args.prewarm ?? defaults.prewarm ?? true
 
     const launchOptions = {
@@ -883,7 +963,17 @@ export function createAgentToolset(options = {}) {
       verifyMode,
       verifyReadback: false,
       ...(execPolicy ? { exec: execPolicy } : {}),
-      prewarmSandbox: Boolean(prewarm) && (Boolean(execPolicy) || verifyMode === 'reuse'),
+      prewarmSandbox: Boolean(prewarm) && (inSandbox || Boolean(execPolicy) || verifyMode === 'reuse'),
+      ...(inSandbox && {
+        workspaceMode: 'sandbox', repo: args.repo, ...(args.ref !== undefined && { ref: args.ref }),
+        ...((env?.GITHUB_TOKEN || env?.GH_TOKEN)?.trim() && { repoToken: (env.GITHUB_TOKEN || env.GH_TOKEN).trim() })
+      }),
+      ...(readOnly && { readOnly }),
+      ...(args.schema && { schema: args.schema }),
+      ...(defaults.hooks && { hooks: defaults.hooks }),
+      ...(defaults.telemetry && { telemetry: defaults.telemetry }),
+      ...(fork && { fork }),
+      enhancedTools: true, compactLarge: true, concisePrompt: true, promptCache: true, repoMap: true, syncMode: 'delta',
       ...(githubConfig ? { github: githubConfig } : {}),
       ...(defaults.mcpServers ? { mcpServers: defaults.mcpServers } : {}),
       ...(defaults.tools ? { tools: defaults.tools } : {}),
@@ -917,14 +1007,22 @@ export function createAgentToolset(options = {}) {
       if (key) launching.delete(key)
       settled()
     }
-    const entry = {
-      id: job.id,
-      job,
+    return track(job, {
+      args,
       task: args.task,
       model,
       providerId: providerConfig.id ?? 'custom',
       sandboxId: sandboxConfig.id ?? 'custom',
-      sandboxTier: args.sandboxTier ?? defaults.sandboxTier ?? null,
+      sandboxTier: args.sandboxTier ?? defaults.sandboxTier ?? null
+    }, args.wait)
+  }
+
+  // Keeps a started run for the other tools and answers for it.
+  async function track(job, about, wait) {
+    const entry = {
+      id: job.id,
+      job,
+      ...about,
       createdAt: new Date().toISOString(),
       finished: false,
       result: null,
@@ -950,7 +1048,7 @@ export function createAgentToolset(options = {}) {
 
     runs.set(job.id, entry)
 
-    if (args.wait) {
+    if (wait) {
       const result = await entry.waitPromise
       return {
         runId: job.id,
@@ -970,6 +1068,48 @@ export function createAgentToolset(options = {}) {
       model: entry.model,
       createdAt: entry.createdAt
     }
+  }
+
+  async function runFork(args, signal) {
+    const { runId, atStep, hint, wait, idempotencyKey, ...change } = args ?? {}
+    if (!runId) throw new Error('runId is required')
+    const entry = runs.get(runId)
+    if (!entry) throw new Error(`Unknown runId '${runId}'. Only runs that this server launched can be forked`)
+    const at = { ...(atStep !== undefined && { atStep }), ...(hint !== undefined && { hint }) }
+    if (Object.values(change).every(value => value === undefined)) {
+      const existing = idempotencyKey && runs.get(byIdempotencyKey.get(idempotencyKey))
+      if (existing) return { runId: existing.id, deduplicated: true, status: existing.finished ? 'finished' : 'running' }
+      const job = await entry.job.fork({ ...at, ...(idempotencyKey && { idempotencyKey }), signal })
+      if (idempotencyKey) byIdempotencyKey.set(idempotencyKey, job.id)
+      const { args: original, task, model, providerId, sandboxId, sandboxTier } = entry
+      return track(job, { args: original, task, model, providerId, sandboxId, sandboxTier }, wait)
+    }
+    if (!defaults.database || defaults.database === ':memory:') {
+      throw new Error('To fork onto another model, provider or sandbox, set ONEG_DATABASE to a file before the first launch')
+    }
+    return runLaunch({ ...entry.args, ...change, wait, idempotencyKey }, signal, { runId, ...at })
+  }
+
+  async function runPullRequest(args, signal) {
+    if (!isPlainObject(args)) throw new Error('cloud_agent_pr requires an arguments object')
+    const { task, repo, base, title, draft, test, maxCalls, wallSeconds, sandboxTier } = args
+    const allowed = defaults.allowedPrRepos
+    if (allowed && !allowed.some(name => name.toLowerCase() === String(repo).toLowerCase())) {
+      throw new Error(`Pull requests on '${repo}' are not allowed. ONEG_PR_REPOS lists the ones that are`)
+    }
+    const { model, provider: providerConfig } = chooseEngine(args)
+    const tier = sandboxTier ?? defaults.sandboxTier
+    const sandboxConfig = defaults.sandbox && !args.sandbox ? defaults.sandbox
+      : resolveSandboxConfigFromEnv(args.sandbox ?? defaults.sandboxId ?? 'auto', env, defaults, tier)
+    const { raw, files, apply, ...result } = await prFn(task, {
+      repo, base, title, ...(draft !== undefined && { draft }), ...(test && { test }), env, signal, model,
+      provider: providerConfig.complete ? providerConfig : createProvider(providerConfig),
+      sandbox: sandboxConfig.create ? sandboxConfig : createSandboxDriver({ ...sandboxConfig, ...(tier && { tier }) }),
+      ...(defaults.pricing && { pricing: defaults.pricing }), ...(defaults.hooks && { hooks: defaults.hooks }),
+      ...(defaults.telemetry && { telemetry: defaults.telemetry }),
+      ...(maxCalls && { maxCalls }), ...(wallSeconds && { wallSeconds })
+    })
+    return result
   }
 
   async function currentPhase({ job }) {
@@ -1102,6 +1242,10 @@ export function createAgentToolset(options = {}) {
         }
         case 'cloud_agent_launch':
           return await runLaunch(args, ctx.signal)
+        case 'cloud_agent_fork':
+          return await runFork(args, ctx.signal)
+        case 'cloud_agent_pr':
+          return await runPullRequest(args, ctx.signal)
         case 'cloud_agent_list':
           return await runList(args)
         case 'cloud_agent_status':

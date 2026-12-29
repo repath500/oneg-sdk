@@ -1,13 +1,17 @@
 // Fixed local executables only. Tool and model output is data, never a command.
-import { execFile, execFileSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { Worker } from 'node:worker_threads'
 
 const bin = fileURLToPath(new URL('../bin/', import.meta.url))
 const workerPath = new URL('./native-worker.mjs', import.meta.url)
 
-const MAX_REQ_BYTES = 8 * 1024 * 1024
-const MAX_RES_BYTES = 8 * 1024 * 1024
+const MIB = 1024 * 1024
+const MAX_REQ_BYTES = 16 * MIB
+const MAX_RES_BYTES = 16 * MIB
+/** The limit nextStep() has always had. The host's own replay uses the full 16 MiB. */
+const MAX_DIRECT_BYTES = 8 * MIB
 const TIMEOUT_MS = 5000
 const REQ_OFFSET = 64
 const RES_OFFSET = REQ_OFFSET + MAX_REQ_BYTES
@@ -33,7 +37,7 @@ function getBridge() {
     workerData: { bin, sab, reqOffset: REQ_OFFSET, reqMax: MAX_REQ_BYTES, resOffset: RES_OFFSET, resMax: MAX_RES_BYTES }
   })
   worker.unref()
-  const current = { worker, ctrl, reqBuf, resBuf, seq: 0 }
+  const current = { worker, ctrl, reqBuf, resBuf, seq: 0, held: new Map() }
   worker.on('exit', () => {
     if (bridge === current) bridge = null
   })
@@ -68,10 +72,10 @@ function invokeOneShot(binary, request) {
   return JSON.parse(output)
 }
 
-function invoke(binary, input) {
+function invoke(binary, input, limit = MAX_REQ_BYTES) {
   const request = JSON.stringify(input)
   const byteLen = Buffer.byteLength(request, 'utf8')
-  if (byteLen > MAX_REQ_BYTES) throw new Error('Offline input exceeds 8 MiB')
+  if (byteLen > limit) throw new Error(`Offline input exceeds ${limit / MIB} MiB`)
   if (process.env.BLOOD_NATIVE_MODE === 'oneshot') return invokeOneShot(binary, request)
   const index = BIN_INDEX[binary]
   if (index === undefined) throw new Error('Unknown native binary')
@@ -108,35 +112,104 @@ function exchange(binary, index, request, byteLen) {
 }
 
 export const resolveChoice = choice => invoke('resolve', choice)
-export const nextStep = (maxCalls, facts, externalTools) =>
-  invoke('next-step', externalTools?.length ? { maxCalls, facts, externalTools } : { maxCalls, facts })
+const step = (limit, maxCalls, facts, externalTools) =>
+  invoke('next-step', externalTools?.length ? { maxCalls, facts, externalTools } : { maxCalls, facts }, limit)
+export const nextStep = (...input) => step(MAX_DIRECT_BYTES, ...input)
+
+// The reducer compares results with each other and looks at how they begin. A
+// digest answers both, so a long history does not resend every file it read.
+const SLIM_ABOVE = 512
+const MAX_RESULT_BYTES = 4 * MIB
+const slimFacts = new WeakMap()
+function slim(fact) {
+  if (fact.kind !== 'result' || fact.args.length <= SLIM_ABOVE) return fact
+  let small = slimFacts.get(fact)
+  if (!small) {
+    // An oversized result must still reach the reducer, which stops the run.
+    const oversized = Buffer.byteLength(fact.args) > MAX_RESULT_BYTES
+    const start = fact.args.startsWith('{"error":') ? '{"error":' : ''
+    small = oversized ? fact : { ...fact, args: start + 'sha256:' + createHash('sha256').update(fact.args).digest('hex') }
+    slimFacts.set(fact, small)
+  }
+  return small
+}
+/** nextStep() for a committed history. Facts must not change after they are passed in. */
+export const replayStep = (maxCalls, facts, externalTools) =>
+  step(MAX_REQ_BYTES, maxCalls, facts.map(slim), externalTools)
+
 export const broker = (files, { name, args }) => invoke('broker', { files, name, args })
 
-// Read-only calls run against the same snapshot, preserving caller order.
-export async function readBatch(files, paths, signal) {
-  if (process.env.BLOOD_NATIVE_MODE === 'oneshot') {
-    return Promise.all(paths.map(async path => {
-      const input = JSON.stringify({ files, name: 'read', args: JSON.stringify({ path }) })
-      const stdout = await new Promise((resolve, reject) => {
-        const child = execFile(bin + 'broker', [], {
-          signal, timeout: TIMEOUT_MS, maxBuffer: MAX_RES_BYTES, env: { LANG: 'en_US.UTF-8' }
-        }, (error, output) => error ? reject(error) : resolve(output))
-        child.stdin.on('error', reject)
-        child.stdin.end(input)
-      })
-      const result = JSON.parse(stdout)
-      if (result.kind === 'reject') return { path, error: result.code }
-      if (result.kind !== 'result') throw new Error('Invalid read response')
-      return { path, ...JSON.parse(result.output) }
-    }))
+// ---- Workspace session ----
+//
+// The broker process keeps the last two workspaces, so a tool call sends its
+// arguments and not every file. Each entries array gets a number that is never
+// reused, and the number is the generation the broker checks. An array that
+// came from another one by a known edit sends only that edit.
+
+const MAX_HELD = 2
+const MAX_BATCH_READS = 12
+/** Below this, sending the files costs less than a second round trip. */
+const INLINE_BYTES = 8192
+const versions = new WeakMap()
+let lastVersion = 0
+
+function versionOf(entries) {
+  let version = versions.get(entries)
+  if (!version) {
+    let bytes = 0
+    for (const { text } of entries) bytes += text.length
+    version = { id: ++lastVersion, bytes }
+    versions.set(entries, version)
   }
+  return version
+}
+
+/** Records that `next` is `base` with `changed` written and `removed` deleted. */
+export function deriveEntries(base, next, changed, removed = []) {
+  versionOf(next).delta = { base: versionOf(base).id, changed, removed }
+  return next
+}
+
+function session(workspaceId, entries, request) {
+  const { id: generation, bytes, delta } = versionOf(entries)
+  const full = () => invoke('broker', { ...request, workspaceId, generation, files: entries })
+  if (process.env.BLOOD_NATIVE_MODE === 'oneshot') return full()
+  const { held } = getBridge()
+  const remember = () => {
+    held.delete(workspaceId)
+    held.set(workspaceId, generation)
+    if (held.size > MAX_HELD) held.delete(held.keys().next().value)
+  }
+  let known = held.get(workspaceId) === generation
+  if (!known && delta && bytes > INLINE_BYTES && held.get(workspaceId) === delta.base) {
+    const patched = invoke('broker', {
+      op: 'patch', workspaceId, generation, base: delta.base, files: delta.changed, removed: delta.removed
+    })
+    known = patched.kind === 'loaded'
+  }
+  let reply = known ? invoke('broker', { ...request, workspaceId, generation }) : full()
+  // The broker may have restarted or dropped the workspace. Send it again once.
+  if (reply.kind === 'cache_miss') reply = full()
+  if (reply.kind === 'cache_miss') throw new Error('Broker lost the workspace')
+  if (bridge) remember()
+  return reply
+}
+
+/** broker() for a workspace that will be asked again. `entries` must not change. */
+export const callTool = (workspaceId, entries, { name, args }, { lenient = false } = {}) =>
+  // Neither tool looks at a file.
+  name === 'exec' || name === 'run_recipe'
+    ? broker([], { name, args })
+    : session(workspaceId, entries, { op: 'call', name, args, ...(lenient && { lenient }) })
+
+/** Reads files in caller order. A file that cannot be read becomes `{ path, error }`. */
+export async function readBatch(files, paths, signal, workspaceId = 'batch') {
   const out = []
-  for (const path of paths) {
+  for (let i = 0; i < paths.length; i += MAX_BATCH_READS) {
     signal?.throwIfAborted()
-    const result = broker(files, { name: 'read', args: JSON.stringify({ path }) })
-    if (result.kind === 'reject') out.push({ path, error: result.code })
-    else if (result.kind === 'result') out.push({ path, ...JSON.parse(result.output) })
-    else throw new Error('Invalid read response')
+    const reply = session(workspaceId, files, { op: 'batch_read', paths: paths.slice(i, i + MAX_BATCH_READS) })
+    if (reply.kind !== 'batch') throw new Error('Invalid read response')
+    for (const { path, text, digest, error } of reply.results) out.push(error ? { path, error } : { path, text, digest })
   }
   return out
 }

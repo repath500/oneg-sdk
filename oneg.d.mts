@@ -3,7 +3,10 @@ import type {
   ExecPolicy,
   ExternalHarness,
   FinishedRunResult,
+  ForkPoint,
   GitHubToolsConfig,
+  Hooks,
+  JsonSchema,
   McpServerConfig,
   Pricing,
   Provider,
@@ -11,8 +14,12 @@ import type {
   SandboxDriver,
   SandboxTierName,
   SandboxTierSpec,
+  SyncMode,
+  TelemetryOptions,
   ToolDefinitionEntry,
   VerifyMode,
+  WorkspaceMode,
+  WorkspaceSource,
 } from './index.mjs'
 import type { ProviderRouter, ProviderRouterOptions } from './providers/index.mjs'
 import type { SandboxPool, SandboxPoolOptions } from './sandboxes/index.mjs'
@@ -72,21 +79,105 @@ export interface OnegOptions {
   signal?: AbortSignal
   env?: Record<string, string | undefined>
   harness?: ExternalHarness
+  /** Only investigate and answer: no editing tools, no check and no sandbox. MCP servers and tools you pass still run. */
+  readOnly?: boolean
+  /** The run ends with a value that fits this JSON Schema, in `data`. Unsupported keywords are refused. */
+  schema?: JsonSchema
+  hooks?: Hooks
+  telemetry?: TelemetryOptions
+  /** Agents this one may delegate to, by name. Their cost counts against `budget`. */
+  subagents?: Record<string, Subagent>
+  /** Levels of delegation. Default 2. */
+  maxDepth?: number
+  /** Work on this GitHub repository (owner/repo) inside the sandbox. Uses GITHUB_TOKEN or GH_TOKEN if set. */
+  repo?: string
+  ref?: string
+  repoToken?: string
+  /** Where to fetch `repo` from. Default https://github.com. The token of the environment is not used elsewhere. */
+  gitBaseUrl?: string
+  /** 'sandbox' keeps the files in the sandbox, for folders too large or with names a snapshot refuses. Default with `repo`. */
+  workspaceMode?: WorkspaceMode
+  workspaceSource?: WorkspaceSource
+  maxWorkspaceBytes?: number
+  maxWorkspaceFiles?: number
+  /** The next six are on by default. Set one to false to turn it off. */
+  enhancedTools?: boolean
+  compactLarge?: boolean
+  concisePrompt?: boolean
+  promptCache?: boolean
+  repoMap?: boolean
+  syncMode?: SyncMode
+  synchronous?: 'NORMAL' | 'FULL'
+  maxOutputTokens?: number
+  idempotencyKey?: string
 }
+
+export interface Subagent extends Pick<OnegOptions,
+  'model' | 'provider' | 'readOnly' | 'maxCalls' | 'budget' | 'pricing' | 'schema' | 'sandbox' | 'test' | 'exec' |
+  'tools' | 'mcp' | 'github' | 'wallSeconds' | 'maxOutputTokens'> {
+  /** Tells the parent when to use this agent. */
+  description?: string
+  /** Put before every task. */
+  instructions?: string
+  /** Agents it may delegate to in turn. `true` means the same ones. */
+  subagents?: true | Record<string, Subagent>
+}
+
+/** The original task, files and writable paths always carry over. */
+export interface OnegForkOptions extends ForkPoint, Omit<OnegOptions,
+  'files' | 'git' | 'repo' | 'ref' | 'workspaceMode' | 'workspaceSource' | 'harness' | 'database'> {
+  /** The file that holds the original run. */
+  database: string
+}
+
+export interface OnegPullRequestOptions extends Omit<OnegOptions, 'readOnly' | 'ref'> {
+  /** The repository, as owner/repo. */
+  repo: string
+  /** Branch to start from and to target. Default: the default branch. */
+  base?: string
+  /** Default: oneg/<task>-<run>. */
+  branch?: string
+  title?: string
+  /** Default true. */
+  draft?: boolean
+  /** Default GITHUB_TOKEN or GH_TOKEN. It needs write access to contents and pull requests. */
+  token?: string
+  apiBaseUrl?: string
+  fetch?: typeof fetch
+}
+
+export type OnegPullRequestResult = OnegResult & (
+  | { pr: { number: number, url: string, branch: string, base: string, commit: string, draft: boolean }, prError?: undefined }
+  /** The run keeps its result. `branch` is set when the commit was pushed. */
+  | { pr: null, prError: { code: string, message: string, branch?: string } }
+)
 
 export interface OnegResult {
   ok: boolean
   runId: string
   outcome: string
   reason: string
+  /** The model's closing words. */
+  summary?: string
+  /** The value that a run with a `schema` returned. */
+  data?: unknown
   verified: boolean
   verification: FinishedRunResult['verification']
   patch: string
+  /** All files after the run. With a sandbox workspace, only the changed ones. */
   files: Record<string, string>
   changedFiles: string[]
-  apply(targetDir?: string): { written: string[]; deleted: string[] }
+  /** Files of `dir` or `repo` that the agent did not get, up to 1,000. */
+  skippedFiles: string[]
+  /** `skipped` names binary files, whose content is only in `patch`. */
+  apply(targetDir?: string): { written: string[]; deleted: string[]; skipped?: string[] }
   usage: FinishedRunResult['usage']
+  /** Includes delegated runs. Null without a budget or pricing. An estimate, not an invoice. */
   costUSD: number | null
+  /** Share of input tokens read from the prompt cache. Null when the provider does not say. */
+  cacheHitRate: number | null
+  /** Null unless `pricing` has a cached rate. Negative when writes cost more than reads saved. */
+  cacheSavingsUSD: number | null
   cleanup: string
   durationMs: number
   provider: string
@@ -112,6 +203,15 @@ export interface OnegAgent {
     tasks: (string | OnegParallelItem)[],
     options?: OnegOptions & { concurrency?: number }
   ): Promise<(OnegResult | { ok: false; outcome: 'error'; reason: string; error: unknown })[]>
+  fork(runId: string, overrides?: Partial<OnegForkOptions>): Promise<OnegResult>
+  pr(task: string, overrides?: Partial<OnegPullRequestOptions>): Promise<OnegPullRequestResult>
+}
+
+/** parseModelString() for a provider named separately, whose own model names may hold a slash. */
+export declare function parseModelFor(spec: string, provider?: string | { id?: string }): {
+  providerId?: string
+  model: string
+  upstream?: string
 }
 
 export declare function parseModelString(spec: string): {
@@ -127,12 +227,16 @@ export declare function parseSandboxString(spec: string): {
 
 export declare function readDirectoryFiles(
   dirPath: string,
-  options?: { maxFiles?: number; maxTotalBytes?: number; include?: string[]; exclude?: string[] }
+  options?: { maxFiles?: number; maxTotalBytes?: number; include?: string[]; exclude?: string[]; onSkip?: (path: string) => void }
 ): Record<string, string>
 
 export interface OnegFunction {
   (task: string, options?: OnegOptions): Promise<OnegResult>
   stream(task: string, options?: OnegOptions): AsyncGenerator<OnegStreamEvent, void, void>
+  /** Start again from any point of an earlier run, on the same or another model. */
+  fork(runId: string, options: OnegForkOptions): Promise<OnegResult>
+  /** Run an agent on a GitHub repository and open a pull request with what it changed. */
+  pr(task: string, options: OnegPullRequestOptions): Promise<OnegPullRequestResult>
   agent(defaults?: OnegOptions): OnegAgent
   parallel(
     tasks: (string | OnegParallelItem)[],

@@ -1,0 +1,169 @@
+/// Workspaces kept between the requests of one `serve()` loop, so the host sends a file once
+/// instead of with every call. Still pure: state and request in, reply out.
+///
+/// A `generation` names one exact set of files. The host must never use the same
+/// `workspaceId` and `generation` for different contents. A request for anything not held here
+/// gets `cache_miss`, and the host sends the files again.
+namespace broker
+
+pub const MAX_WORKSPACES: u64 = 2
+pub const MAX_BATCH_READS: u64 = 12
+
+/// A session request starts with these bytes. The older request has no `op`, so it cannot.
+const SESSION_PREFIX: str = "{\"op\":"
+
+struct Workspace { id: str, generation: u64, files: Vec<File>, order: Vec<u64> }
+
+pub struct Session {
+    /// The most recently used workspace is last.
+    priv held: Vec<Workspace>
+}
+
+/// `load` keeps `files`. `patch` turns generation `base` into `generation`. `call` runs a tool
+/// and `batch_read` reads up to `MAX_BATCH_READS` files. Either may carry `files` to load first.
+@std.Json(deny_unknown_fields)
+@derive(std.Json)
+pub struct SessionRequest {
+    pub op: str
+    @std.Json(rename: "workspaceId") pub workspace_id: str
+    pub generation: u64
+    pub files: Option<Vec<File>> = .None
+    pub base: u64 = 0
+    pub removed: Vec<str> = []
+    pub name: str = ""
+    pub args: str = ""
+    /// Lets apply_patch fall back to a match that ignores spaces and tabs.
+    pub lenient: bool = false
+    pub paths: Vec<str> = []
+}
+
+@derive(std.Json)
+struct WireLoaded { kind: str, files: u64 }
+
+@derive(std.Json)
+struct WireBatch { kind: str, results: Vec<BatchItem> }
+
+/// Either a file's text and digest, or an error code.
+@derive(std.Json)
+pub struct BatchItem {
+    pub path: str
+    pub text: str
+    pub digest: str
+    @std.Json(omit_empty) pub error: str
+}
+
+pub fn Session.new() -> Session { Session { held: [] } }
+
+/// Answers one request of either protocol.
+pub fn Session.handle(mut s: Session, input: [u8]) -> str {
+    if !starts_with(input, SESSION_PREFIX) { return handle_json(input) }
+    let .Ok(request) = try std.json.decode_bytes<SessionRequest>(input) else {
+        return reject_json("invalid_input", "input is not a valid session request")
+    }
+    match try s.answer(move request) {
+        .Ok(output) => output,
+        .Err(refusal) => reject_json(refusal.code, refusal.message),
+    }
+}
+
+priv fn starts_with(input: [u8], prefix: str) -> bool {
+    if input.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if input[i] != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn Session.answer(mut s: Session, move request: SessionRequest) -> str fails { Refusal } {
+    let SessionRequest { op, workspace_id, generation, files, base, removed, name, args, lenient, paths } = move request
+    if workspace_id.is_empty() || workspace_id.len() > MAX_PATH_BYTES {
+        fail refusal("invalid_input", "workspaceId must be 1 to $MAX_PATH_BYTES bytes")
+    }
+    if op == "patch" {
+        let .Some(changed) = move files else { fail refusal("invalid_input", "patch needs files") }
+        if !s.patch(workspace_id, base, generation, move changed, removed)? { return cache_miss() }
+        return s.loaded()
+    }
+    if move files is .Some(all) { s.load(workspace_id, generation, move all)? }
+    if !s.touch(workspace_id, generation) { return cache_miss() }
+    match op {
+        "load" => s.loaded(),
+        "call" => {
+            let matching: Matching = if lenient { .Whitespace } else { .Exact }
+            let current = s.held.len() - 1
+            let reply = run_tool(s.held[current].files, s.held[current].order, name, args, matching)?
+            encode_reply(move reply)
+        }
+        "batch_read" => s.batch_read(paths)?,
+        _ => fail refusal("invalid_input", "op must be load, patch, call or batch_read"),
+    }
+}
+
+priv fn cache_miss() -> str { "{\"kind\":\"cache_miss\"}" }
+
+priv fn Session.loaded(s: Session) -> str {
+    std.json.encode(WireLoaded { kind: "loaded", files: s.held[s.held.len() - 1].files.len() })
+}
+
+/// Makes the workspace the most recent one. False when it is not held at that generation.
+priv fn Session.touch(mut s: Session, id: str, generation: u64) -> bool {
+    let .Some(found) = s.take(id) else { return false }
+    let current = found.generation == generation
+    s.held.push(move found)
+    current
+}
+
+priv fn Session.take(mut s: Session, id: str) -> Option<Workspace> {
+    for i in 0..s.held.len() {
+        if s.held[i].id == id { return (try s.held.remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn Session.load(mut s: Session, id: str, generation: u64, move files: Vec<File>) fails { Refusal } {
+    let order = check_files(files)?
+    s.take(id)
+    // One load adds one workspace, so dropping the oldest is always enough.
+    if s.held.len() >= MAX_WORKSPACES { let _ = (try s.held.remove(0)).ok() }
+    s.held.push(Workspace { id: id.clone(), generation, files: move files, order: move order })
+}
+
+/// False when `base` is not held. A refused patch drops the workspace, so nothing half-applies.
+priv fn Session.patch(mut s: Session, id: str, base: u64, generation: u64, move changed: Vec<File>, removed: Vec<str>) -> bool fails { Refusal } {
+    let .Some(old) = s.take(id) else { return false }
+    if old.generation != base { return false }
+    let Workspace { files, .. } = move old
+    let next: Vec<File> = []
+    for file in move files {
+        if removed.contains(file.path) { continue }
+        let replaced = false
+        for other in changed { if other.path == file.path { replaced = true } }
+        if !replaced { next.push(move file) }
+    }
+    for file in move changed { next.push(move file) }
+    s.load(id, generation, move next)?
+    true
+}
+
+priv fn Session.batch_read(s: Session, paths: Vec<str>) -> str fails { Refusal } {
+    if paths.is_empty() || paths.len() > MAX_BATCH_READS {
+        fail refusal("limit_exceeded", "paths must name 1 to $MAX_BATCH_READS files")
+    }
+    let files: view Vec<File> = s.held[s.held.len() - 1].files
+    let results: Vec<BatchItem> = []
+    let size: u64 = 0
+    for path in paths {
+        match try find_file(files, path) {
+            .Ok(i) => {
+                size += files[i].text.len()
+                if size > MAX_OUTPUT_BYTES {
+                    results.push(BatchItem { path: path.clone(), text: "", digest: "", error: "limit_exceeded" })
+                } else {
+                    results.push(BatchItem { path: path.clone(), text: files[i].text.clone(), digest: files[i].digest.clone(), error: "" })
+                }
+            }
+            .Err(e) => results.push(BatchItem { path: path.clone(), text: "", digest: "", error: e.code.clone() }),
+        }
+    }
+    std.json.encode(WireBatch { kind: "batch", results: move results })
+}

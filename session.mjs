@@ -11,6 +11,8 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { exportUnifiedDiff } from "./host/git.mjs";
+import { scanDisk } from "./host/sandbox-workspace.mjs";
+import { digest, isSnapshotPath } from "./host/workspace.mjs";
 import { oneg } from "./oneg.mjs";
 import { isPlainObject } from "./sandboxes/common.mjs";
 import { createSandboxDriver, parseSandboxShorthand } from "./sandboxes/index.mjs";
@@ -715,6 +717,8 @@ export async function createSandboxSession(options = {}) {
 
   // Upload initial files and run optional one-time setup; clean up VM if anything fails.
   let setupResult = null;
+  // Set once a command has run, because it may have changed files on the disk.
+  let diskChanged = setupCommand !== null;
   try {
     if (Object.keys(currentFiles).length > 0) {
       await vm.writeFiles({ ...currentFiles });
@@ -832,6 +836,25 @@ export async function createSandboxSession(options = {}) {
     }
   }
 
+  // Brings the text files that commands created, changed or deleted into the session.
+  async function syncFromDisk({ signal: syncSignal } = {}) {
+    const known = Object.fromEntries(Object.entries(currentFiles).map(([relPath, text]) => [relPath, digest(text)]));
+    const { files: found, deleted, truncated } = await scanDisk(vm, known, { signal: syncSignal });
+    if (truncated) {
+      throw new SandboxSessionError("Too many changed files on the sandbox disk to sync (500 files or 4 MiB)", {
+        code: "SYNC_TOO_LARGE",
+        provider,
+      });
+    }
+    // An agent run cannot hold paths such as .cache/x, so new ones stay on the disk.
+    const changed = Object.keys(found).filter((relPath) => Object.hasOwn(known, relPath) || isSnapshotPath(relPath));
+    for (const relPath of changed) currentFiles[relPath] = found[relPath];
+    const gone = deleted.filter((relPath) => Object.hasOwn(currentFiles, relPath));
+    for (const relPath of gone) delete currentFiles[relPath];
+    diskChanged = false;
+    return { changed, deleted: gone };
+  }
+
   return Object.freeze({
     get id() {
       return vm.id;
@@ -852,7 +875,15 @@ export async function createSandboxSession(options = {}) {
     async exec(command, execOptions = {}) {
       assertOpen();
       const parsed = normalizeCommand(command, provider);
-      return runCommand(parsed, execOptions);
+      const { sync = false, ...commandOptions } = execOptions;
+      diskChanged = true;
+      const result = await runCommand(parsed, commandOptions);
+      return sync ? { ...result, synced: await syncFromDisk(commandOptions) } : result;
+    },
+
+    async sync(syncOptions = {}) {
+      assertOpen();
+      return syncFromDisk(syncOptions);
     },
 
     async writeFiles(map) {
@@ -970,6 +1001,16 @@ export async function createSandboxSession(options = {}) {
           code: "INVALID_ARGUMENT",
           provider,
         });
+      }
+
+      // The agent should start from what the commands left on the disk. A sandbox
+      // without Node cannot report that, and then the session's own files are used.
+      if (diskChanged) {
+        try {
+          await syncFromDisk({ signal: restOptions.signal });
+        } catch (err) {
+          if (err?.code !== "RUNNER_FAILED") throw err;
+        }
       }
 
       const verifyMode =

@@ -35,6 +35,13 @@ export interface SandboxExecResult {
   stdout: string
   stderr: string
   durationMs: number
+  /** Set by exec() with sync: true. */
+  synced?: SandboxSyncResult
+}
+
+export interface SandboxSyncResult {
+  changed: string[]
+  deleted: string[]
 }
 
 export interface SandboxSession {
@@ -49,8 +56,15 @@ export interface SandboxSession {
       signal?: AbortSignal
       onStdout?: (chunk: string) => void
       onStderr?: (chunk: string) => void
+      /** Bring what the command changed into `files` at once. */
+      sync?: boolean
     }
   ): Promise<SandboxExecResult>
+  /**
+   * Brings the text files that commands created, changed or deleted into `files`. run()
+   * does this by itself after exec(). Needs Node in the sandbox.
+   */
+  sync(options?: { signal?: AbortSignal }): Promise<SandboxSyncResult>
   writeFiles(files: Record<string, string>): Promise<void>
   readFile(relPath: string): Promise<string>
   deleteFile(relPath: string): Promise<void>

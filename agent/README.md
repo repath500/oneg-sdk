@@ -15,13 +15,25 @@ Add `oneg-mcp` to your agent's MCP config (credentials stay strictly in server e
       "env": {
         "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
         "BOAT_API_KEY": "${BOAT_API_KEY}",
-        "TURNKEEP_MODEL": "tencent/hy4.1-flash",
-        "TURNKEEP_SANDBOX_TIER": "small"
+        "ONEG_MODEL": "openrouter/tencent/hy4.1-flash",
+        "ONEG_SANDBOX_TIER": "small"
       }
     }
   }
 }
 ```
+
+### Settings
+
+| Variable | Meaning |
+| --- | --- |
+| `ONEG_MODEL`, `ONEG_PROVIDER` | Defaults for launches that name none |
+| `ONEG_SANDBOX`, `ONEG_SANDBOX_TIER` | Default sandbox and size |
+| `ONEG_DATABASE` | Journal file. Without it, runs are lost when the server stops, and a fork cannot change the model |
+| `ONEG_PR_REPOS` | Repositories that `cloud_agent_pr` may use, separated by commas. Without it, the token decides |
+| `ONEG_URL`, `ONEG_TOKEN` | Use a running cloud worker instead of launching here |
+
+The `TURNKEEP_` names from before v0.4.0 still work. If both are set, `ONEG_` wins.
 
 The package is not on npm. After `make -C cloud-agent build` you can install it from the checkout with `npm install /path/to/LeemerLabs/cloud-agent` and use `"command": "npx", "args": ["oneg-mcp"]` instead.
 
@@ -33,12 +45,14 @@ Tool calls run side by side, so `cloud_agent_status` and `cloud_agent_cancel` an
 | --- | --- |
 | `cloud_agent_capabilities` | Inspect harnesses, providers, sandboxes, portable tiers, built-in tools, and configured env flags (boolean only, zero secrets) |
 | `cloud_agent_select_sandbox` | Preview and rank which configured sandbox provider (`boat`, `vercel`, `e2b`, `daytona`, `fly`, `modal`, `docker`) best fits a portable tier or custom resource spec |
-| `cloud_agent_launch` | Launch an isolated, journaled cloud agent from inline files or pinned Git commit, with optional verification, `exec`, GitHub access, and `wait: true/false` |
+| `cloud_agent_launch` | Launch an isolated, journaled cloud agent from inline files, a pinned Git commit or a GitHub `repo` and `ref`, with optional verification, `exec`, GitHub access, `readOnly`, a result `schema`, and `wait: true/false` |
 | `cloud_agent_list` | List active and completed runs |
 | `cloud_agent_status` | Get current phase, pending operation, and metadata for a run |
 | `cloud_agent_events` | Paginate durable journal events |
 | `cloud_agent_result` | Fetch the final verified outcome, changed files, unified diff (`patch`), usage, estimated model cost (null without a price card) and sandbox cleanup status |
 | `cloud_agent_cancel` | Cancel an in-flight run and tear down its sandbox |
+| `cloud_agent_fork` | Start a new run from a point of an earlier one, with an optional hint. Another model or provider needs `ONEG_DATABASE` |
+| `cloud_agent_pr` | Run an agent on a GitHub repository and open a pull request, as a draft by default. Needs `GITHUB_TOKEN` or `GH_TOKEN` with write access |
 
 ## Programmatic usage
 

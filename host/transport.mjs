@@ -19,6 +19,7 @@ export function transport({
   plan,
   start,
   read,
+  page,
   listRuns,
   getPlan,
   getByKey,
@@ -117,7 +118,9 @@ export function transport({
       const rawLimit = url.searchParams.get('limit')
       const limit = rawLimit === null ? DEFAULT_EVENTS_LIMIT : Number(rawLimit)
       if (!Number.isSafeInteger(limit) || limit < 1) return error('BAD_LIMIT', 'Expected positive integer')
-      const events = run.events.slice(after, after + Math.min(limit, MAX_EVENTS_LIMIT))
+      const size = Math.min(limit, MAX_EVENTS_LIMIT)
+      if (page) return reply(page(runId, after, size))
+      const events = run.events.slice(after, after + size)
       return reply({ events, hasMore: after + events.length < run.events.length })
     }
     return error('NOT_FOUND', 'Unknown local endpoint', 404)

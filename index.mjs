@@ -1,11 +1,15 @@
 export * from './client/index.mjs'
-export { oneg, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
+export { oneg, parseModelFor, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
 export { createSandboxSession, SandboxSessionError } from './session.mjs'
 export { createCloudHost } from './host/cloud.mjs'
 export { launch } from './host/launch.mjs'
 export { readGitSource, exportUnifiedDiff } from './host/git.mjs'
 export { closeNativeBridge } from './host/native.mjs'
 export { listen } from './host/server.mjs'
+export { prepareWorkspaceSource, WorkspaceError } from './host/sandbox-workspace.mjs'
+export { buildSpans, createTelemetry } from './host/otel.mjs'
+export { buildRepoMap } from './providers/repo-map.mjs'
+export { assertSchema, validateSchema } from './providers/json-schema.mjs'
 export {
   createProvider,
   createProviderRouter,
@@ -49,6 +53,7 @@ export {
 } from './external/index.mjs'
 export {
   connectMcpServer,
+  createGitHubApi,
   createGitHubTools,
   createExternalToolRegistry,
   RESERVED_BUILTIN_TOOLS,
@@ -57,6 +62,7 @@ export {
 } from './tools/index.mjs'
 export {
   AGENT_TOOL_DEFINITIONS,
+  SDK_VERSION,
   detectEnvironment,
   getCapabilities,
   createAgentToolset,

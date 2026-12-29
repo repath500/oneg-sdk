@@ -2,7 +2,7 @@
 
 The [typed SDK](index.d.mts) runs the native **AgentRed** (`blood`) coding harness with a [native tool broker](broker/README.md), a SQLite WAL worker, an ergonomic 5-line API ([`oneg()`](oneg.mjs)), and an optional authenticated loopback HTTP/SSE service. See the [cloud worker guide](CLOUD.md) for registered routes, Git source selection, CLI, crash recovery and opt-in vendor setup.
 
-## 5-line quickstart (`v0.3.0`)
+## 5-line quickstart (`v0.4.0`)
 
 ```js
 import { oneg } from 'oneg-sdk'
@@ -24,6 +24,119 @@ console.log(res.ok, res.changedFiles, res.costUSD)
 - **Smart Provider Router (`oneg.router` / `createProviderRouter`):** Automatic failover, `'fastest'` rolling EMA latency routing, `'cheapest'` cost routing, `'round-robin'`, per-route model overrides, and circuit breakers across all 16 providers.
 - **Streaming, profiles & parallel fan-out:** `oneg.stream(task, opts)`, `oneg.agent(defaults)`, `oneg.parallel(tasks, { concurrency })`, `onTool`, `onExecOutput`, and `res.apply()`. Full low-level control stays on [`launch()`](host/launch.mjs) and `createCloudHost()`.
 
+## New in v0.4.0
+
+### Large and private repositories
+
+```js
+const res = await oneg('Fix the flaky date test', {
+  repo: 'my-org/my-repo',                  // uses GITHUB_TOKEN or GH_TOKEN if set
+  ref: 'main',
+  model: 'openrouter/tencent/hy4.1-flash',
+  sandbox: 'vercel:small',
+  test: 'node --test'
+})
+console.log(res.patch)
+```
+
+With `repo`, or with `workspaceMode: 'sandbox'` and a `dir`, the files live in the sandbox and the file tools run there. The defaults allow 50,000 files and 128 MiB, and any file name Git allows, such as `.github/workflows/ci.yml` or `app/[id]/page.tsx`. This machine fetches the repository, so the Git token never enters the sandbox and is never written to a Git config. The sandbox image needs Node, and should have Git. See [sandbox workspaces](CLOUD.md#sandbox-workspaces) for what this mode cannot do.
+
+Without it, the files are kept in the journal, with a limit of 500 files and 4 MiB. Names that the journal does not accept are left out and listed in `res.skippedFiles`.
+
+### Pull requests
+
+```js
+const res = await oneg.pr('Fix the flaky date test', {
+  repo: 'my-org/my-repo', model: 'openrouter/tencent/hy4.1-flash', sandbox: 'vercel:small', test: 'node --test'
+})
+console.log(res.pr?.url ?? res.prError?.message)
+```
+
+It opens a draft unless you pass `draft: false`. The description holds the summary, changed files, check result, tokens and cost. If GitHub refuses the pull request, the run keeps its result and `prError` says why. It does not commit binary files or changes to links and file modes.
+
+### Structured results and read-only runs
+
+```js
+const { data } = await oneg('Which exported functions have no tests?', {
+  dir: '.', model: 'openrouter/tencent/hy4.1-flash', readOnly: true,
+  schema: {
+    type: 'object', required: ['functions'], additionalProperties: false,
+    properties: { functions: { type: 'array', items: { type: 'string' } } }
+  }
+})
+console.log(data) // { functions: ['...'] }
+```
+
+The model must return a value that fits the schema, or it is asked again. `oneg()` refuses a schema with keywords it cannot check. A read-only run has no editing tools and starts no sandbox. Your own tools and MCP servers still run, so leave out any that change things.
+
+### Forks
+
+```js
+const first = await oneg(task, { dir: '.', model: 'openrouter/tencent/hy4.1-flash', database: 'runs.sqlite' })
+const second = await oneg.fork(first.runId, {
+  database: 'runs.sqlite', atStep: 3, model: 'anthropic/claude-sonnet-4-6', hint: 'Keep the public API unchanged.'
+})
+```
+
+A fork keeps the first `atStep` model turns, restores the files as they were then, and goes on from there on the same or another model. The original run does not change.
+
+### Subagents
+
+```js
+const res = await oneg('Rename the config option everywhere', {
+  dir: '.', model: 'anthropic/claude-sonnet-4-6', budget: 0.5,
+  subagents: {
+    scout: { description: 'Finds code', model: 'openrouter/tencent/hy4.1-flash', readOnly: true, budget: 0.05 }
+  }
+})
+```
+
+The model gets a `delegate` tool. A subagent sees the current files but not the conversation, and its edits come back as a patch for the parent to apply. Its cost counts against the parent's budget. `maxDepth` limits how far delegation can nest (default 2).
+
+### Hooks
+
+```js
+await oneg(task, {
+  dir: '.', model: 'openrouter/tencent/hy4.1-flash',
+  hooks: {
+    beforeTool: ({ name, args }) => name === 'delete_file' ? { deny: true, reason: 'Do not delete files.' } : undefined,
+    approveTool: async ({ name, args }) => await askSomeone(name, args), // true allows
+    afterModel: event => console.log(event)
+  }
+})
+```
+
+`beforeTool` may also return `{ modifyArgs }`. `approveTool` is asked only about calls that can change something, and anything other than a clear yes denies the call. So does a hook that throws or passes its timeout (`timeoutMs`, 30 seconds by default).
+
+### Traces
+
+Pass `telemetry: { otlpEndpoint: 'https://collector.example.com' }` to send one OpenTelemetry trace for each finished run, as OTLP over HTTP. It contains no task text, tool arguments or results unless you set `captureContent: true`.
+
+### Terminal
+
+```sh
+oneg "Fix the failing parser test" --dir . --sandbox boat:small --test "node --test" --apply
+oneg "Where is the retry logic?" --read-only
+oneg "Fix the flaky date test" --repo my-org/my-repo --test "node --test" --pr
+```
+
+Run `oneg --help` for every option. The outcome goes to stdout and progress to stderr. Set `ONEG_MODEL` and `ONEG_SANDBOX` for defaults.
+
+### Fewer tokens
+
+These are on by default in `oneg()`. Set one to `false` to turn it off. In `launch()` and registered routes they are off unless you ask for them.
+
+| Option | Effect |
+| --- | --- |
+| `promptCache` | Marks the stable part of each request for the provider's cache. `res.cacheHitRate` reports the share read from it. |
+| `concisePrompt` | A shorter system prompt that leaves out what the tool definitions already say. |
+| `repoMap` | Puts a map of at most 6 KiB in the first message: files, the main names they define, and your `AGENTS.md` or `CLAUDE.md`. |
+| `compactLarge` | Shortens old, large tool results once the history is long. The journal keeps the full text. |
+| `enhancedTools` | Several edits in one patch, line anchors, search options, `move_file`, and up to 16 calls in one turn. |
+| `syncMode: 'delta'` | Uploads only edited files to a sandbox that is already running. Set `'full'` to upload everything before each command. |
+
+Their effect on real token use has not been measured yet. The live numbers below are from v0.3.0.
+
 ## Open ecosystem coverage
 
 Two demos work without credentials. The original fixture reopens a database after an edit and verifies the recovered patch. The cloud demo exercises all five tools over HTTP with a simulated provider and simulated guests.
@@ -31,9 +144,9 @@ Two demos work without credentials. The original fixture reopens a database afte
 - **16 model providers ([`providers/`](providers/README.md)):** `openrouter`, `openai-direct`, `openai-responses`, `anthropic`, `google`, `vercel-gateway`, `openai-compatible`, plus 9 built-in presets (`groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, `lmstudio`) and `parseModelSpec()`.
 - **7 sandbox drivers ([`sandboxes/`](sandboxes/README.md)):** `boat`, `vercel`, `e2b`, `daytona`, `fly`, `modal`, and local `docker`, with **portable compute tiers** (`micro`, `small`, `medium`, `large`, `xlarge`) and `parseSandboxShorthand()`.
 - **7+ coding harnesses ([`external/`](external/README.md)):** native **AgentRed** (`blood`), plus external CLI adapters for `opencode`, `codex`, `claude-code`, `aider`, `goose`, `amp`, and `createCustomHarness()` via `createSandboxConnector()`.
-- **External tools & agent-facing MCP ([`tools/`](tools/README.md), [`agent/`](agent/README.md)):** stdio & HTTP/SSE MCP client, host-side scoped GitHub read/write tools, and the turnkey stdio MCP server (`oneg-mcp` / `turnkeep-mcp`) so coding agents can spin up verified cloud agents directly.
+- **External tools & agent-facing MCP ([`tools/`](tools/README.md), [`agent/`](agent/README.md)):** stdio & HTTP/SSE MCP client, host-side scoped GitHub read/write tools, and the turnkey stdio MCP server (`oneg-mcp` / `turnkeep-mcp`) so coding agents can start, fork and review cloud agents, or have one open a pull request.
 
-**Verification status:** Live end-to-end runs have passed on **Boat Sandbox** and **Vercel Sandbox** with `tencent/hy4.1-flash` on OpenRouter ([live evidence](CLOUD.md#live-evidence)). The 9 new provider presets, Daytona/Fly/Modal drivers, and Claude Code/Aider/Goose/Amp CLI adapters are verified with mocked HTTP, local shells (`sh` and `dash`), and scripted CLI processes — run a live smoke test with your own credentials before production use. The [product plan](../docs/cloud-agent-sdk/README.md) tracks remaining work.
+**Verification status:** Live end-to-end runs of v0.3.0 have passed on **Boat Sandbox** and **Vercel Sandbox** with `tencent/hy4.1-flash` on OpenRouter ([live evidence](CLOUD.md#live-evidence)). The features new in v0.4.0 have been tested only offline: sandbox workspaces against a local folder with real Git and Node, and pull requests, prompt caching and traces against simulated HTTP services. The 9 new provider presets, Daytona/Fly/Modal drivers, and Claude Code/Aider/Goose/Amp CLI adapters are verified with mocked HTTP, local shells (`sh` and `dash`), and scripted CLI processes — run a live smoke test with your own credentials before production use. The [product plan](../docs/cloud-agent-sdk/README.md) tracks remaining work.
 
 ## Run locally
 
@@ -61,22 +174,37 @@ The caller drives the local worker explicitly with `host.step(runId)` or `host.d
 
 ## Measure local overhead
 
-Run `make -C cloud-agent bench` for the [offline benchmark](examples/bench.mjs). After five warmups it reports median and p95 wall times for 1,000 individual native decisions and 125 complete scripted repairs. Each decision goes over a persistent length-framed stdio bridge to the release Blood binary (`BLOOD_NATIVE_MODE=oneshot` forces a fresh process per call). A repair includes plan resolution, admission, SQLite WAL commits, simulated tools, verification and the result read. On Apple silicon with Node 22.23.2, persistent framing dropped decision latency from `0.679 ms` to `0.018 ms` p50 (38× faster) and full SQLite repairs from `8.85 ms` to `0.796 ms` p50 (11× faster).
+Run `make -C cloud-agent bench` for the [offline benchmark](examples/bench.mjs). After five warmups it reports median and p95 wall times for 1,000 individual native decisions and 125 complete scripted repairs. Each decision goes over a persistent length-framed stdio bridge to the release Blood binary (`BLOOD_NATIVE_MODE=oneshot` forces a fresh process per call). A repair includes plan resolution, admission, SQLite WAL commits, simulated tools, verification and the result read. On Apple silicon with Node 22.23.2, a decision takes about `0.018 ms` and a complete repair `0.84 ms` at the median, the same as in v0.3.0. Before the persistent bridge they took `0.679 ms` and `8.85 ms`.
+
+### Larger workspaces
+
+The same command also runs [bench-workspace.mjs](examples/bench-workspace.mjs): 300 files (2.4 MB), a database on disk, 46 scripted model calls, ten edits and ten commands. The model and the sandbox are simulated, so this is the time the SDK itself adds.
+
+| | v0.3.0 | v0.4.0 |
+| --- | ---: | ---: |
+| Median time, 8 runs | 1,542 ms | **92 ms** |
+| Files uploaded to the sandbox | 3,000 | **309** |
+| Database size | 10.4 MB | **3.1 MB** |
+
+Most of the time came from saving and sending the whole workspace on every step. Now each step writes only what changed, and the broker keeps the files between calls. The gain depends on the size of the workspace, and a small one sees almost none of it. v0.4.0 also commits with SQLite's `synchronous = NORMAL` by default instead of `FULL`. That made no difference here: with `FULL` the median was 91 ms.
 
 ### Against libfx
 
-Run `npm ci --ignore-scripts` in `benchmarks/`, then `make -C cloud-agent compare`. The [comparison](benchmarks/libfx.mjs) gives libfx 0.0.21 and the Blood host the same scripted HTTP model, decisions and in-memory files. It measures engine overhead, not task quality, sandboxes or real models. One run of 100 samples on Apple silicon with Node 22.23.2 gave these medians (with `synchronous = FULL` WAL SQLite).
+Run `npm ci --ignore-scripts` in `benchmarks/`, then `make -C cloud-agent compare`. The [comparison](benchmarks/libfx.mjs) gives libfx 0.0.21 and the Blood host the same scripted HTTP model, decisions and in-memory files. It measures engine overhead, not task quality, sandboxes or real models. One run of 100 samples on Apple silicon with Node 22.23.2 gave these times. The baseline row is from before the persistent bridge.
 
 | Engine | 5 model calls (p50 / p95) | 21 model calls (p50 / p95) |
 | --- | ---: | ---: |
-| libfx engine, no storage | 8.72 / 9.19 ms | 34.37 / 35.87 ms |
-| libfx agent, local files | 17.07 / 18.93 ms | 35.43 / 42.36 ms |
+| libfx engine, no storage | 8.85 / 9.54 ms | 34.72 / 36.18 ms |
+| libfx agent, local files | 17.57 / 19.14 ms | 35.38 / 42.03 ms |
 | Blood host, SQLite (baseline, one-shot binaries) | 21.43 / 23.19 ms | 91.55 / 95.65 ms |
-| **Blood host, SQLite (persistent framing + coalesced drain)** | **9.58 / 10.67 ms** | **38.06 / 40.00 ms** |
+| Blood host, SQLite (v0.3.0) | 9.73 ms p50 | 37.99 ms p50 |
+| **Blood host, SQLite (v0.4.0)** | **9.84 / 11.29 ms** | **37.36 / 40.15 ms** |
 
-Blood is now **1.8× faster than `libfx agent`** on 5-call runs and matches `libfx agent` on 21-call p95 while keeping full SQLite WAL durability. The engines store different records, so treat the durable rows as a guide and not a storage benchmark.
+On 5 calls the Blood host takes 1.8× less time than `libfx agent`. On 21 calls it takes about 6% more. v0.4.0 is within noise of v0.3.0 here, because the files are tiny. The engines store different records, so treat the durable rows as a guide and not a storage benchmark.
 
 ### Live, against Rivet and libfx (Vercel + Boat)
+
+These runs used v0.3.0. v0.4.0 has not been measured live.
 
 [benchmarks/live.mjs](benchmarks/live.mjs) gives four engines the same [three repairs](benchmarks/fixtures.mjs), model (`tencent/hy4.1-flash`, pinned to Tencent) and hidden checks across 3 repetitions each (36 live runs on 28 December 2026). Full raw trials are in [2026-12-28-oneg-sweep.json](benchmarks/results/2026-12-28-oneg-sweep.json) (prior baseline in [2026-12-28-hy4.json](benchmarks/results/2026-12-28-hy4.json) and intermediate run in [2026-12-28-hy4-improved.json](benchmarks/results/2026-12-28-hy4-improved.json)).
 
@@ -109,7 +237,8 @@ Blood is now **1.8× faster than `libfx agent`** on 5-call runs and matches `lib
 
 ## Boundaries
 
-- The SQLite store is for a trusted local user and synthetic data. Each run stores one small serialized snapshot. No multi-tenant identity, encryption, external side-effect guarantee or production durability is implied.
+- The SQLite store is for a trusted local user and synthetic data. No multi-tenant identity, encryption, external side-effect guarantee or production durability is implied. By default a power loss can lose the last commits. Pass `synchronous: 'FULL'` to prevent that.
+- Costs are estimates. Without `pricing`, `oneg()` prices a `budget` at an assumed $0.15 per million input tokens and $0.60 per million output tokens, so pass real rates when the limit matters.
 - The host communicates with release Blood binaries over a persistent length-framed stdio worker (`BLOOD_NATIVE_MODE=oneshot` restores one-process-per-decision mode). The JSON contract remains observable and fixtures reproducible.
 - The fixture is fixed. Changing the task, source, model or policy cannot cause arbitrary code execution. The separate cloud worker requires an explicitly registered route.
 - The [harness plan](../docs/cloud-agent-sdk/native-harness.md) covers inference, broader tools, crash recovery and the libfx comparison. This demo establishes local replay and patch correctness only.

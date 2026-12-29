@@ -8,6 +8,7 @@ struct Seen {
     text: str = ""
     code: str = ""
     message: str = ""
+    hashline: str = ""
 }
 
 fn digest(c: str) -> str {
@@ -363,4 +364,185 @@ test "the cli writes one json line" {
         main()?
         assert std.sys.Stdio.Capture.stdout_text()? == "{\"kind\":\"result\",\"output\":\"{\\\"files\\\":[]}\"}\n"
     }
+}
+
+fn edit_args(rest: str) -> str { "{\"path\":\"src/b.ts\",$rest}" }
+
+fn loose(text: str, before: str, after: str) -> Seen fails { std.json.Bad } {
+    let args = "{\"path\":\"f\",\"edits\":[{\"before\":${std.json.encode(before)},\"after\":${std.json.encode(after)}}]}"
+    call([file("f", text, true)], "apply_patch", args)?
+}
+
+test "move_file renames a writable file to a free path" {
+    let input = std.json.encode(Request { files: workspace(), name: "move_file", args: "{\"from\":\"src/b.ts\",\"to\":\"lib/b.ts\"}" })
+    assert handle_json(std.bytes.of_str(input)) == "{\"kind\":\"move\",\"from\":\"src/b.ts\",\"to\":\"lib/b.ts\"}"
+    let cases = [
+        ("README.md", "b", "not_writable"), ("gone", "b", "not_found"), ("src/b.ts", "README.md", "already_exists"),
+        ("src/b.ts", "../b", "invalid_path"), ("src/b.ts", "README.md/b", "invalid_path"),
+        ("src/b.ts", "src/b.ts", "invalid_arguments"),
+    ]
+    for case in cases {
+        assert call(workspace(), "move_file", "{\"from\":\"${case.0}\",\"to\":\"${case.1}\"}")?.code == case.2
+    }
+    // A file may move into a folder that has its old name, and back out.
+    assert call(workspace(), "move_file", "{\"from\":\"src/b.ts\",\"to\":\"src/b.ts/index.ts\"}")?.kind == "move"
+    let stale = "{\"from\":\"src/b.ts\",\"to\":\"c\",\"expected\":\"${digest("b")}\"}"
+    assert call(workspace(), "move_file", stale)?.code == "digest_mismatch"
+}
+
+test "edits are located in the original file and applied together" {
+    let got = call(workspace(), "apply_patch", edit_args("\"edits\":[{\"before\":\"three\",\"after\":\"3\\nmore\"},{\"before\":\"one\",\"after\":\"three\"}]"))?
+    assert got.kind == "edit"
+    assert got.text == "three\ntwo\n3\nmore two\n"
+    let bad = call(workspace(), "apply_patch", edit_args("\"edits\":[{\"before\":\"one\",\"after\":\"1\"},{\"before\":\"nope\",\"after\":\"\"}]"))?
+    assert bad.code == "no_match"
+    assert bad.message.starts_with("edit 2: ")
+    let twice = call(workspace(), "apply_patch", edit_args("\"edits\":[{\"before\":\"one\\ntwo\",\"after\":\"1\"},{\"before\":\"two\\nthree\",\"after\":\"\"}]"))?
+    assert twice.code == "overlapping_edits"
+    for rest in ["\"edits\":[]", "\"edits\":[{\"before\":\"one\",\"after\":\"1\"}],\"after\":\"x\"", "\"edits\":[{\"before\":\"one\",\"after\":\"one\"}]", "\"edits\":[{\"after\":\"x\"}]"] {
+        assert call(workspace(), "apply_patch", edit_args(rest))?.code == "invalid_arguments"
+    }
+    let many: Vec<str> = []
+    for _ in 0..=MAX_EDITS { many.push("{\"before\":\"one\",\"after\":\"1\"}") }
+    assert call(workspace(), "apply_patch", edit_args("\"edits\":[${std.text.join(many, ",")}]"))?.code == "limit_exceeded"
+}
+
+test "an edits list may differ in spaces and keeps the file's indentation" {
+    let text = "a\n    if x {\n\t  y(1,  2)\n    }\nb\n"
+    let got = loose(text, "if x {\n  y(1, 2)\n}", "if z {\n  y(3)\n}")?
+    assert got.kind == "edit"
+    assert got.text == "a\n    if z {\n      y(3)\n    }\nb\n"
+    assert loose("x = 1\r\ny\r\n", "x  =  1", "x = 2")?.text == "x = 2\r\ny\r\n"
+    assert loose("a b\n a  b\n", "a   b", "c")?.code == "ambiguous_match"
+    assert loose("ab\n", "a b", "c")?.code == "no_match"
+    assert loose("a\n\nb\n", "  \n", "c")?.code == "no_match"
+    // The single form stays exact unless the host asks.
+    assert patch("  a  b\n", "a b", "c")?.code == "no_match"
+}
+
+fn four_lines() -> str { "one\ntwo\nthree\nfour\n" }
+
+fn anchored(rest: str) -> Seen fails { std.json.Bad } {
+    call([file("f", four_lines(), true)], "apply_patch", "{\"path\":\"f\",$rest}")?
+}
+
+test "anchors name lines and detect a change" {
+    let text = four_lines()
+    let read = call([file("f", text, true)], "read", "{\"path\":\"f\",\"hashline\":true,\"startLine\":2,\"endLine\":3}")?
+    let two = anchor(2, "two")
+    let three = anchor(3, "three")
+    assert std.json.decode<ReadRangeOutput>(read.output)?.text == "$two|two\n$three|three\n"
+    let numbered = call([file("f", text, true)], "read", "{\"path\":\"f\",\"lineNumbers\":true}")?
+    assert std.json.decode<ReadRangeOutput>(numbered.output)?.text == "1|one\n2|two\n3|three\n4|four\n"
+
+    let got = anchored("\"startAnchor\":\"$two\",\"endAnchor\":\"$three\",\"after\":\"2\"")?
+    assert got.text == "one\n2\nfour\n"
+    assert got.hashline == "${anchor(2, "2")}|2\n"
+    assert anchored("\"startAnchor\":\"$two\",\"after\":\"\"")?.text == "one\nthree\nfour\n"
+    assert anchored("\"startAnchor\":\"$two\",\"after\":\"x\\ny\\n\"")?.text == "one\nx\ny\nthree\nfour\n"
+    assert anchored("\"startAnchor\":\"2:zz\",\"after\":\"\"")?.code == "stale_anchor"
+    assert anchored("\"startAnchor\":\"$three\",\"endAnchor\":\"$two\",\"after\":\"\"")?.code == "stale_anchor"
+    assert anchored("\"startAnchor\":\"$two\",\"before\":\"two\",\"after\":\"\"")?.code == "invalid_arguments"
+    assert anchored("\"endAnchor\":\"$two\",\"before\":\"two\",\"after\":\"\"")?.code == "invalid_arguments"
+    // Both anchors come from one read, although the first edit moves the second line.
+    let both = anchored("\"edits\":[{\"startAnchor\":\"${anchor(1, "one")}\",\"after\":\"1\\n1b\"},{\"startAnchor\":\"${anchor(4, "four")}\",\"after\":\"4\"}]")?
+    assert both.text == "1\n1b\ntwo\nthree\n4\n"
+    assert both.hashline == "${anchor(1, "1")}|1\n${anchor(2, "1b")}|1b\n${anchor(5, "4")}|4\n"
+    assert patch(text, "two", "2")?.hashline == ""
+}
+
+fn mixed_case() -> Vec<File> {
+    let files = workspace()
+    files.push(file("src/c.md", "TWO\ntwo\n", true))
+    files
+}
+
+fn found(rest: str) -> str fails { std.json.Bad } {
+    call(mixed_case(), "search", "{\"query\":\"Two\",\"caseInsensitive\":true,$rest}")?.output.clone()
+}
+
+test "search options narrow and shorten the answer" {
+    assert found("\"filesOnly\":true")? == "{\"files\":[\"README.md\",\"src/b.ts\",\"src/c.md\"],\"truncated\":false}"
+    assert found("\"filesOnly\":true,\"pathGlob\":\"src/*.ts\"")? == "{\"files\":[\"src/b.ts\"],\"truncated\":false}"
+    assert found("\"countOnly\":true")? == "{\"matches\":5,\"files\":3}"
+    assert found("\"pathGlob\":\"**/*.md\"")?.contains("\"path\":\"src/c.md\",\"line\":1,\"column\":1,\"text\":\"TWO\"")
+    assert call(mixed_case(), "search", "{\"query\":\"Two\"}")?.output == "{\"matches\":[],\"truncated\":false}"
+    assert call(mixed_case(), "search", "{\"query\":\"two\",\"pathGlob\":\"../*\"}")?.code == "invalid_arguments"
+    let many = call([file("f", repeat("x\n", 1000), true)], "search", "{\"query\":\"x\",\"countOnly\":true}")?
+    assert many.output == "{\"matches\":1000,\"files\":1}"
+}
+
+test "list can leave out digests" {
+    let got = call(workspace(), "list", "{\"digests\":false}")?
+    assert got.output == "{\"files\":[{\"path\":\"README.md\",\"bytes\":10,\"writable\":false},{\"path\":\"src/b.ts\",\"bytes\":18,\"writable\":true}]}"
+    assert call(workspace(), "list", "{\"digests\":true}")?.output == call(workspace(), "list", "{}")?.output
+}
+
+fn ask(mut s: Session, move request: SessionRequest) -> str { s.handle(std.bytes.of_str(std.json.encode(request))) }
+
+fn session_request(op: str, id: str, generation: u64) -> SessionRequest {
+    SessionRequest { op: op.clone(), workspace_id: id.clone(), generation }
+}
+
+test "a session answers from the files it holds" {
+    let s = Session.new()
+    let read = SessionRequest { name: "read", args: "{\"path\":\"src/b.ts\"}", ..session_request("call", "w", 1) }
+    let miss = "{\"kind\":\"cache_miss\"}"
+    assert ask(mut s, read.clone()) == miss
+    assert ask(mut s, SessionRequest { files: .Some(workspace()), ..session_request("load", "w", 1) }) == "{\"kind\":\"loaded\",\"files\":2}"
+    let direct = handle_json(std.bytes.of_str(std.json.encode(Request { files: workspace(), name: "read", args: read.args.clone() })))
+    assert ask(mut s, read.clone()) == direct
+
+    let change = SessionRequest { files: .Some([file("src/b.ts", "new\n", true), file("c", "", true)]), removed: ["README.md"], base: 1, ..session_request("patch", "w", 2) }
+    assert ask(mut s, change.clone()) == "{\"kind\":\"loaded\",\"files\":2}"
+    assert ask(mut s, read.clone()) == miss
+    assert ask(mut s, SessionRequest { generation: 2, ..read.clone() }).contains("new")
+    // Generation 1 is gone, so the same change cannot apply twice.
+    assert ask(mut s, move change) == miss
+    assert ask(mut s, SessionRequest { generation: 2, ..read.clone() }) == miss
+    // A call can bring its files.
+    assert ask(mut s, SessionRequest { files: .Some(workspace()), ..move read }) == direct
+}
+
+fn listing(id: str) -> SessionRequest { SessionRequest { name: "list", args: "{}", ..session_request("call", id, 1) } }
+
+test "a session keeps the two most recent workspaces" {
+    let s = Session.new()
+    for id in ["a", "b"] { ask(mut s, SessionRequest { files: .Some(workspace()), ..session_request("load", id, 1) }) }
+    assert ask(mut s, listing("a")).contains("README.md")
+    ask(mut s, SessionRequest { files: .Some([]), ..session_request("load", "c", 1) })
+    assert ask(mut s, listing("b")).contains("cache_miss")
+    assert ask(mut s, listing("a")).contains("README.md")
+    assert ask(mut s, listing("c")).contains("files")
+}
+
+test "a batch reads up to twelve files in order" {
+    let s = Session.new()
+    let batch = SessionRequest { files: .Some(workspace()), paths: ["src/b.ts", "gone", "../x"], ..session_request("batch_read", "w", 1) }
+    let a = digest("a")
+    assert ask(mut s, move batch) == "{\"kind\":\"batch\",\"results\":[{\"path\":\"src/b.ts\",\"text\":\"one\\ntwo\\nthree two\\n\",\"digest\":\"$a\"},{\"path\":\"gone\",\"text\":\"\",\"digest\":\"\",\"error\":\"not_found\"},{\"path\":\"../x\",\"text\":\"\",\"digest\":\"\",\"error\":\"invalid_path\"}]}"
+    let paths: Vec<str> = []
+    for i in 0..=MAX_BATCH_READS { paths.push("f$i") }
+    assert ask(mut s, SessionRequest { paths: move paths, ..session_request("batch_read", "w", 1) }).contains("limit_exceeded")
+}
+
+test "a session refuses bad requests and unsafe files" {
+    let s = Session.new()
+    for input in ["{\"op\":", "{\"op\":\"call\"}", "{\"op\":\"call\",\"workspaceId\":\"w\",\"generation\":1,\"x\":1}"] {
+        assert s.handle(std.bytes.of_str(input)).contains("invalid_input")
+    }
+    assert ask(mut s, session_request("load", "", 1)).contains("invalid_input")
+    assert ask(mut s, session_request("patch", "w", 1)).contains("invalid_input")
+    assert ask(mut s, SessionRequest { files: .Some([]), ..session_request("shell", "w", 1) }).contains("invalid_input")
+    assert ask(mut s, SessionRequest { files: .Some([file("../a", "", true)]), ..session_request("load", "w", 1) }).contains("invalid_path")
+    // The older request still works on the same connection.
+    assert s.handle(std.bytes.of_str("{\"files\":[],\"name\":\"list\",\"args\":\"{}\"}")).contains("result")
+}
+
+test "a lenient call lets one patch differ in spaces" {
+    let s = Session.new()
+    let args = "{\"path\":\"src/b.ts\",\"before\":\"three  two\",\"after\":\"3\"}"
+    let strict = SessionRequest { files: .Some(workspace()), name: "apply_patch", args, ..session_request("call", "w", 1) }
+    assert ask(mut s, strict.clone()).contains("no_match")
+    assert ask(mut s, SessionRequest { lenient: true, ..move strict }).contains("one\\ntwo\\n3\\n")
 }

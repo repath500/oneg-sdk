@@ -5,7 +5,7 @@
  */
 
 export { MCP_PROTOCOL_VERSION, connectMcpServer } from './mcp-client.mjs'
-export { createGitHubTools } from './github.mjs'
+export { createGitHubApi, createGitHubTools } from './github.mjs'
 export { RESERVED_BUILTIN_TOOLS, createExternalToolRegistry } from './registry.mjs'
 export {
   DEFAULT_MAX_OUTPUT_BYTES,

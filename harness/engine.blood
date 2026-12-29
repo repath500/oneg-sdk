@@ -26,7 +26,7 @@ pub const MAX_TOOL_NAME_BYTES: u64 = 64
 const REJECTION_PREFIX: str = "{\"error\":"
 
 @derive(Copy, Eq, Show)
-pub enum Tool { Read, ReadMany, List, Search, Glob, ApplyPatch, WriteFile, DeleteFile, RunRecipe, Exec }
+pub enum Tool { Read, ReadMany, List, Search, Glob, ApplyPatch, WriteFile, DeleteFile, MoveFile, RunRecipe, Exec }
 
 pub fn Tool.from_name(name: str) -> Option<Tool> {
     match name {
@@ -37,6 +37,7 @@ pub fn Tool.from_name(name: str) -> Option<Tool> {
         "glob" => .Some(.Glob),
         "apply_patch" => .Some(.ApplyPatch),
         "write_file" => .Some(.WriteFile),
+        "move_file" => .Some(.MoveFile),
         "delete_file" => .Some(.DeleteFile),
         "run_recipe" => .Some(.RunRecipe),
         "exec" => .Some(.Exec),
@@ -46,7 +47,7 @@ pub fn Tool.from_name(name: str) -> Option<Tool> {
 
 /// Whether an accepted call of this tool changes workspace files.
 pub fn Tool.is_edit(tool: Tool) -> bool {
-    tool is .ApplyPatch | .WriteFile | .DeleteFile
+    tool is .ApplyPatch | .WriteFile | .DeleteFile | .MoveFile
 }
 
 /// One committed observation. `Call`, `ModelError` and `Done` are completed model responses.
@@ -58,6 +59,8 @@ pub enum Fact {
     /// A response the host could not use. The model gets another turn.
     ModelError { reason: str }
     Result { result: ToolResult }
+    /// Guidance the host adds between turns, such as a hint after a fork. It uses no budget.
+    Steer { text: str }
     Done { summary: str }
     Cancel
 }
@@ -187,6 +190,7 @@ pub fn Engine.apply(mut e: Engine, move fact: Fact) {
         }
         .ModelError { reason } => e.apply_model_error(reason),
         .Result { result } => e.apply_result(move result),
+        .Steer { text } => e.apply_steer(text),
         .Done { summary } => e.apply_done(move summary),
     }
 }
@@ -231,6 +235,22 @@ priv fn Engine.apply_model_error(mut e: Engine, reason: str) {
     if e.model_errors >= MAX_MODEL_ERRORS {
         e.halt(.RepeatedCall, "$MAX_MODEL_ERRORS unusable model responses in a row")
     }
+}
+
+priv fn Engine.apply_steer(mut e: Engine, text: str) {
+    if e.pending is .Some(_) {
+        e.halt(.MalformedHistory, "steering text while a tool result is outstanding")
+        return
+    }
+    if text.len() > MAX_ARGS_BYTES {
+        e.halt(.LimitExceeded, "steering text is above $MAX_ARGS_BYTES bytes")
+        return
+    }
+    // New guidance is a reason to repeat a call, and the next call starts its own turn.
+    e.recent.clear()
+    e.model_errors = 0
+    e.rejected_edits = 0
+    e.batch = 0
 }
 
 priv fn Engine.open_call(mut e: Engine, move call: Call) {

@@ -13,6 +13,10 @@ pub const MAX_OUTPUT_BYTES: u64 = 4194304
 pub const MAX_QUERY_BYTES: u64 = 256
 pub const MAX_MATCHES: u64 = 200
 pub const MAX_EXCERPT_BYTES: u64 = 512
+/// Paths returned by a filesOnly search.
+pub const MAX_FILE_MATCHES: u64 = 500
+/// Edits one apply_patch call may hold.
+pub const MAX_EDITS: u64 = 32
 pub const MAX_EXEC_CMD_BYTES: u64 = 64
 pub const MAX_EXEC_ARGS: u64 = 32
 pub const MAX_EXEC_ARG_BYTES: u64 = 16384
@@ -24,12 +28,18 @@ const HINT_LINES: u64 = 5
 const HINT_LINE_BYTES: u64 = 200
 /// Bounds the work spent looking for the closest lines.
 const HINT_WORDS: u64 = 16
+/// Bytes the whitespace match may compare before it gives up.
+const FUZZY_WORK_BYTES: u64 = 8388608
+/// Fresh anchors returned after an anchored edit.
+const MAX_FRESH_BYTES: u64 = 4096
 
 pub enum Reply {
     Result { output: str }
     /// The complete new text. `path` may name a file that is not in the snapshot yet.
-    Edit { path: str, text: str }
+    /// `hashline` holds fresh anchors for the changed lines when the edit used anchors.
+    Edit { path: str, text: str, hashline: str = "" }
     Delete { path: str }
+    Move { from: str, to: str }
     Recipe
     Exec { cmd: str, args: Vec<str> }
 }
@@ -42,25 +52,36 @@ fn refusal(code: str, message: str) -> Refusal {
 
 pub fn handle(request: Request) -> Reply fails { Refusal } {
     let order = check_files(request.files)?
-    if request.args.len() > MAX_ARGS_BYTES {
+    run_tool(request.files, order, request.name, request.args, .Exact)?
+}
+
+/// Whether a patch that does not match exactly may match whole lines that differ only in
+/// spaces and tabs. `edits` lists always may.
+@derive(Copy, Eq)
+pub enum Matching { Exact, Whitespace }
+
+/// Runs one tool on files that `check_files` has already accepted.
+pub fn run_tool(files: Vec<File>, order: Vec<u64>, name: str, args: str, matching: Matching) -> Reply fails { Refusal } {
+    if args.len() > MAX_ARGS_BYTES {
         fail refusal("limit_exceeded", "args is above $MAX_ARGS_BYTES bytes")
     }
-    match request.name {
-        "list" => list(request.files, order, request.args)?,
-        "search" => search(request.files, order, request.args)?,
-        "glob" => glob(request.files, order, request.args)?,
-        "read" => read(request.files, request.args)?,
-        "apply_patch" => apply_patch(request.files, request.args)?,
-        "write_file" => write_file(request.files, request.args)?,
-        "delete_file" => delete_file(request.files, request.args)?,
-        "run_recipe" => run_recipe(request.args)?,
-        "exec" => exec(request.args)?,
-        _ => fail refusal("unknown_tool", "tool must be list, search, glob, read, apply_patch, write_file, delete_file, run_recipe or exec"),
+    match name {
+        "list" => list(files, order, args)?,
+        "search" => search(files, order, args)?,
+        "glob" => glob(files, order, args)?,
+        "read" => read(files, args)?,
+        "apply_patch" => apply_patch(files, args, matching)?,
+        "write_file" => write_file(files, args)?,
+        "move_file" => move_file(files, args)?,
+        "delete_file" => delete_file(files, args)?,
+        "run_recipe" => run_recipe(args)?,
+        "exec" => exec(args)?,
+        _ => fail refusal("unknown_tool", "tool must be list, search, glob, read, apply_patch, write_file, move_file, delete_file, run_recipe or exec"),
     }
 }
 
 /// Checks the whole snapshot and returns file positions in path byte order.
-fn check_files(files: Vec<File>) -> Vec<u64> fails { Refusal } {
+pub fn check_files(files: Vec<File>) -> Vec<u64> fails { Refusal } {
     if files.len() > MAX_FILES { fail refusal("limit_exceeded", "more than $MAX_FILES files") }
     let total: u64 = 0
     let order: Vec<u64> = []
@@ -151,7 +172,13 @@ fn list_entry(file: File) -> ListEntry {
 }
 
 fn list(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal } {
-    parse_args<ListArgs>(args, "{}")?
+    if !parse_args<ListArgs>(args, "{digests?}")?.digests {
+        let short: Vec<ShortEntry> = []
+        for i in order {
+            short.push(ShortEntry { path: files[i].path.clone(), bytes: files[i].text.len(), writable: files[i].writable })
+        }
+        return result(std.json.encode(ShortList { files: move short }))?
+    }
     let entries: Vec<ListEntry> = []
     for i in order { entries.push(list_entry(files[i])) }
     result(std.json.encode(ListOutput { files: move entries }))?
@@ -171,15 +198,20 @@ fn glob(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal }
 }
 
 fn read(files: Vec<File>, args: str) -> Reply fails { Refusal } {
-    let wanted = parse_args<ReadArgs>(args, "{path, startLine?, endLine?}")?
+    let wanted = parse_args<ReadArgs>(args, "{path, startLine?, endLine?, lineNumbers?, hashline?}")?
     let i = find_file(files, wanted.path)?
-    if wanted.start_line is .Some(_) || wanted.end_line is .Some(_) {
-        return read_range(files[i], wanted.start_line ?? 1, wanted.end_line)?
+    let labels: Labels = if wanted.hashline { .Anchors } else if wanted.numbers { .Numbers } else { .Plain }
+    if wanted.start_line is .Some(_) || wanted.end_line is .Some(_) || labels != .Plain {
+        return read_range(files[i], wanted.start_line ?? 1, wanted.end_line, labels)?
     }
     result(std.json.encode(ReadOutput { text: files[i].text.clone(), digest: files[i].digest.clone() }))?
 }
 
-fn read_range(file: File, start: u64, end: Option<u64>) -> Reply fails { Refusal } {
+/// What goes in front of each line: nothing, `42|`, or `42:a3|`.
+@derive(Copy, Eq)
+enum Labels { Plain, Numbers, Anchors }
+
+fn read_range(file: File, start: u64, end: Option<u64>, labels: Labels) -> Reply fails { Refusal } {
     let last = end ?? std.u64.MAX
     if start == 0 || last < start {
         fail refusal("invalid_arguments", "startLine must be at least 1 and endLine at least startLine")
@@ -187,11 +219,20 @@ fn read_range(file: File, start: u64, end: Option<u64>) -> Reply fails { Refusal
     let text: view str = file.text
     let line: u64 = 0
     let from: u64 = 0
+    let labeled = ""
     let slice_start: u64 = 0
     let slice_end: u64 = 0
     while from < text.len() {
         line += 1
         let next = if next_match(text, "\n", from) is .Some(at) { at + 1 } else { text.len() }
+        if line >= start && line <= last && labels != .Plain {
+            let body: view str = text[from..next]
+            if labels == .Anchors { labeled.push("${anchor(line, body)}|") } else { labeled.push("$line|") }
+            labeled.push(body)
+            if labeled.len() > MAX_OUTPUT_BYTES {
+                fail refusal("limit_exceeded", "output is above $MAX_OUTPUT_BYTES bytes; read a line range")
+            }
+        }
         if line == start { slice_start = from }
         if line >= start && line <= last { slice_end = next }
         from = next
@@ -201,7 +242,7 @@ fn read_range(file: File, start: u64, end: Option<u64>) -> Reply fails { Refusal
         fail refusal("invalid_arguments", "startLine is past the end; the file has $line lines")
     }
     result(std.json.encode(ReadRangeOutput {
-        text: text[slice_start..slice_end].clone(),
+        text: if labels != .Plain { move labeled } else { text[slice_start..slice_end].clone() },
         digest: file.digest.clone(),
         start_line: start,
         end_line: std.num.min(last, line),
@@ -272,25 +313,66 @@ fn next_char(text: str, from: u64) -> u64 {
 }
 
 fn search(files: Vec<File>, order: Vec<u64>, args: str) -> Reply fails { Refusal } {
-    let query = parse_args<SearchArgs>(args, "{query}")?.query
+    let opts = parse_args<SearchArgs>(args, "{query, caseInsensitive?, pathGlob?, filesOnly?, countOnly?}")?
+    let query = if opts.insensitive { std.text.ascii_lower_str(opts.query) } else { opts.query.clone() }
+    if !opts.glob.is_empty() && (!is_safe_path(opts.glob) || opts.glob.len() > MAX_QUERY_BYTES) {
+        fail refusal("invalid_arguments", "pathGlob must be a relative path of at most $MAX_QUERY_BYTES bytes using *, ** or ?")
+    }
     if query.is_empty() || query.len() > MAX_QUERY_BYTES || query.contains("\n") {
         fail refusal("invalid_arguments", "query must be one line of 1 to $MAX_QUERY_BYTES bytes")
     }
-    let matches: Vec<SearchMatch> = []
+    let parts = opts.glob.split("/")
+    let picked: Vec<u64> = []
     for i in order {
-        if search_file(files[i], query, mut matches) {
-            return result(std.json.encode(SearchOutput { matches: move matches, truncated: true }))?
-        }
+        if opts.glob.is_empty() || glob_path(parts, files[i].path.split("/")) { picked.push(i) }
     }
-    result(std.json.encode(SearchOutput { matches: move matches, truncated: false }))?
+    if opts.count_only { return result(std.json.encode(count_matches(files, picked, query, opts.insensitive)))? }
+    if opts.files_only { return result(std.json.encode(matching_files(files, picked, query, opts.insensitive)))? }
+    let matches: Vec<SearchMatch> = []
+    let truncated = for i in picked {
+        if search_file(files[i], query, opts.insensitive, mut matches) { break true }
+    } else { false }
+    result(std.json.encode(SearchOutput { matches: move matches, truncated }))?
+}
+
+/// Counting has no match limit, because the answer stays small.
+fn count_matches(files: Vec<File>, picked: Vec<u64>, query: str, insensitive: bool) -> SearchCount {
+    let total = SearchCount { matches: 0, files: 0 }
+    for i in picked {
+        let folded = if insensitive { std.text.ascii_lower_str(files[i].text) } else { "" }
+        let text: view str = if insensitive { folded } else { files[i].text }
+        let lines: u64 = 0
+        let from: u64 = 0
+        while next_match(text, query, from) is .Some(at) {
+            lines += 1
+            from = (next_match(text, "\n", at) ?? text.len()) + 1
+            if from > text.len() { break }
+        }
+        total.matches += lines
+        if lines > 0 { total.files += 1 }
+    }
+    total
+}
+
+fn matching_files(files: Vec<File>, picked: Vec<u64>, query: str, insensitive: bool) -> SearchFiles {
+    let found: Vec<str> = []
+    for i in picked {
+        let hit = if insensitive { std.text.ascii_lower_str(files[i].text).contains(query) } else { files[i].text.contains(query) }
+        if !hit { continue }
+        if found.len() == MAX_FILE_MATCHES { return SearchFiles { files: move found, truncated: true } }
+        found.push(files[i].path.clone())
+    }
+    SearchFiles { files: move found, truncated: false }
 }
 
 /// Adds the first match on each line. Returns true when a match did not fit.
-fn search_file(file: File, query: str, mut matches: Vec<SearchMatch>) -> bool {
+fn search_file(file: File, query: str, insensitive: bool, mut matches: Vec<SearchMatch>) -> bool {
     let line: u64 = 1
     let line_start: u64 = 0
     let from: u64 = 0
-    while next_match(file.text, query, from) is .Some(at) {
+    let folded = if insensitive { std.text.ascii_lower_str(file.text) } else { "" }
+    let haystack: view str = if insensitive { folded } else { file.text }
+    while next_match(haystack, query, from) is .Some(at) {
         if matches.len() == MAX_MATCHES { return true }
         while next_match(file.text, "\n", line_start) is .Some(newline) {
             if newline > at { break }
@@ -323,30 +405,6 @@ fn excerpt(text: str, line_start: u64, line_end: u64, at: u64, match_end: u64) -
 
 fn next_match(text: str, needle: str, from: u64) -> Option<u64> {
     (try text.find_from(needle, from)).ok()
-}
-
-fn apply_patch(files: Vec<File>, args: str) -> Reply fails { Refusal } {
-    let patch = parse_args<PatchArgs>(args, "{path, expected?, before, after}")?
-    if patch.before.is_empty() { fail refusal("invalid_arguments", "before must not be empty") }
-    if patch.before == patch.after { fail refusal("invalid_arguments", "before and after are the same") }
-    let i = find_file(files, patch.path)?
-    if !files[i].writable { fail refusal("not_writable", "file is read only") }
-    check_expected(files[i], patch.expected)?
-    let text: view str = files[i].text
-    let .Some(at) = next_match(text, patch.before, 0) else {
-        fail refusal("no_match", no_match_message(files[i], patch.before))
-    }
-    // Starting one byte later also catches overlapping matches.
-    if next_match(text, patch.before, at + 1) is .Some(_) {
-        fail refusal("ambiguous_match", "before occurs more than once; include more context")
-    }
-    if text.len() - patch.before.len() + patch.after.len() > MAX_FILE_BYTES {
-        fail refusal("limit_exceeded", "edited file would be above $MAX_FILE_BYTES bytes")
-    }
-    let updated = text[0..at].clone()
-    updated.push(patch.after)
-    updated.push(text[at + patch.before.len()..text.len()])
-    Reply.Edit { path: files[i].path.clone(), text: move updated }
 }
 
 /// Tells the model what the file says now, so it can correct the patch without another read.
@@ -486,4 +544,258 @@ fn exec(args: str) -> Reply fails { Refusal } {
         }
     }
     Reply.Exec { cmd: parsed.cmd.clone(), args: parsed.args.clone() }
+}
+
+/// Renames a file. The host checks that the route may both create and delete.
+fn move_file(files: Vec<File>, args: str) -> Reply fails { Refusal } {
+    let wanted = parse_args<MoveArgs>(args, "{from, to, expected?}")?
+    let i = find_file(files, wanted.from)?
+    if !files[i].writable { fail refusal("not_writable", "file is read only") }
+    check_expected(files[i], wanted.expected)?
+    if !is_safe_path(wanted.to) { fail refusal("invalid_path", "to is not a safe relative path") }
+    if wanted.to == wanted.from { fail refusal("invalid_arguments", "from and to are the same") }
+    for file in files {
+        if file.path == wanted.to { fail refusal("already_exists", "a file already has that path") }
+        // The source is leaving, so only the other files can be in the way.
+        if file.path == wanted.from { continue }
+        if file.path.starts_with("${wanted.to}/") || wanted.to.starts_with("${file.path}/") {
+            fail refusal("invalid_path", "path needs a file and a folder with the same name")
+        }
+    }
+    Reply.Move { from: wanted.from.clone(), to: wanted.to.clone() }
+}
+
+/// A line number and an 8-bit check of the line. It catches a stale line number cheaply, but
+/// only `expected` proves that the whole file is unchanged.
+pub fn anchor(line: u64, body: str) -> str {
+    let hash: u64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b != 10 && b != 13 { hash = (hash * 31 + b.to_u64() + 7) % 65521 }
+    }
+    let digits = "0123456789abcdef"
+    let high = hash / 16 % 16
+    let low = hash % 16
+    "$line:${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+/// One replacement in the original text.
+struct Span { start: u64, end: u64, after: str }
+
+/// Every edit is located in the original file, so anchors from one read stay valid for the
+/// whole call and a failure changes nothing.
+fn apply_patch(files: Vec<File>, args: str, matching: Matching) -> Reply fails { Refusal } {
+    let patch = parse_args<PatchForm>(args, PATCH_SHAPE)?
+    let single = patch.edits.is_empty()
+    let edits: Vec<PatchEdit> = []
+    if single {
+        let .Some(after) = patch.after else { fail refusal("invalid_arguments", "args must be exactly $PATCH_SHAPE") }
+        edits.push(PatchEdit { before: patch.before.clone(), start: patch.start.clone(), end: patch.end.clone(), after: after.clone() })
+    } else {
+        if patch.after is .Some(_) || !patch.before.is_empty() || !patch.start.is_empty() || !patch.end.is_empty() {
+            fail refusal("invalid_arguments", "use either edits or one edit, not both")
+        }
+        if patch.edits.len() > MAX_EDITS { fail refusal("limit_exceeded", "more than $MAX_EDITS edits") }
+        for edit in patch.edits { edits.push(edit.clone()) }
+    }
+    for edit in edits { check_edit(edit)? }
+    let i = find_file(files, patch.path)?
+    if !files[i].writable { fail refusal("not_writable", "file is read only") }
+    check_expected(files[i], patch.expected)?
+    let mode: Matching = if single { matching } else { .Whitespace }
+    let spans: Vec<Span> = []
+    let anchored = false
+    for k in 0..edits.len() {
+        if !edits[k].start.is_empty() { anchored = true }
+        match try locate(files[i], edits[k], mode) {
+            .Ok(span) => spans.push(move span),
+            .Err(e) => {
+                if single { fail move e }
+                fail refusal(e.code, "edit ${k + 1}: ${e.message}")
+            }
+        }
+    }
+    spans.sort_by { (a: Span, b: Span) -> std.Ordering => a.start.cmp(b.start) }
+    for k in 1..spans.len() {
+        if spans[k].start < spans[k - 1].end { fail refusal("overlapping_edits", "two edits change the same text; merge them") }
+    }
+    let text: view str = files[i].text
+    let size = text.len()
+    for span in spans { size = size + span.after.len() - (span.end - span.start) }
+    if size > MAX_FILE_BYTES { fail refusal("limit_exceeded", "edited file would be above $MAX_FILE_BYTES bytes") }
+    let updated = ""
+    let changed: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for span in spans {
+        updated.push(text[from..span.start])
+        let at = updated.len()
+        updated.push(span.after)
+        changed.push((at, updated.len()))
+        from = span.end
+    }
+    updated.push(text[from..text.len()])
+    let hashline = if anchored { fresh_anchors(updated, changed) } else { "" }
+    Reply.Edit { path: patch.path.clone(), text: move updated, hashline: move hashline }
+}
+
+const PATCH_SHAPE: str = "{path, expected?, before, after}, {path, expected?, startAnchor, endAnchor?, after} or {path, expected?, edits}"
+
+fn check_edit(edit: PatchEdit) fails { Refusal } {
+    if !edit.start.is_empty() {
+        if !edit.before.is_empty() { fail refusal("invalid_arguments", "use startAnchor or before, not both") }
+        return
+    }
+    if !edit.end.is_empty() { fail refusal("invalid_arguments", "endAnchor needs startAnchor") }
+    if edit.before.is_empty() { fail refusal("invalid_arguments", "before must not be empty") }
+    if edit.before == edit.after { fail refusal("invalid_arguments", "before and after are the same") }
+}
+
+fn locate(file: File, edit: PatchEdit, matching: Matching) -> Span fails { Refusal } {
+    if !edit.start.is_empty() { return locate_anchors(file, edit)? }
+    let text: view str = file.text
+    if next_match(text, edit.before, 0) is .Some(at) {
+        // Starting one byte later also catches overlapping matches.
+        if next_match(text, edit.before, at + 1) is .Some(_) {
+            fail refusal("ambiguous_match", "before occurs more than once; include more context")
+        }
+        return Span { start: at, end: at + edit.before.len(), after: edit.after.clone() }
+    }
+    if matching == .Whitespace {
+        if locate_lines(text, edit)? is .Some(span) { return span }
+    }
+    fail refusal("no_match", no_match_message(file, edit.before))
+}
+
+/// The lines from one anchor to another, both included.
+fn locate_anchors(file: File, edit: PatchEdit) -> Span fails { Refusal } {
+    let text: view str = file.text
+    let last: view str = if edit.end.is_empty() { edit.start } else { edit.end }
+    let start: Option<u64> = .None
+    let line: u64 = 0
+    let from: u64 = 0
+    while from < text.len() {
+        line += 1
+        let newline = next_match(text, "\n", from)
+        let next = if newline is .Some(at) { at + 1 } else { text.len() }
+        let key = anchor(line, text[from..next])
+        if key == edit.start { start = .Some(from) }
+        if start is .Some(at) && key == last {
+            // Removing whole lines, or replacing them with whole lines, takes the line ending too.
+            let end = next
+            if newline is .Some(stop) && !edit.after.is_empty() && !edit.after.ends_with("\n") {
+                end = if stop > from && text.byte(stop - 1) == 13 { stop - 1 } else { stop }
+            }
+            return Span { start: at, end, after: edit.after.clone() }
+        }
+        from = next
+    }
+    let missing: view str = if start is .Some(_) { last } else { edit.start }
+    fail refusal("stale_anchor", "no line has anchor $missing; read the file with hashline again. Current digest is ${file.digest}")
+}
+
+/// A unique run of whole lines that equals `before` apart from spaces and tabs.
+fn locate_lines(text: str, edit: PatchEdit) -> Option<Span> fails { Refusal } {
+    let before = edit.before.clone()
+    let whole = before.ends_with("\n")
+    let wanted: Vec<str> = []
+    for line in before.split("\n") { wanted.push(squeezed(line)) }
+    if whole { wanted.truncate(wanted.len() - 1) }
+    let blank = true
+    for line in wanted { if !line.is_empty() { blank = false } }
+    if blank { return .None }
+
+    let starts: Vec<u64> = []
+    let have: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = next_match(text, "\n", from) ?? text.len()
+        starts.push(from)
+        have.push(squeezed(text[from..end]))
+        from = end + 1
+    }
+    let hit: Option<u64> = .None
+    let work: u64 = 0
+    for i in 0..have.len() {
+        if i + wanted.len() > have.len() { break }
+        let same: u64 = 0
+        while same < wanted.len() && have[i + same] == wanted[same] {
+            work += have[i + same].len() + 1
+            same += 1
+        }
+        if work > FUZZY_WORK_BYTES { fail refusal("limit_exceeded", "too many near matches; use a shorter before") }
+        if same < wanted.len() { continue }
+        if hit is .Some(_) { fail refusal("ambiguous_match", "before matches more than once when spaces are ignored; include more context") }
+        hit = .Some(i)
+    }
+    let .Some(first) = hit else { return .None }
+    let start = starts[first]
+    let end = text.len()
+    if first + wanted.len() < starts.len() { end = starts[first + wanted.len()] }
+    if !whole && end > start && text.byte(end - 1) == 10 {
+        end -= 1
+        if end > start && text.byte(end - 1) == 13 { end -= 1 }
+    }
+    // Keep the file's own indentation when the model wrote a different one.
+    let line_end = next_match(text, "\n", start) ?? text.len()
+    let theirs = indent_of(text[start..line_end])
+    let ours = indent_of(before)
+    .Some(Span { start, end, after: reindent(edit.after, ours, theirs) })
+}
+
+/// The line with each run of spaces and tabs reduced to one space, and none at the ends.
+fn squeezed(line: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let gap = false
+    for i in 0..=line.len() {
+        let space = i == line.len() || line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13
+        if !space { continue }
+        if i > from {
+            if gap { out.push(" ") }
+            out.push(line[from..i])
+            gap = true
+        }
+        from = i + 1
+    }
+    out
+}
+
+fn indent_of(line: str) -> str {
+    let end: u64 = 0
+    while end < line.len() && (line.byte(end) == 32 || line.byte(end) == 9) { end += 1 }
+    line[0..end].clone()
+}
+
+fn reindent(text: str, old: str, new: str) -> str {
+    if old == new { return text.clone() }
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.trim().is_empty() || !line.starts_with(old) {
+            out.push(line.clone())
+        } else {
+            out.push("$new${line[old.len()..line.len()]}")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// The changed lines with their new anchors, so another edit needs no read.
+fn fresh_anchors(text: str, changed: Vec<(u64, u64)>) -> str {
+    let out = ""
+    let line: u64 = 0
+    let from: u64 = 0
+    let k: u64 = 0
+    while from < text.len() && k < changed.len() {
+        line += 1
+        let next = if next_match(text, "\n", from) is .Some(at) { at + 1 } else { text.len() }
+        while k < changed.len() && changed[k].1 < from { k += 1 }
+        if k < changed.len() && changed[k].0 < next && changed[k].1 >= from {
+            let body: view str = text[from..next]
+            if out.len() + body.len() > MAX_FRESH_BYTES { return out }
+            out.push("${anchor(line, body)}|")
+            out.push(body)
+        }
+        from = next
+    }
+    out
 }

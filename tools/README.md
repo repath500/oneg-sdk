@@ -15,7 +15,7 @@ Zero-dependency Node 22 ESM subsystem for host-side external tools:
 - **Repo allowlisting**: Every GitHub tool checks `allowedRepos` (`owner/repo` or `owner/*`, case-insensitive) before issuing any network call.
 - **Read-only by default**: GitHub write tools (`github_create_comment`, `github_create_branch`, `github_create_pr`) are neither exposed nor executable unless `allowWrite: true`.
 - **Bounded outputs**: Streaming reads enforce `maxOutputBytes` during ingestion, and registry/GitHub tool results are strictly bounded to `maxResultBytes` UTF-8 bytes without splitting multi-byte characters.
-- **Reserved tool protection**: `createExternalToolRegistry()` rejects duplicates and collisions with Blood built-in tools (`read`, `read_many`, `list`, `search`, `glob`, `apply_patch`, `write_file`, `delete_file`, `run_recipe`, `exec`).
+- **Reserved tool protection**: `createExternalToolRegistry()` rejects duplicates and collisions with Blood built-in tools (`read`, `read_many`, `list`, `search`, `glob`, `apply_patch`, `write_file`, `delete_file`, `run_recipe`, `exec`). `move_file` and `submit_result` are reserved only in runs that use them.
 
 ## Quick Start
 
@@ -85,12 +85,17 @@ try {
 - **Write tools (`allowWrite: true` only)**: `github_create_comment`, `github_create_branch`, `github_create_pr`
 - Strict JSON Schema parameters (`additionalProperties: false`) on every tool.
 
+### `createGitHubApi({ token, apiBaseUrl?, fetch?, timeoutMs? })`
+
+The client under the GitHub tools and `oneg.pr()`. `request(method, path, { query?, body?, signal?, timeoutMs? })` returns parsed JSON. It refuses redirects, limits response sizes and removes the token from errors. It has no repository allowlist, so check the path yourself.
+
 ### `createExternalToolRegistry(options)`
 
 - **Options**: `{ custom?, github?, mcpServers?, maxResultBytes = 32768 }`
 - Cleans up already-connected MCP servers if a later server fails to connect or collides on a tool name.
 - Returns `{ definitions, names, has(name), execute(name, args, { signal, timeoutMs }), close() }`.
 - `execute()` never throws; errors are returned as `{ error, message }` with secrets redacted.
+- When a run calls a custom tool, the second argument of its `execute(args, context)` also holds `runId`, `callId`, `remainingMs`, `files` (the current files, read only) and `purse`. A tool that spends money on models can reserve it with `purse.take(micros)` and must return the rest with `purse.settle(granted, used)`.
 
 ## Testing
 

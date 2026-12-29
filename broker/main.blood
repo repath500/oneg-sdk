@@ -26,6 +26,8 @@ fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let hdr = std.bytes.Bytes.with_capacity(4u64)
     let payload = std.bytes.Bytes.with_capacity(4096u64)
     let tag = std.bytes.Bytes.with_capacity(1u64)
+    // The only state in this binary. It ends with the loop.
+    let session = Session.new()
     loop {
         hdr.clear()
         if !read_exact(mut hdr, 4u64)? { break }
@@ -36,7 +38,7 @@ fn serve() needs { std.sys.Stdio } fails { std.sys.IoError } {
         }
         payload.clear()
         if !read_exact(mut payload, len)? { break }
-        write_frame(handle_json(payload.view_of()))?
+        write_frame(session.handle(payload.view_of()))?
         tag.clear()
         let n = std.sys.Stdio.read_in_max(mut tag, 1u64)?
         if n == 0u64 || tag.view_of()[0] != FRAME_MAGIC { break }
@@ -60,7 +62,8 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
                 let all = std.bytes.Bytes.with_capacity(rest.len() + 1u64)
                 all.push_bytes(first.view_of())
                 all.push_bytes(rest.view_of())
-                handle_json(all.view_of())
+                let session = Session.new()
+                session.handle(all.view_of())
             }
             .Err(_) => reject_json("limit_exceeded", "stdin could not be read or is above $MAX_INPUT_BYTES bytes"),
         }

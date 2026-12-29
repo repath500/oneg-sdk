@@ -10,6 +10,7 @@ export {
   DEFAULT_RETRY_STATUSES,
   DEFAULT_RETRY_CODES,
 } from "./router.mjs";
+import { createHash } from "node:crypto";
 import { PROVIDER_PRESETS } from "./presets.mjs";
 export { PROVIDER_PRESETS, SUPPORTED_PROVIDERS, parseModelSpec } from "./presets.mjs";
 import { anthropic } from "./anthropic.mjs";
@@ -18,11 +19,11 @@ import { responses } from "./responses.mjs";
 import { completionStream } from "./stream.mjs";
 import {
   HARNESS_TOOLS,
-  MAX_TOOL_CALLS,
   buildMessages,
   buildTools,
   isPlainObject,
   parseCompletionResponse,
+  toolCallLimit,
 } from "./schema.mjs";
 import {
   DEFAULT_TIMEOUT_MS,
@@ -54,7 +55,12 @@ const TRANSLATORS = Object.freeze({ anthropic, google, "openai-responses": respo
 const FLAGS = Object.freeze([
   "parallelReads", "finalOnly", "preserveReasoning", "writeFile", "deleteFile", "glob",
   "lineReads", "optionalPatchDigest", "multiTool", "recoverableErrors",
+  "moveFile", "enhancedTools", "concisePrompt", "promptCache", "compactLarge", "readOnly",
 ]);
+/** OpenRouter models that cache a prefix only where the request marks one. */
+const MARKED_CACHE_MODELS = /^(?:anthropic|google)\//;
+const CACHE_RETENTIONS = new Set(["in_memory", "24h"]);
+const EPHEMERAL = { cache_control: { type: "ephemeral" } };
 // A turn that will be rejected must still be read to the end to learn its usage.
 const MAX_REJECTED_TOOL_CALLS = 64;
 
@@ -153,6 +159,24 @@ function validateOptionalSignal(signal) {
   return /** @type {AbortSignal} */ (signal);
 }
 
+// Requests with one key go to the same cache. The key names what they share and
+// holds no text from the prompt.
+function promptCacheKey(messages, tools) {
+  const names = tools.map((entry) => entry.function.name).sort();
+  return createHash("sha256").update(JSON.stringify([messages[0].content, names])).digest("hex").slice(0, 32);
+}
+
+function markForCache(messages, tools) {
+  const marked = [...messages];
+  const mark = (index) => {
+    if (index < 0 || typeof messages[index].content !== "string") return;
+    marked[index] = { ...messages[index], content: [{ type: "text", text: messages[index].content, ...EPHEMERAL }] };
+  };
+  mark(0);
+  mark(messages.findLastIndex(({ role }) => role === "user"));
+  return { messages: marked, tools: tools.map((entry, i) => i === tools.length - 1 ? { ...entry, ...EPHEMERAL } : entry) };
+}
+
 /**
  * Creates a Blood harness provider adapter. See README.md for the options and
  * results of `complete()`.
@@ -163,7 +187,9 @@ function validateOptionalSignal(signal) {
  *   fetch?: typeof globalThis.fetch,
  *   timeoutMs?: number,
  *   upstream?: string,
- *   baseUrl?: string
+ *   baseUrl?: string,
+ *   cacheTtl?: "5m" | "1h",
+ *   promptCacheRetention?: "in_memory" | "24h"
  * }} options
  */
 export function createProvider(options) {
@@ -171,8 +197,8 @@ export function createProvider(options) {
     throw new TypeError("createProvider(options) requires a plain options object");
   }
 
-  const { id, apiKey, fetch: fetchOption = globalThis.fetch, timeoutMs: timeoutOption, upstream, baseUrl } =
-    options;
+  const { id, apiKey, fetch: fetchOption = globalThis.fetch, timeoutMs: timeoutOption, upstream, baseUrl,
+    cacheTtl, promptCacheRetention } = options;
 
   const preset = typeof id === "string" && Object.hasOwn(PROVIDER_PRESETS, id) ? PROVIDER_PRESETS[id] : undefined;
   const compatible = id === "openai-compatible" || !!preset;
@@ -205,6 +231,14 @@ export function createProvider(options) {
     throw new TypeError("upstream is only supported when id is 'openrouter'");
   }
 
+  if (cacheTtl !== undefined && (id !== "anthropic" || !["5m", "1h"].includes(cacheTtl))) {
+    throw new TypeError("cacheTtl must be '5m' or '1h', and only works with 'anthropic'");
+  }
+  if (promptCacheRetention !== undefined &&
+      (!["openai-direct", "openai-responses"].includes(id) || !CACHE_RETENTIONS.has(promptCacheRetention))) {
+    throw new TypeError("promptCacheRetention must be 'in_memory' or '24h', and only works with OpenAI");
+  }
+
   const endpointUrl = compatible ? `${validateBaseUrl(baseUrl === undefined ? preset?.baseUrl : baseUrl)}/chat/completions` : ENDPOINTS[id];
 
   /**
@@ -220,7 +254,8 @@ export function createProvider(options) {
 
     const {
       model, task, facts, signal: signalOption, maxOutputTokens,
-      stream = false, onDelta, turnContext, execAllow, remainingCalls, externalTools, compactAbove
+      stream = false, onDelta, turnContext, execAllow, remainingCalls, externalTools, compactAbove,
+      repoMap, resultSchema
     } = input;
     // finalOnly has always accepted any truthy value.
     const flags = Object.fromEntries(FLAGS.map((name) => [name, name === "finalOnly" ? !!input[name] : input[name] ?? false]));
@@ -230,6 +265,8 @@ export function createProvider(options) {
         (onDelta !== undefined && typeof onDelta !== "function") ||
         (turnContext !== undefined && turnContext !== null && !isPlainObject(turnContext)) ||
         (execAllow !== undefined && execAllow !== null && !Array.isArray(execAllow)) ||
+        (repoMap !== undefined && typeof repoMap !== "string") ||
+        (resultSchema !== undefined && !isPlainObject(resultSchema)) ||
         (externalTools !== undefined && externalTools !== null && !Array.isArray(externalTools))) {
       throw new TypeError("Invalid inference options");
     }
@@ -260,16 +297,18 @@ export function createProvider(options) {
         ? validatePositiveSafeInteger(maxOutputTokens, "maxOutputTokens")
         : undefined;
 
-    const options = { ...flags, execAllow: execAllow ?? null, externalTools: externalTools ?? null };
+    const options = { ...flags, execAllow: execAllow ?? null, externalTools: externalTools ?? null, resultSchema: resultSchema ?? null };
     const { messages, seenCallIds } = buildMessages(task, facts, id, {
       ...options,
       turnContext: turnContext ?? null,
       native: translator !== undefined,
       remainingCalls,
       compactAbove,
+      repoMap,
     });
     const tools = buildTools(options);
-    const { multiTool, preserveReasoning, recoverableErrors } = flags;
+    const { multiTool, preserveReasoning, recoverableErrors, promptCache } = flags;
+    const cacheKey = promptCache ? promptCacheKey(messages, tools) : undefined;
 
     const request = translator
       ? {
@@ -277,15 +316,16 @@ export function createProvider(options) {
           headers: translator.headers(validatedApiKey),
           body: translator.body({
             model, messages, tools, multiTool, stream, preserveReasoning, maxOutputTokens: validatedMaxOutputTokens,
+            promptCache, cacheTtl, cacheKey, promptCacheRetention,
           }),
           stream: stream ? translator.stream(onDelta) : undefined,
         }
       : {
           url: endpointUrl,
-          body: chatBody({ model, messages, tools, multiTool, stream, maxOutputTokens: validatedMaxOutputTokens }),
+          body: chatBody({ model, messages, tools, multiTool, stream, maxOutputTokens: validatedMaxOutputTokens, cacheKey }),
           stream: stream
             ? completionStream(onDelta, {
-                maxToolCalls: recoverableErrors ? MAX_REJECTED_TOOL_CALLS : multiTool ? MAX_TOOL_CALLS : 1,
+                maxToolCalls: recoverableErrors ? MAX_REJECTED_TOOL_CALLS : toolCallLimit(flags),
               })
             : undefined,
         };
@@ -317,13 +357,17 @@ export function createProvider(options) {
     return parseCompletionResponse(completion, { ...options, providerId: id, seenCallIds, requestId });
   }
 
-  function chatBody({ model, messages, tools, multiTool, stream, maxOutputTokens }) {
+  function chatBody({ model, messages, tools, multiTool, stream, maxOutputTokens, cacheKey }) {
+    const marked = cacheKey && id === "openrouter" && MARKED_CACHE_MODELS.test(model);
     /** @type {Record<string, unknown>} */
-    const body = { model, messages, tools, tool_choice: "auto", parallel_tool_calls: multiTool, stream };
+    const body = { model, ...(marked ? markForCache(messages, tools) : { messages, tools }), tool_choice: "auto", parallel_tool_calls: multiTool, stream };
     if (stream) body.stream_options = { include_usage: true };
     if (maxOutputTokens !== undefined) {
       body[id === "vercel-gateway" || compatible ? "max_tokens" : "max_completion_tokens"] = maxOutputTokens;
     }
+    // Other OpenAI-compatible servers may refuse a field they do not know.
+    if (cacheKey && (id === "openai-direct" || id === "openrouter")) body.prompt_cache_key = cacheKey;
+    if (promptCacheRetention) body.prompt_cache_retention = promptCacheRetention;
     if (id === "openrouter") body.provider = { only: [pinnedUpstream], allow_fallbacks: false };
     return body;
   }

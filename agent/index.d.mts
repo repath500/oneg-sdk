@@ -2,9 +2,15 @@ import type { CloudAgentClient } from '../client/index.mjs'
 import type {
   ExecPolicy, LaunchOptions, Pricing, Provider, ProviderId, SandboxDriver, SandboxDriverId, SandboxTierName, launch
 } from '../index.mjs'
+import type { Hooks, TelemetryOptions } from '../index.mjs'
+import type { oneg } from '../oneg.mjs'
 import type { ExternalToolRegistry, GitHubToolsConfig, JsonSchema, McpServerConfig, ToolDefinitionEntry } from '../tools/index.mjs'
 
 export type Env = Readonly<Record<string, string | undefined>>
+
+export declare const SDK_VERSION: string
+/** Reads ONEG_<name>, or TURNKEEP_<name> as before 0.4.0. */
+export declare function settingFrom(env: Env | undefined, name: string): string | undefined
 
 export interface AgentToolDefinition {
   readonly name: string
@@ -53,8 +59,13 @@ export interface AgentToolsetDefaults {
   wallSeconds?: number
   multiTool?: boolean
   allowCreate?: boolean
+  /** A file lets cloud_agent_fork change the model, and keeps runs across restarts. */
   database?: string
   pricing?: Pricing
+  hooks?: Hooks
+  telemetry?: TelemetryOptions
+  /** Repositories cloud_agent_pr may use. Without it, any that the token can write to. */
+  allowedPrRepos?: string[]
 }
 
 export interface AgentToolset {
@@ -71,6 +82,7 @@ export declare function createAgentToolset(options?: {
   baseUrl?: string
   token?: string
   launchFn?: typeof launch
+  prFn?: typeof oneg.pr
   sandboxCatalog?: Record<string, unknown>
   resolveSandboxExtra?: (config: Record<string, unknown>, input: { tier?: SandboxTierName, spec?: unknown }) => Record<string, unknown>
 }): AgentToolset

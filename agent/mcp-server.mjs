@@ -2,12 +2,12 @@
 import { realpathSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { createAgentToolset } from './index.mjs'
+import { SDK_VERSION, createAgentToolset, settingFrom } from './index.mjs'
 
 const PROTOCOL_VERSION = '2025-03-26'
 const SERVER_INFO = Object.freeze({
-  name: 'turnkeep',
-  version: '0.1.0'
+  name: 'oneg',
+  version: SDK_VERSION
 })
 
 export function createMcpServerHandler(toolset) {
@@ -116,19 +116,20 @@ export function startMcpServer({
   toolset: customToolset,
   defaults = {}
 } = {}) {
+  const setting = name => settingFrom(env, name)
+  const configured = Object.fromEntries(Object.entries({
+    model: setting('MODEL'), providerId: setting('PROVIDER'), sandboxId: setting('SANDBOX'), sandboxTier: setting('SANDBOX_TIER'),
+    database: setting('DATABASE'), allowedPrRepos: setting('PR_REPOS')?.split(',').map(repo => repo.trim()).filter(Boolean)
+  }).filter(([, value]) => value))
+  // The oneg() shorthand names the tier as well: boat:small.
+  const [sandboxId, sandboxTier] = configured.sandboxId?.split(':') ?? []
   const toolset =
     customToolset ??
     createAgentToolset({
       env,
-      baseUrl: env?.TURNKEEP_URL,
-      token: env?.TURNKEEP_TOKEN,
-      defaults: {
-        ...(env?.TURNKEEP_MODEL ? { model: env.TURNKEEP_MODEL } : {}),
-        ...(env?.TURNKEEP_PROVIDER ? { providerId: env.TURNKEEP_PROVIDER } : {}),
-        ...(env?.TURNKEEP_SANDBOX ? { sandboxId: env.TURNKEEP_SANDBOX } : {}),
-        ...(env?.TURNKEEP_SANDBOX_TIER ? { sandboxTier: env.TURNKEEP_SANDBOX_TIER } : {}),
-        ...defaults
-      }
+      baseUrl: setting('URL'),
+      token: setting('TOKEN'),
+      defaults: { ...configured, ...(sandboxTier && { sandboxId, sandboxTier }), ...defaults }
     })
 
   const handle = createMcpServerHandler(toolset)

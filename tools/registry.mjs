@@ -246,10 +246,7 @@ export async function createExternalToolRegistry(options = {}) {
 
       const executeFn = entries.get(name)
       try {
-        const raw = await executeFn(args ?? {}, {
-          signal: ctx?.signal,
-          timeoutMs: ctx?.timeoutMs,
-        })
+        const raw = await executeFn(args ?? {}, { ...ctx, signal: ctx?.signal, timeoutMs: ctx?.timeoutMs })
         const serialized = typeof raw === 'string' ? raw : JSON.stringify(raw === undefined ? null : raw)
         return boundJsonResult(redactSecrets(serialized, secrets), maxResultBytes)
       } catch (err) {

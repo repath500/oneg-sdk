@@ -82,6 +82,13 @@ pub fn apply_wire(mut e: Engine, move fact: WireFact) {
                 e.apply(.ModelError { reason: move args })
             }
         }
+        "steer" => {
+            if call_id.len() > 0 || name.len() > 0 {
+                e.halt(.MalformedHistory, "steer must have empty callId and name")
+            } else {
+                e.apply(.Steer { text: move args })
+            }
+        }
         "result" => e.apply(.Result { result: ToolResult { id: move call_id, name: move name, content: move args } }),
         "done" => {
             if call_id.len() > 0 || name.len() > 0 {

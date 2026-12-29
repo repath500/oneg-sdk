@@ -16,6 +16,8 @@ const provider = createProvider({
   timeoutMs: 60_000,       // optional positive safe integer (default 60000)
   upstream: undefined,     // required provider slug for "openrouter", rejected otherwise
   baseUrl: undefined,      // required API root for "openai-compatible", rejected otherwise
+  cacheTtl: undefined,     // "5m" (default) or "1h", "anthropic" only
+  promptCacheRetention: undefined, // "in_memory" or "24h", OpenAI only
 });
 
 const result = await provider.complete({
@@ -29,13 +31,13 @@ const result = await provider.complete({
 // {
 //   fact: { kind: "call" | "done", callId: string, name: string, args: string },
 //   facts?: CallFact[],            // only when multiTool returned more than one call
-//   usage: { inputTokens: number, outputTokens: number, cachedInputTokens?: number, reasoningTokens?: number },
+//   usage: { inputTokens: number, outputTokens: number, cachedInputTokens?: number, cacheCreationInputTokens?: number, reasoningTokens?: number },
 //   model: string,
 //   assistantContext?: object      // store under fact.callId and pass back as turnContext
 // }
 ```
 
-`cachedInputTokens` and `reasoningTokens` are parts of `inputTokens` and `outputTokens`, not additions. They appear only when the provider reports them. Totals mean the same everywhere: Anthropic cache reads and writes are added to `inputTokens`, and Gemini thinking to `outputTokens`. Anthropic bills cache writes above the normal input rate, which these counts do not show.
+`cachedInputTokens` and `cacheCreationInputTokens` are parts of `inputTokens`, and `reasoningTokens` of `outputTokens`. They are not additions, and appear only when the provider reports them. Totals mean the same everywhere: Anthropic cache reads and writes are added to `inputTokens`, and Gemini thinking to `outputTokens`. Anthropic bills cache writes above the normal input rate. Set `cacheWriteInputMicrosPerMillion` in the `pricing` of a run to count that.
 
 ### Optional flags for `complete()`
 
@@ -50,9 +52,30 @@ All are off by default, and the request is then the same as before they existed.
 | `writeFile`, `deleteFile`, `glob` | Add `write_file({ path, text, expected? })`, `delete_file({ path, expected? })` and `glob({ pattern })`. |
 | `lineReads` | Allow `startLine` and `endLine` on `read`, 1-based and inclusive. |
 | `optionalPatchDigest` | Make `expected` optional on `apply_patch`. |
-| `multiTool` | Allow up to 8 calls per turn. |
+| `multiTool` | Allow up to 8 calls per turn, or 16 with `enhancedTools`. |
 | `recoverableErrors` | Return the model's mistakes instead of throwing. |
 | `remainingCalls` | Calls left, including this one. Adds a hint to finish at 2 and 1. |
+| `enhancedTools` | More arguments for `read`, `list`, `search` and `apply_patch`. See the [broker](../broker/README.md). |
+| `moveFile` | Add `move_file({ from, to, expected? })`. |
+| `readOnly` | Remove `apply_patch` and tell the model that it cannot edit. |
+| `resultSchema` | Add `submit_result`, whose arguments follow this JSON Schema. The host checks them. |
+| `concisePrompt` | A shorter system prompt that leaves out what the tool definitions say. |
+| `repoMap` | Text put after the task in the first message. [`buildRepoMap()`](repo-map.mjs) makes one. |
+| `promptCache` | Ask the provider to cache the stable part of the request. See below. |
+| `compactAbove`, `compactLarge` | Leave out old tool output. See below. |
+
+**`promptCache`.** Tools are always sent in the same order and nothing in the prompt changes between turns, so each request starts with the previous one. With this flag the adapters also do the following.
+
+| Provider | What is sent |
+| --- | --- |
+| `anthropic` | `cache_control` at the end of the history, in addition to the system prompt and tools. `cacheTtl: "1h"` keeps entries longer and costs more to write. |
+| `openai-direct`, `openai-responses` | `prompt_cache_key`, a hash of the system prompt and tool names. `promptCacheRetention` is sent whenever you set it. |
+| `openrouter` | `prompt_cache_key`, and `cache_control` for `anthropic/` and `google/` models. |
+| Others | Nothing extra. Some cache a repeated prefix by themselves. |
+
+See the guides from [OpenAI](https://developers.openai.com/api/docs/guides/prompt-caching/index.html) and [OpenRouter](https://openrouter.ai/docs/guides/best-practices/prompt-caching.md) for minimum sizes and prices.
+
+**`compactAbove`.** Once the tool history passes this many bytes, output that a later edit or repeated call replaced is left out. With `compactLarge`, old results above 8 KiB are also cut to their start and end if that was not enough. The last four turns stay complete. Each trim changes the prefix, which costs one cache miss, so it must free at least a quarter of the limit, or an eighth with `compactLarge`.
 
 The adapters only declare and validate tools. The host has to run them.
 
@@ -96,6 +119,7 @@ Notes on reasoning:
 - Reconstructs `messages` as `[system, user(task), ...(assistant(tool_calls), tool(tool_call_id, content))]` from committed harness `facts`.
 - Rejects malformed, terminal (`done`/`cancel`), or open-call histories before calling `fetch`.
 - Declares exact function tool schemas (`additionalProperties: false`):
+  - These are the definitions without optional flags:
   - `read({ path })`
   - `list({})`
   - `search({ query })`
@@ -114,9 +138,9 @@ Notes on reasoning:
 
 ## Limitations
 
-- **Not run live:** `anthropic`, `openai-responses`, `google` and `openai-compatible` have only been tested with mocked responses.
+- **Not run live:** Prompt caching, and the `anthropic`, `openai-responses`, `google` and `openai-compatible` adapters, have only been tested with mocked responses.
 - **Context limit:** Reasoning for one turn is dropped if its `assistantContext` would exceed 128 KiB.
-- **Compaction is opt-in here:** Pass `compactAbove` (bytes) to leave out tool output that a later edit or repeated call replaced. The [worker](../host/worker.mjs) does this for routes with `compactHistory`. The decisions depend only on `facts`, so later requests repeat them.
+- **Compaction is opt-in here:** Pass `compactAbove`. The [worker](../host/worker.mjs) does this for routes with `compactHistory`. The decisions depend only on `facts`, so later requests repeat them.
 - **No retries:** Retry and backoff policy remain the host's responsibility.
 
 ## Tests

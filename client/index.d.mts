@@ -240,7 +240,25 @@ export interface FinishedRunResult {
     modelCalls: number;
     inputTokens?: number;
     outputTokens?: number;
+    /** Part of inputTokens. Absent when the provider does not report it. */
+    cachedInputTokens?: number;
+    cacheCreationInputTokens?: number;
     inferenceMicrosUSD: number | null;
+    /** What tools of this run spent on runs of their own. */
+    delegatedMicrosUSD?: number;
+  };
+  /** The model's closing words. */
+  summary?: string;
+  /** The value that a run with a schema returned. */
+  data?: unknown;
+  forkedFrom?: { runId: string; facts: number; modelCalls: number };
+  /** For a run whose files live in the sandbox. */
+  workspace?: {
+    changedFiles: string[];
+    createdFiles: string[];
+    deletedFiles: string[];
+    binaryFiles: string[];
+    discardedFiles: string[];
   };
   verification?: VerificationResult | VerificationStatus | null;
   patch?: string | Record<string, unknown> | null;

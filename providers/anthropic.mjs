@@ -7,7 +7,23 @@ const FINISH = {
   tool_use: 'tool_calls', end_turn: 'stop', stop_sequence: 'stop', refusal: 'stop',
   max_tokens: 'length', model_context_window_exceeded: 'length'
 }
-const cache = { cache_control: { type: 'ephemeral' } }
+/** The API looks back this many blocks from a marker for an earlier cache entry. */
+const LOOKBACK_BLOCKS = 20
+
+const marker = ttl => ({ cache_control: { type: 'ephemeral', ...(ttl === '1h' && { ttl }) } })
+
+// Marks the end of the history, so the next request reads all of it from the cache.
+// After a turn too long for the lookback, the previous end is marked as well.
+function markHistory(turns, cache) {
+  const ends = turns.flatMap(({ role }, i) => role === 'user' ? [i] : [])
+  const last = ends.at(-1)
+  const added = turns.slice((ends.at(-2) ?? last) + 1).reduce((sum, { content }) => sum + content.length, 0)
+  for (const i of added > LOOKBACK_BLOCKS ? ends.slice(-2) : [last]) {
+    const { content } = turns[i]
+    content[content.length - 1] = { ...content.at(-1), ...cache }
+  }
+  return turns
+}
 
 function assistantBlocks(message, preserveReasoning) {
   const calls = new Map(message.tool_calls?.map(({ id, function: { name, arguments: args } }) =>
@@ -44,12 +60,14 @@ export const anthropic = {
   url: () => 'https://api.anthropic.com/v1/messages',
   headers: apiKey => ({ 'x-api-key': apiKey, 'anthropic-version': '2023-06-01' }),
 
-  body({ model, messages, tools, multiTool, maxOutputTokens, stream, preserveReasoning }) {
+  body({ model, messages, tools, multiTool, maxOutputTokens, stream, preserveReasoning, promptCache, cacheTtl }) {
+    const cache = marker(cacheTtl)
+    const turns = convertMessages(messages, preserveReasoning)
     return {
       model, stream,
       max_tokens: maxOutputTokens ?? DEFAULT_MAX_TOKENS,
       system: [{ type: 'text', text: messages[0].content, ...cache }],
-      messages: convertMessages(messages, preserveReasoning),
+      messages: promptCache ? markHistory(turns, cache) : turns,
       tools: tools.map(({ function: { name, description, parameters } }, i) => ({
         name, description, input_schema: parameters, ...(i === tools.length - 1 ? cache : {})
       })),
@@ -82,7 +100,9 @@ export const anthropic = {
         // input_tokens leaves out everything the cache read or wrote.
         prompt_tokens: usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0),
         completion_tokens: usage.output_tokens,
-        prompt_tokens_details: { cached_tokens: usage.cache_read_input_tokens },
+        prompt_tokens_details: {
+          cached_tokens: usage.cache_read_input_tokens, cache_write_tokens: usage.cache_creation_input_tokens
+        },
         completion_tokens_details: { reasoning_tokens: usage.output_tokens_details?.thinking_tokens }
       },
       choices: [{

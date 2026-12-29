@@ -89,8 +89,28 @@ Use an opaque launch key such as a UUID. Keep it free of private data because lo
 ## Running tests
 
 ```bash
-node --test cloud-agent/client/index.test.mjs
+node --test cloud-agent/client/*.test.mjs
 ```
+
+## `oneg` in the terminal
+
+The package installs an `oneg` command that runs an agent directly, without a server.
+
+```sh
+oneg "Fix the failing parser test" --dir . --sandbox boat:small --test "node --test" --apply
+oneg "List the public functions without tests" --read-only --schema functions.schema.json --json
+oneg "Fix the flaky date test" --repo my-org/my-repo --test "node --test" --pr
+oneg "Keep the public API unchanged" --database runs.sqlite --fork run_123 --at-step 3
+```
+
+- The task is one quoted argument. A single word is refused, because it is more likely a mistyped command. `oneg run <word>` accepts one.
+- It works on the current folder unless you pass `--dir` or `--repo`. Without `--apply`, nothing is written.
+- Keys come from the environment, as for `oneg()`. `ONEG_MODEL` and `ONEG_SANDBOX` set defaults.
+- The outcome goes to stdout and progress to stderr. `--json` prints the whole result, `--diff` only the patch, and `--quiet` hides progress.
+- Ctrl-C cancels the run and closes its sandbox. A second Ctrl-C quits at once.
+- Exit codes: 0 for success, 2 for bad arguments, 4 when the run failed or the pull request was not opened, 5 when it could not run, and 6 when it was cancelled or interrupted.
+
+When `CLOUD_AGENT_URL` is set, use `oneg run "<task>"` for a local run.
 
 ## Development service and CLI
 

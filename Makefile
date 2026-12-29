@@ -16,7 +16,7 @@ check:
 	cd broker && $(BLOOD) check && $(BLOOD) lint && $(BLOOD) test
 
 test: check build
-	$(NODE) --test oneg.test.mjs session.test.mjs client/*.test.mjs providers/*.test.mjs sandboxes/*.test.mjs external/*.test.mjs tools/*.test.mjs agent/*.test.mjs tests/*.test.mjs
+	$(NODE) --test *.test.mjs client/*.test.mjs providers/*.test.mjs sandboxes/*.test.mjs external/*.test.mjs tools/*.test.mjs agent/*.test.mjs tests/*.test.mjs
 
 demo: build
 	$(NODE) examples/recover.mjs
@@ -26,6 +26,7 @@ cloud-demo: build
 
 bench: build
 	$(NODE) examples/bench.mjs
+	$(NODE) --no-warnings examples/bench-workspace.mjs
 
 # Local engine overhead against libfx. Needs npm ci in benchmarks/ first.
 compare: build

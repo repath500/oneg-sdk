@@ -39,7 +39,7 @@ export const responses = {
   url: () => 'https://api.openai.com/v1/responses',
   headers: apiKey => ({ Authorization: `Bearer ${apiKey}` }),
 
-  body({ model, messages, tools, multiTool, maxOutputTokens, stream, preserveReasoning }) {
+  body({ model, messages, tools, multiTool, maxOutputTokens, stream, preserveReasoning, cacheKey, promptCacheRetention }) {
     return {
       model, stream, store: false,
       instructions: messages[0].content,
@@ -48,7 +48,9 @@ export const responses = {
       tools: tools.map(({ function: { name, description, parameters } }) =>
         ({ type: 'function', name, description, parameters, strict: false })),
       tool_choice: 'auto', parallel_tool_calls: multiTool,
-      ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens })
+      ...(maxOutputTokens !== undefined && { max_output_tokens: maxOutputTokens }),
+      ...(cacheKey && { prompt_cache_key: cacheKey }),
+      ...(promptCacheRetention && { prompt_cache_retention: promptCacheRetention })
     }
   },
 

@@ -1,7 +1,7 @@
 {
   "name": "oneg-sdk",
-  "version": "0.3.0",
-  "description": "Fast, zero-dependency cloud coding agent SDK with AgentRed (Blood) harness, warm VM pools, persistent sessions, smart multi-provider failover routing, 16 model providers, 7 sandboxes, 7+ harnesses, and MCP/GitHub tools.",
+  "version": "0.4.0",
+  "description": "Fast, zero-dependency cloud coding agent SDK with the AgentRed (Blood) harness: prompt caching, large repositories in the sandbox, hooks, structured results, forks, subagents, pull requests, OpenTelemetry, 16 model providers, 7 sandboxes, and MCP/GitHub tools.",
   "license": "MIT",
   "author": "LeemerLabs <hello@leemerlabs.ie>",
   "homepage": "https://www.leemerlabs.com/oneg",
@@ -64,6 +64,7 @@
     ".": { "types": "./index.d.mts", "import": "./index.mjs" },
     "./oneg": { "types": "./oneg.d.mts", "import": "./oneg.mjs" },
     "./session": { "types": "./session.d.mts", "import": "./session.mjs" },
+    "./host": { "types": "./host/index.d.mts", "import": "./host/index.mjs" },
     "./client": { "types": "./client/index.d.mts", "import": "./client/index.mjs" },
     "./providers": { "types": "./providers/index.d.mts", "import": "./providers/index.mjs" },
     "./sandboxes": { "types": "./sandboxes/index.d.mts", "import": "./sandboxes/index.mjs" },

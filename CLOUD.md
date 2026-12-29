@@ -59,18 +59,57 @@ M1 and M2 are catalog slots. Supply the actual provider model name as `model` an
 | Setting | Effect |
 | --- | --- |
 | `stream` | Reads the model response as a stream. Text goes to the host's `onDelta` callback and is never stored or sent over HTTP. Tool arguments are used only after the whole response validates. |
-| `parallelReads` | Offers `read_many`, which reads two to four files at once from one snapshot. |
+| `parallelReads` | Offers `read_many`, which reads two to twelve files at once from one snapshot. |
 | `preserveReasoning` | Echoes `reasoning_details` / `reasoning` back on multi-turn tool calls for non-OpenAI providers. Off by default (assistant text is still preserved). |
-| `exec` | Opt-in allowlist (`{ allow, timeoutMs?, maxOutputBytes? }`) letting the model run allowlisted executables inside a warm, isolated `deny-all` dev sandbox with journaled files synced before each run. Guest file mutations are discarded, and the dev VM is deleted on finish or cancellation. |
+| `exec` | Opt-in allowlist (`{ allow, timeoutMs?, maxOutputBytes? }`) letting the model run allowlisted executables inside a warm, isolated `deny-all` dev sandbox with journaled files synced before each run. File changes that a command makes are not imported, and the dev VM is deleted on finish or cancellation. |
+| `syncMode` | `'full'` (default) uploads every file before each command. `'delta'` uploads only what the agent edited since the last one, so files that a command changed stay changed in the dev VM. With `verifyMode: 'reuse'`, the final check uploads everything again first if a command has run. |
 | `compactHistory` | Once tool history passes about 96 KiB (or half of `pricing.maxInputTokens`, if less), leaves out file reads, searches and command output that a later edit or repeated call replaced. The last four turns, external tool results and the journal are never touched. Trims happen in a few large steps, so the prompt-cache prefix survives between them. On by default in `launch()` and templates unless `preserveReasoning` is set, off in registered routes. |
 | `finalOnly` | Removes `run_recipe` and allocates one guest, for the final check. |
 | `pricing` | Reserves the worst-case price before each call and refuses a call that could pass the cap. Amounts are integer millionths of a dollar. This is a local estimate, not an invoice, and excludes sandbox cost. |
 | `rateLimitRetries` | Resends a model request after HTTP 429 only, with backoff that honors `Retry-After` and stops at the run deadline. Off by default. Other failures are never resent. |
+| `enhancedTools`, `compactLarge`, `concisePrompt`, `promptCache`, `repoMap` | Off by default here and on in `oneg()`. The [README](README.md#fewer-tokens) describes them. |
+| `readOnly` | Removes every editing tool. Needs `verifyMode: 'none'`, `writable: []` and no `exec`. |
+| `schema` | The run must end with a value that fits this JSON Schema, in `result.data`. |
+| `hooks` | Your functions around model and tool calls. They run outside database transactions. |
+| `workspace` | Keeps the files in the sandbox. See [below](#sandbox-workspaces). |
 | `harness` | Runs [OpenCode or Codex](external/README.md) instead of the Blood loop. The host still journals the files and verifies them in a fresh guest. You must supply `connect`. |
 
 ### Hand a run to another route
 
 `host.handoff(runId, spec, { idempotencyKey })` continues a finished, unsuccessful run on another registered route. Both routes must have the same source, task and writable paths. Journaled file edits move across, and the final patch covers the whole change from the original source. The model conversation, tool history and guest state do not move. The new run gets its own limits, so each handoff can spend up to a full new budget. Its result includes `continuedFrom`.
+
+### Fork a run
+
+`host.fork(runId, { atStep, atFactIndex, hint, spec, idempotencyKey })` starts a new run from any point of an earlier one, whatever its outcome. It copies the journal up to that point and rebuilds the files from the edits in it. Leave out `spec` to stay on the same route. Another route must have the same source files, and every tool that the kept history uses. Reasoning from another model is left out.
+
+The kept model turns count against the new route's `modelCalls`, but their cost does not carry over. The result includes `forkedFrom`. `launch()` offers the same as `job.fork()`, and [`oneg.fork()`](README.md#forks) can do it later from the database file.
+
+## Sandbox workspaces
+
+```js
+import { launch, prepareWorkspaceSource } from 'oneg-sdk'
+
+const workspaceSource = await prepareWorkspaceSource({ repo: 'my-org/my-repo', ref: 'main', token: process.env.GITHUB_TOKEN })
+await using job = await launch({
+  workspaceSource, task, model, provider, sandbox, verify: 'node --test', exec: { allow: ['node'] }
+})
+```
+
+One source can start any number of runs. `oneg({ repo })` and `launch({ workspaceMode: 'sandbox', repo })` prepare it for you.
+
+- **Credentials.** This machine fetches the commit into a temporary folder. The token reaches Git through `GIT_ASKPASS`, only for that host, and is never written to a Git config. The sandbox gets one compressed archive and no remote, so it needs no network.
+- **What is left out.** Files above 32 MiB, links that lead outside, and secrets such as `.env` or private keys unless the repository tracks them. They are listed in `skippedFiles`. Check whether your repository tracks secrets, since those are included.
+- **Tools.** A small Node program in the sandbox runs them, with the same rules as the broker. It uses Git and ripgrep if they are there.
+- **Commands.** Unlike in the other mode, files that `exec` changes are part of the result. Changes outside `writable` are dropped and named in `result.workspace.discardedFiles`. Without Git in the sandbox, new files made by a command are not noticed.
+- **The check** runs in the same sandbox. The files are exported and hashed before and after it, and the run fails if the check changed them.
+
+Limits of this mode:
+
+- The edits exist only in the sandbox until the run ends. If the sandbox dies, or the run is cancelled or passes its time limit, they are lost.
+- Such a run cannot be handed off or forked, and `verifyMode: 'fresh'` is not available.
+- Subagents get the original source, without the edits of their parent.
+- Binary files appear only in the patch.
+- It has been tested against a local folder with real Git and Node, not yet with a real sandbox provider.
 
 ## Use selected repository files
 
@@ -114,16 +153,16 @@ Checked on 28 December 2026 with `@vercel/sandbox` 5.4.1, one vCPU and the defau
 
 For a trusted single-project development environment call `await listen({ host, token })` with a random bearer token of at least 32 printable characters. Use the returned `baseUrl` with the client. A successful launch schedules local execution independent of the client socket. Close the listener with `await service.close()` before closing the host. The server binds to 127.0.0.1 only, with a 1 MiB request body cap. It has no tenant isolation, public TLS, distributed queue or global capacity limits.
 
-The [CLI](client/cli.mjs) reads `CLOUD_AGENT_URL` and `CLOUD_AGENT_TOKEN`. Run `node client/cli.mjs --help` for the argument order. Use `plan` with a JSON file containing an exact host spec, then `start` with the returned ID, digest and launch key. Use `recover` with the key. Use `inspect`, `events`, `result`, `patch` and `cancel` with the run ID. Events are paged NDJSON with an optional exclusive sequence cursor. Patch output requires successful verification. Exit codes include 2 for input errors, 3 for denied access, 4 for unsuccessful results, 5 for transport or service failure, 6 for interruptions and 7 for pending results.
+For a run without a server, see [`oneg` in the terminal](client/README.md#oneg-in-the-terminal). For a server, the [CLI](client/cli.mjs) reads `CLOUD_AGENT_URL` and `CLOUD_AGENT_TOKEN`. Run `node client/cli.mjs --help` for the argument order. Use `plan` with a JSON file containing an exact host spec, then `start` with the returned ID, digest and launch key. Use `recover` with the key. Use `inspect`, `events`, `result`, `patch` and `cancel` with the run ID. Events are paged NDJSON with an optional exclusive sequence cursor. Patch output requires successful verification. Exit codes include 2 for input errors, 3 for denied access, 4 for unsuccessful results, 5 for transport or service failure, 6 for interruptions and 7 for pending results.
 
 ## Recovery and operational limits
 
-- Keep the SQLite file private. It contains plaintext file contents and model/tool history. The default database is in memory. Use a persistent file and the same registrations to resume after restarting.
+- Keep the SQLite file private. It contains plaintext file contents and model/tool history. The default database is in memory. Use a persistent file and the same registrations to resume after restarting. The journal survives a crash of the process. After a power loss the last commits may be missing unless you pass `synchronous: 'FULL'`, which is slower. Without it, a model call or sandbox that started just before the power loss may be unrecorded.
 - Each edit and tool receipt commit together. The worker saves an intent before inference or VM allocation. A competing worker sees the pending intent and stops. A process that exits between completed operations can resume through `host.drain(runId)`. Restarting a listener does not automatically requeue old runs.
 - For an outstanding operation, reconcile provider usage and VM inventory first. After confirming the original worker has stopped, use `host.interrupt(runId, pending.id)` to seal an interrupted receipt. This does not destroy a remote resource. The drivers report the provider ID at allocation, but a crash before the create response can leave the ID unknown.
 - Cancellation signals the active worker in the same process. Other processes observe persisted cancellation on settlement. A provider may finish outstanding work. Cleanup is attempted even after cancellation. A successful SDK teardown is not independent proof of billing termination.
-- Each check uploads and reads back the committed files in a fresh guest, runs the fixed command and requests teardown. No guest filesystem changes or raw command logs are imported. The credibility of a check depends on the operator's recipe. Prefer protected tests outside writable paths. Vercel may buffer logs internally. Keep recipes bounded.
-- The worker serializes workspace snapshots (up to 500 files / 4 MiB) and communicates with the release Blood binaries over an 8 MiB framed persistent bridge. Portable sandbox specs (`micro|small|medium|large|xlarge`), orphan VM sweepers (`listActive`/`sweepOrphans`), SSE streaming (`/v1/runs/:id/stream`), completion webhooks, and external MCP/GitHub tools are wired end to end. Multi-tenant isolation and managed billing remain out of scope for the embedded local host.
+- By default, each check uploads and reads back the committed files in a fresh guest, runs the fixed command and requests teardown. No guest filesystem changes or raw command logs are imported. The credibility of a check depends on the operator's recipe. Prefer protected tests outside writable paths. Vercel may buffer logs internally. Keep recipes bounded.
+- A journaled workspace holds up to 500 files and 4 MiB. The worker talks to the release Blood binaries over a persistent bridge with frames of up to 16 MiB. Direct calls to `nextStep()` keep their 8 MiB limit. Portable sandbox specs (`micro|small|medium|large|xlarge`), orphan VM sweepers (`listActive`/`sweepOrphans`), SSE streaming (`/v1/runs/:id/stream`), completion webhooks, and external MCP/GitHub tools are wired end to end. Multi-tenant isolation and managed billing remain out of scope for the embedded local host.
 
 ### Live Boat Sandbox Verification (28 December 2026)
 

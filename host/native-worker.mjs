@@ -67,7 +67,7 @@ function pump(state) {
   if (len > resMax) {
     state.pending = null
     try { state.child.kill() } catch {}
-    req.reject(new Error('Response exceeds 8 MiB'))
+    req.reject(new Error('Response is too large'))
     return
   }
   if (state.size < 4 + len) return

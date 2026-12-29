@@ -5,6 +5,7 @@ import type {
   ToolDefinitionEntry,
   ExternalToolRegistry,
   GitHubToolsConfig,
+  JsonSchema,
   McpServerConfig,
   OpenAIToolDefinition
 } from './tools/index.mjs'
@@ -30,16 +31,20 @@ export type {
   ExternalSession,
   GuestSandbox
 } from './external/index.mjs'
-export { oneg, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
-export type { OnegAgent, OnegFunction, OnegOptions, OnegParallelItem, OnegResult, OnegStreamEvent } from './oneg.mjs'
+export { oneg, parseModelFor, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
+export type {
+  OnegAgent, OnegForkOptions, OnegFunction, OnegOptions, OnegParallelItem, OnegPullRequestOptions, OnegPullRequestResult,
+  OnegResult, OnegStreamEvent, Subagent
+} from './oneg.mjs'
 export { createSandboxSession, SandboxSessionError } from './session.mjs'
-export type { SandboxExecResult, SandboxSession, SandboxSessionOptions } from './session.mjs'
+export type { SandboxExecResult, SandboxSession, SandboxSessionOptions, SandboxSyncResult } from './session.mjs'
 export { createProviderRouter, ROUTER_STRATEGIES, DEFAULT_RETRY_STATUSES, DEFAULT_RETRY_CODES } from './providers/index.mjs'
 export type { ProviderRouteSpec, ProviderRouter, ProviderRouterOptions, ProviderRouterRouteStats, RouterStrategy } from './providers/index.mjs'
 export { createSandboxPool, SandboxPoolError } from './sandboxes/index.mjs'
 export type { SandboxPool, SandboxPoolOptions, SandboxPoolStats } from './sandboxes/index.mjs'
 export {
   connectMcpServer,
+  createGitHubApi,
   createGitHubTools,
   createExternalToolRegistry,
   RESERVED_BUILTIN_TOOLS,
@@ -49,13 +54,19 @@ export {
 export type {
   ToolDefinitionEntry,
   ExternalToolRegistry,
+  GitHubApi,
+  GitHubApiConfig,
   GitHubToolsConfig,
+  JsonSchema,
   McpServerConfig,
-  OpenAIToolDefinition
+  OpenAIToolDefinition,
+  Purse,
+  ToolExecutionOptions
 } from './tools/index.mjs'
 
 export {
   AGENT_TOOL_DEFINITIONS,
+  SDK_VERSION,
   detectEnvironment,
   getCapabilities,
   createAgentToolset,
@@ -66,10 +77,12 @@ export { createMcpServerHandler, startMcpServer } from './agent/mcp-server.mjs'
 export type { AgentToolDefinition, AgentToolset, AgentToolsetDefaults, DetectedEnvironment } from './agent/index.mjs'
 
 type Files = Record<string, string>
-type Tool = 'read' | 'read_many' | 'list' | 'search' | 'glob' | 'apply_patch' | 'write_file' | 'delete_file' | 'run_recipe' | 'exec' | (string & {})
+type Tool = 'read' | 'read_many' | 'list' | 'search' | 'glob' | 'apply_patch' | 'write_file' | 'delete_file' | 'move_file' | 'submit_result' | 'run_recipe' | 'exec' | (string & {})
 type CallFact = { kind: 'call', callId: string, name: Tool, args: string }
 type ResultFact = { kind: 'result', callId: string, name: Tool, args: string }
 type ModelErrorFact = { kind: 'model_error', callId: '', name: '', args: string }
+/** Guidance from the hint of a fork. */
+type SteerFact = { kind: 'steer', callId: '', name: '', args: string }
 type DoneFact = { kind: 'done', callId: '', name: '', args: string }
 
 export type ProviderPresetId =
@@ -123,7 +136,7 @@ export interface Provider {
   complete(input: {
     model: string
     task: string
-    facts: (CallFact | ResultFact | ModelErrorFact)[]
+    facts: (CallFact | ResultFact | ModelErrorFact | SteerFact)[]
     signal?: AbortSignal
     maxOutputTokens?: number
     stream?: boolean
@@ -145,9 +158,18 @@ export interface Provider {
     execAllow?: readonly string[]
     externalTools?: readonly OpenAIToolDefinition[]
     turnContext?: Record<string, AssistantContext>
+    enhancedTools?: boolean
+    moveFile?: boolean
+    compactLarge?: boolean
+    concisePrompt?: boolean
+    promptCache?: boolean
+    readOnly?: boolean
+    repoMap?: string
+    /** Parameters of the submit_result tool, when the run must return data. */
+    resultSchema?: JsonSchema
   }): Promise<{
     model: string
-    usage: { inputTokens: number, outputTokens: number, cachedInputTokens?: number, reasoningTokens?: number }
+    usage: { inputTokens: number, outputTokens: number, cachedInputTokens?: number, cacheCreationInputTokens?: number, reasoningTokens?: number }
     fact?: CallFact | DoneFact
     facts?: CallFact[]
     modelError?: { code: string, message: string, callId?: string, name?: string }
@@ -159,7 +181,11 @@ export declare function createProvider(options: {
   fetch?: FetchLike
   timeoutMs?: number
 } & (
-  | { id: 'openai-direct' | 'openai-responses' | 'vercel-gateway' | 'anthropic' | 'google', apiKey: string, upstream?: never, baseUrl?: never }
+  /** How long OpenAI keeps the cached prefix. */
+  | { id: 'openai-direct' | 'openai-responses', apiKey: string, promptCacheRetention?: 'in_memory' | '24h', upstream?: never, baseUrl?: never }
+  /** An hour costs more to write, and pays off when turns are more than five minutes apart. */
+  | { id: 'anthropic', apiKey: string, cacheTtl?: '5m' | '1h', upstream?: never, baseUrl?: never }
+  | { id: 'vercel-gateway' | 'google', apiKey: string, upstream?: never, baseUrl?: never }
   | { id: 'openrouter', apiKey: string, upstream: string, baseUrl?: never }
   | { id: 'openai-compatible', baseUrl: string, apiKey?: string, upstream?: never }
   | { id: 'groq' | 'together' | 'deepseek' | 'xai' | 'fireworks' | 'mistral' | 'cerebras', apiKey: string, baseUrl?: string, upstream?: never }
@@ -273,6 +299,8 @@ export interface Pricing {
   inputMicrosPerMillion: number
   outputMicrosPerMillion: number
   cachedInputMicrosPerMillion?: number
+  /** For providers that charge more to write the cache. Defaults to the input rate. */
+  cacheWriteInputMicrosPerMillion?: number
   /** Worst case reserved before each call. */
   maxInputTokens: number
   /** Cap for the whole run. */
@@ -280,6 +308,126 @@ export interface Pricing {
 }
 
 export type VerifyMode = 'fresh' | 'reuse' | 'none'
+export type SyncMode = 'full' | 'delta'
+export type WorkspaceMode = 'snapshot' | 'sandbox'
+
+type Awaitable<T> = T | Promise<T>
+interface HookEvent {
+  readonly runId: string
+  /** Aborted when the hook times out or the run is cancelled. */
+  readonly signal: AbortSignal
+}
+export interface ToolHookEvent extends HookEvent {
+  readonly callId: string
+  readonly name: string
+  readonly args: Record<string, unknown>
+}
+export type HookDecision = void | boolean | { allow: boolean, reason?: string } | { modifyArgs: Record<string, unknown> } | { deny: true, reason?: string }
+
+/**
+ * Code of yours that runs around model and tool calls, outside database transactions.
+ * beforeTool and approveTool decide: a throw or a timeout denies the call.
+ */
+export interface Hooks {
+  beforeModel?(event: HookEvent & Record<string, unknown>): Awaitable<unknown>
+  afterModel?(event: HookEvent & Record<string, unknown>): Awaitable<unknown>
+  /** Saying nothing allows the call. */
+  beforeTool?(event: ToolHookEvent): Awaitable<HookDecision>
+  afterTool?(event: HookEvent & { readonly callId: string, readonly name: string, readonly args: string, readonly output: string }): Awaitable<unknown>
+  /** Asked only about calls that can change something. Saying nothing denies the call. */
+  approveTool?(event: ToolHookEvent): Awaitable<HookDecision>
+  /** For each hook call. Default 30 seconds. */
+  timeoutMs?: number
+}
+
+/** Sends one OpenTelemetry trace for each finished run, as OTLP over HTTP with JSON. */
+export interface TelemetryOptions {
+  otlpEndpoint: string
+  headers?: Record<string, string>
+  serviceName?: string
+  /** Also sends the task, tool arguments and results. Default false. */
+  captureContent?: boolean
+  fetch?: FetchLike
+}
+
+export interface OtlpSpan {
+  traceId: string
+  spanId: string
+  parentSpanId?: string
+  name: string
+  kind: number
+  startTimeUnixNano: string
+  endTimeUnixNano: string
+  attributes: { key: string, value: Record<string, unknown> }[]
+  status: { code: number }
+}
+export declare function createTelemetry(options: TelemetryOptions): {
+  readonly captureContent: boolean
+  record(journal: { run: Record<string, unknown>, events: readonly unknown[], facts?: readonly unknown[] }): void
+  flush(): Promise<unknown>
+}
+export declare function buildSpans(
+  journal: { run: Record<string, any>, events: readonly any[], facts?: readonly any[] }, options?: { captureContent?: boolean }
+): OtlpSpan[]
+
+/** A repository or folder, ready to be put into any number of sandboxes. It holds no credential. */
+export interface WorkspaceSource {
+  readonly mode: 'sandbox'
+  readonly tree: string
+  readonly commit?: string
+  readonly repository?: string
+  readonly fileCount: number
+  readonly bytes: number
+  /** Files left out: unsafe names, very large files, links that lead outside, and untracked secrets. */
+  readonly skippedFiles: readonly string[]
+  repoMap(task?: string): string
+  open(guest: Sandbox, options?: { signal?: AbortSignal }): Promise<void>
+}
+export declare function prepareWorkspaceSource(options: {
+  /** GitHub repository, as owner/repo. */
+  repo?: string
+  ref?: string
+  /** Used on this machine for the fetch only. It never reaches the sandbox. */
+  token?: string
+  dir?: string
+  files?: Files
+  gitBaseUrl?: string
+  maxBytes?: number
+  maxFiles?: number
+  signal?: AbortSignal
+}): Promise<WorkspaceSource>
+export declare class WorkspaceError extends Error {
+  readonly code: string
+  constructor(message: string, code?: string)
+}
+
+/** What a run in a sandbox workspace changed. */
+export interface WorkspaceChanges {
+  changedFiles: string[]
+  createdFiles: string[]
+  deletedFiles: string[]
+  /** Changed, but only in the patch. */
+  binaryFiles: string[]
+  /** Changed by a command although the policy does not allow it. Not exported. */
+  discardedFiles: string[]
+}
+
+export declare function buildRepoMap(files: Files, options?: {
+  task?: string, maxBytes?: number, includeInstructions?: boolean, sizes?: Record<string, number>
+}): string
+
+/** Throws unless validateSchema() can enforce every keyword of the schema. */
+export declare function assertSchema(schema: unknown): asserts schema is JsonSchema
+export declare function validateSchema(schema: JsonSchema, value: unknown): { valid: boolean, errors: string[] }
+
+export interface ForkPoint {
+  /** Model turns to keep. Default: all. */
+  atStep?: number
+  /** Journal facts to keep, cut back to the end of a turn. Not together with atStep. */
+  atFactIndex?: number
+  /** Guidance the model reads before it goes on. */
+  hint?: string
+}
 
 export interface Route {
   /** Rotate when trusted configuration changes outside the public spec. */
@@ -326,6 +474,25 @@ export interface Route {
   compactHistory?: boolean
   /** Skip model-requested checks and allocate one guest for the final check. */
   finalOnly?: boolean
+  /** Adds move_file, several hunks in one patch, line anchors, search options, and 16 calls a turn. Default false here, true in oneg(). */
+  enhancedTools?: boolean
+  /** Also cuts old results that are still current, once a history is too long. Default false here, true in oneg(). */
+  compactLarge?: boolean
+  /** A shorter system prompt. Default false here, true in oneg(). */
+  concisePrompt?: boolean
+  /** Asks the provider to cache the stable part of each request. Default false here, true in oneg(). */
+  promptCache?: boolean
+  /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
+  repoMap?: boolean
+  /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
+  syncMode?: SyncMode
+  /** Removes every tool that edits. Needs verifyMode 'none', writable [] and no exec. */
+  readOnly?: boolean
+  /** The run ends with a value that fits this JSON Schema, in result.data. */
+  schema?: JsonSchema
+  hooks?: Hooks
+  /** Files live in the sandbox. `files` is then {} and `writable` holds glob patterns. */
+  workspace?: WorkspaceSource
   /** Bounded repair rounds after a failed final verification (0–3). Default 0. */
   maxRepairRounds?: number
   pricing?: Pricing
@@ -362,6 +529,21 @@ export interface PolicyTemplate {
   allowCreate?: boolean
   /** Hide tool output that a later edit or repeated call replaced once the history grows large. The journal keeps it. */
   compactHistory?: boolean
+  /** Adds move_file, several hunks in one patch, line anchors, search options, and 16 calls a turn. Default false here, true in oneg(). */
+  enhancedTools?: boolean
+  /** Also cuts old results that are still current, once a history is too long. Default false here, true in oneg(). */
+  compactLarge?: boolean
+  /** A shorter system prompt. Default false here, true in oneg(). */
+  concisePrompt?: boolean
+  /** Asks the provider to cache the stable part of each request. Default false here, true in oneg(). */
+  promptCache?: boolean
+  /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
+  repoMap?: boolean
+  /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
+  syncMode?: SyncMode
+  readOnly?: boolean
+  schema?: JsonSchema
+  hooks?: Hooks
   maxRepairRounds?: number
   pricing?: Pricing
   maxModelCalls?: number
@@ -380,7 +562,7 @@ export declare function closeNativeBridge(): Promise<void>
 
 export interface Progress extends RunRecord {
   generation: number
-  pending?: { id: string, kind: 'model' | 'reads' | 'exec' | 'external' | 'external_tool' | 'recipe' | 'verification', sandboxId?: string }
+  pending?: { id: string, kind: 'model' | 'reads' | 'exec' | 'external' | 'external_tool' | 'recipe' | 'verification' | 'hook' | 'workspace' | 'workspace_export' | 'workspace_check', sandboxId?: string }
 }
 
 export interface CloudHost {
@@ -390,6 +572,8 @@ export interface CloudHost {
   drain(runId: string): Promise<Progress | undefined>
   /** Continue a finished, unsuccessful run on another registered route. New limits apply. */
   handoff(runId: string, spec: RunSpec, options: { idempotencyKey: string }): Progress
+  /** Start a new run from any point of an earlier one, on the same route or on one with the same files. */
+  fork(runId: string, options: ForkPoint & { spec?: RunSpec, idempotencyKey: string }): Progress
   interrupt(runId: string, operationId: string): Progress | undefined
   subscribe(runId: string, listener: (event: RunEvent | { kind: 'text.delta', runId: string, data: { operationId: string, text: string } }) => void): () => void
   listActiveRuns(): RunRecord[]
@@ -405,6 +589,9 @@ export declare function createCloudHost(options: {
   templates?: PolicyTemplate[]
   /** Live provisional text. Never stored or replayed. */
   onDelta?: (event: { runId: string, operationId: string, text: string }) => void
+  /** 'FULL' also survives a power loss without losing the last commits, and is slower. Default 'NORMAL'. */
+  synchronous?: 'NORMAL' | 'FULL'
+  telemetry?: TelemetryOptions
 }): CloudHost
 
 export declare function listen(options: {
@@ -461,6 +648,38 @@ export interface LaunchOptions {
   /** Hide tool output that a later edit or repeated call replaced once the history grows large. The journal keeps it. */
   compactHistory?: boolean
   finalOnly?: boolean
+  /** Adds move_file, several hunks in one patch, line anchors, search options, and 16 calls a turn. Default false here, true in oneg(). */
+  enhancedTools?: boolean
+  /** Also cuts old results that are still current, once a history is too long. Default false here, true in oneg(). */
+  compactLarge?: boolean
+  /** A shorter system prompt. Default false here, true in oneg(). */
+  concisePrompt?: boolean
+  /** Asks the provider to cache the stable part of each request. Default false here, true in oneg(). */
+  promptCache?: boolean
+  /** Puts a short map of the files into the first message. Default false here, true in oneg(). */
+  repoMap?: boolean
+  /** 'delta' uploads only edited files to the warm sandbox. Default 'full' here, 'delta' in oneg(). */
+  syncMode?: SyncMode
+  synchronous?: 'NORMAL' | 'FULL'
+  /** Only investigate and answer. */
+  readOnly?: boolean
+  /** The run ends with a value that fits this JSON Schema, in result.data. */
+  schema?: JsonSchema
+  hooks?: Hooks
+  telemetry?: TelemetryOptions
+  /** 'sandbox' keeps the files in the sandbox, for repositories too large to journal. */
+  workspaceMode?: WorkspaceMode
+  workspaceSource?: WorkspaceSource
+  /** With workspaceMode 'sandbox': exactly one of repo, dir, files or git. */
+  repo?: string
+  ref?: string
+  repoToken?: string
+  gitBaseUrl?: string
+  dir?: string
+  maxWorkspaceBytes?: number
+  maxWorkspaceFiles?: number
+  /** Continue a run of `database` instead of starting afresh. Needs the same files. */
+  fork?: ForkPoint & { runId: string }
   maxRepairRounds?: number
   modelCalls?: number
   maxOutputTokens?: number
@@ -471,16 +690,21 @@ export interface LaunchOptions {
   signal?: AbortSignal
 }
 
-export declare function launch(options: LaunchOptions): Promise<{
+export interface LaunchedRun {
   id: string
   run: RunHandle
   host: CloudHost
+  workspace?: WorkspaceSource
   stream(): AsyncGenerator<RunEvent | { kind: 'text.delta', runId: string, data: { operationId: string, text: string } }, void, void>
   wait(): Promise<FinishedRunResult>
   result(): Promise<FinishedRunResult | { status: 'pending', pending: true, runId: string }>
   files(): Files | undefined
   baseFiles(): Files | undefined
+  /** A new run on the same route. close() of the first run ends both. */
+  fork(options?: ForkPoint & { idempotencyKey?: string, signal?: AbortSignal }): Promise<LaunchedRun>
   cancel(): Promise<unknown>
   close(): Promise<void>
   [Symbol.asyncDispose](): Promise<void>
-}>
+}
+
+export declare function launch(options: LaunchOptions): Promise<LaunchedRun>

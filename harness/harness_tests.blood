@@ -262,11 +262,11 @@ fn wire_fact(kind: str, id: str, name: str, args: str) -> str {
 const REFUSED: str = "{\"error\":\"no_match\",\"message\":\"m\"}"
 
 test "every tool name is known and only file changes are edits" {
-    let names = ["read", "read_many", "list", "search", "glob", "apply_patch", "write_file", "delete_file", "run_recipe", "exec"]
+    let names = ["read", "read_many", "list", "search", "glob", "apply_patch", "write_file", "delete_file", "move_file", "run_recipe", "exec"]
     for name in names {
         assert run(24, [call("c1", name, "{}")]).next() is .Tool { .. }
         let .Some(tool) = Tool.from_name(name) else { assert false; return }
-        assert tool.is_edit() == (name == "apply_patch" || name == "write_file" || name == "delete_file")
+        assert tool.is_edit() == (name == "apply_patch" || name == "write_file" || name == "delete_file" || name == "move_file")
     }
 }
 
@@ -358,7 +358,7 @@ test "repeats inside one response still stop" {
 }
 
 test "a refused edit does not reset the repeat check" {
-    for name in ["apply_patch", "write_file", "delete_file"] {
+    for name in ["apply_patch", "write_file", "delete_file", "move_file"] {
         let refused = Engine.new(24)
         completed(mut refused, "c1", "run_recipe", "{}", "fail")
         completed(mut refused, "c2", "run_recipe", "{}", "fail")
@@ -432,4 +432,34 @@ test "the cli writes one json line" {
         assert out.lines().len() == 1
         assert out.contains("\"kind\":\"model\"")
     }
+}
+
+test "steering adds guidance between turns and uses no budget" {
+    let e = Engine.new(4)
+    completed(mut e, "c1", "read", "{}", "x")
+    completed(mut e, "c2", "read", "{}", "x")
+    e.apply(.Steer { text: "read it again" })
+    assert e.next() == Command.Model
+    assert e.model_calls() == 2
+    // Without it this third identical call would stop the run.
+    e.apply(call("c3", "read", "{}"))
+    assert stop_code(e).is_none()
+    e.apply(.Steer { text: "too early" })
+    assert stop_code(e) == Option.Some(StopCode.MalformedHistory)
+}
+
+test "steering starts a new turn, so no queued call can follow it" {
+    let e = Engine.new(4)
+    completed(mut e, "c1", "read", "{}", "x")
+    e.apply(.Steer { text: "x" })
+    e.apply(.NextCall { call: Call { id: "c2", name: "list", args: "{}" } })
+    assert stop_code(e) == Option.Some(StopCode.MalformedHistory)
+}
+
+test "wire: steering carries only text" {
+    let ok = wire("{\"maxCalls\":2,\"facts\":[{\"kind\":\"steer\",\"callId\":\"\",\"name\":\"\",\"args\":\"hint\"}]}")?
+    assert ok.kind == "model"
+    assert ok.model_calls == 0
+    let bad = wire("{\"maxCalls\":2,\"facts\":[{\"kind\":\"steer\",\"callId\":\"c\",\"name\":\"\",\"args\":\"hint\"}]}")?
+    assert bad.code == "malformed_history"
 }

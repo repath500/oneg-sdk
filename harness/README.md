@@ -26,11 +26,12 @@ echo '{"maxCalls":24,"facts":[]}' | bin/harness
 | `call` | A completed model response with one tool call | New `callId`, known tool, `args` is JSON text for an object |
 | `next_call` | Another call from the same model response | Follows the `result` of the call before it. Same rules as `call`, but uses no budget. At most 32 calls per response |
 | `model_error` | A completed response the host could not use, reason in `args` | No open call. Empty `callId` and `name` |
+| `steer` | Guidance from the host in `args`, such as the hint of a fork | No open call. Empty `callId` and `name`. Uses no budget and resets the loop checks below |
 | `result` | The committed result, in `args` | Same `callId` and `name` as the open call. Any text |
 | `done` | The model says it is finished, summary in `args` | No open call. Empty `callId` and `name` |
 | `cancel` | Stop now | Allowed while a call is open. Other fields are ignored |
 
-Tools: `read`, `read_many`, `list`, `search`, `glob`, `apply_patch`, `write_file`, `delete_file`, `run_recipe`, `exec`.
+Tools: `read`, `read_many`, `list`, `search`, `glob`, `apply_patch`, `write_file`, `delete_file`, `move_file`, `run_recipe`, `exec`.
 
 ## Output
 
@@ -46,7 +47,7 @@ The program exits 0 whenever it prints a command, including a `stop`. Any other 
 
 - `maxCalls` counts model responses, so each `call`, `model_error` and `done` uses one. A `next_call` does not. The last one may still be a tool call: its result is accepted, then the turn stops. The maximum is 1000. Zero stops at once.
 - The first stop is final. Later facts do not change it.
-- A call that already gave the same result twice stops the third time. A new `apply_patch`, `write_file` or `delete_file` resets this check, unless its result starts with `{"error":`.
+- A call that already gave the same result twice stops the third time. A new `apply_patch`, `write_file`, `delete_file` or `move_file` resets this check, unless its result starts with `{"error":`.
 - Three `model_error` facts in a row stop with `repeated_call`. A usable `call` resets the count.
 - Five refused edits stop with `repeated_call`, even if their `args` differ or other tools ran between them. Only an accepted edit resets the count.
 - Limits: 64 MiB of stdin, 1 MiB of call `args` or summary, 4 MiB per result, 256 bytes per `callId`, 64 keys and 32 levels in `args`.

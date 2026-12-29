@@ -1,68 +1,105 @@
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { validateToolArguments } from '../providers/schema.mjs'
+import { validateSchema } from '../providers/json-schema.mjs'
+import { RESULT_TOOL, parseAndValidateArgsObject, validateToolArguments } from '../providers/schema.mjs'
 import { truncateUtf8Tail } from '../sandboxes/common.mjs'
-import { reserve, record } from './meter.mjs'
-import { broker, nextStep, readBatch } from './native.mjs'
+import { decide, gates, observe } from './hooks.mjs'
+import { createPurse, reserve, record } from './meter.mjs'
+import { callTool, deriveEntries, readBatch, replayStep } from './native.mjs'
 import { emit, id } from './transport.mjs'
-import { digest, snapshot, exportChanges } from './workspace.mjs'
+import { digest, snapshot, exportChanges, MAX_WORKSPACE_FILE_BYTES, MAX_WORKSPACE_SNAPSHOT_BYTES } from './workspace.mjs'
 
 const SNAP_CACHE_MAX = 64
 const snapCache = new Map()
 
-function getCachedSnapshot(run, route, writable) {
+function getCachedSnapshot(run, route) {
   if (run.generation === 0 && route.baseSnapshot) return route.baseSnapshot
   const cached = snapCache.get(run.id)
   if (cached && cached.generation === run.generation && cached.digest === run.digest && cached.files === run.files) {
     return cached.entries
   }
-  const entries = snapshot(run.files, writable, { allowEmptyWritable: mayLackWritable(route) })
-  if (snapCache.size >= SNAP_CACHE_MAX) snapCache.delete(snapCache.keys().next().value)
-  snapCache.set(run.id, { generation: run.generation, digest: run.digest, files: run.files, entries })
+  // A file the run created stays editable, also after a restart rebuilds the snapshot.
+  const editable = Object.keys(run.files).filter(path => canEditPath(path, route))
+  const entries = snapshot(run.files, editable, { allowEmptyWritable: true })
+  cacheSnapshot(run, entries)
   return entries
 }
 
-function updateCachedSnapshotEdit(run, prevEntries, path, text, fileDigest, writable) {
-  const nextEntries = []
-  let replaced = false
-  for (const entry of prevEntries) {
-    if (entry.path === path) {
-      nextEntries.push({ path, text, digest: fileDigest, writable: entry.writable })
-      replaced = true
-    } else {
-      nextEntries.push(entry)
-    }
-  }
-  if (!replaced) {
-    nextEntries.push({ path, text, digest: fileDigest, writable: writable.includes(path) || true })
-    nextEntries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-  }
+function cacheSnapshot(run, entries) {
+  snapCache.delete(run.id)
   if (snapCache.size >= SNAP_CACHE_MAX) snapCache.delete(snapCache.keys().next().value)
-  snapCache.set(run.id, { generation: run.generation, digest: run.digest, files: run.files, entries: nextEntries })
+  snapCache.set(run.id, { generation: run.generation, digest: run.digest, files: run.files, entries })
+}
+
+// Installs an edit as the next generation. The broker gets only the changed files.
+function commitEdit(run, route, entries, { path, text, removed = [] }) {
+  const changed = text === undefined ? [] : [{ path, text, digest: digest(text), writable: canEditPath(path, route) }]
+  const next = [...entries.filter(entry => entry.path !== path && !removed.includes(entry.path)), ...changed]
+    .sort((a, b) => (a.path < b.path ? -1 : 1))
+  run.files = Object.fromEntries(next.map(entry => [entry.path, entry.text]))
+  run.generation++
+  cacheSnapshot(run, deriveEntries(entries, next, changed, removed))
+  return changed[0]?.digest
+}
+
+// An edit to an existing file can only break the size limits. A new path can also
+// clash with another one, so it needs the full check.
+function fitsWorkspace(run, entries, { path, text, removed = [] }) {
+  if (Buffer.byteLength(text) > MAX_WORKSPACE_FILE_BYTES) return false
+  // JSON spends at most six bytes on a character, so a small workspace needs no exact count.
+  let atMost = text.length * 6
+  for (const entry of entries) atMost += entry.text.length * 6 + 1024
+  if (Object.hasOwn(run.files, path) && atMost < MAX_WORKSPACE_SNAPSHOT_BYTES) return true
+  const files = { ...run.files, [path]: text }
+  for (const gone of removed) delete files[gone]
+  try {
+    snapshot(files, [], { allowEmptyWritable: true })
+    return true
+  } catch { return false }
 }
 
 export function finish(run, outcome, reason, verification = { status: 'skipped' }) {
   snapCache.delete(run.id)
   run.phase = 'finished'
+  const last = run.facts.at(-1)
+  const { patch, open, exported, before, ...workspace } = run.workspace ?? {}
   run.result = {
     runId: run.id, outcome, reason, verification, generation: run.generation,
-    patch: exportChanges(run.base, run.files), usage: run.usage,
+    patch: run.workspace ? patch ?? '' : exportChanges(run.base, run.files), usage: run.usage,
     route: run.row, cleanup: run.cleanup, unresolved: run.pending ?? null,
-    ...(run.continuedFrom && { continuedFrom: run.continuedFrom })
+    ...(last?.kind === 'done' && { summary: last.args }),
+    ...(run.data !== undefined && { data: run.data }),
+    ...(run.workspace && { workspace }),
+    ...(run.continuedFrom && { continuedFrom: run.continuedFrom }),
+    ...(run.forkedFrom && { forkedFrom: run.forkedFrom })
   }
+  if (run.workspace) delete run.workspace.patch
   emit(run, 'run.finished', { outcome })
+}
+
+// Results of one transaction, kept for the afterTool hook until it has committed.
+const finishedTools = new WeakMap()
+
+/** Tells the afterTool hook what the last update to `run` finished. */
+export async function reportTools(run, route) {
+  const finished = run && finishedTools.get(run)
+  if (!finished || !route?.hooks?.afterTool) return
+  finishedTools.delete(run)
+  for (const event of finished) await observe(route.hooks, 'afterTool', { runId: run.id, ...event })
 }
 
 function toolResult(run, action, args) {
   const { callId, name } = action
   run.facts.push({ kind: 'result', callId, name, args })
   emit(run, 'tool.finished', { callId, name })
+  if (!finishedTools.has(run)) finishedTools.set(run, [])
+  finishedTools.get(run).push({ callId, name, args: action.args, output: args })
 }
 
 function request(run, kind) {
   run.pending = { id: id('op'), kind }
   if (kind === 'model') run.usage.modelCalls++
-  if (kind === 'verification') run.phase = 'verifying'
+  if (kind === 'verification' || kind === 'workspace_check') run.phase = 'verifying'
   emit(run, 'operation.started', { ...run.pending })
   return run.pending
 }
@@ -70,14 +107,77 @@ function request(run, kind) {
 // A writable path can be missing before it is created and after it is deleted.
 const mayLackWritable = route => !!route.allowCreate || !!route.caps?.deleteFile
 
-function canEditPath(path, writable, route) {
-  if (writable.includes(path)) return true
+function canEditPath(path, route) {
+  if (route.spec.policy.allowedPaths.includes(path)) return true
   return !!route.allowCreate && !Object.hasOwn(route.source, path)
 }
 
 function isSafeNewPath(path) {
   return typeof path === 'string' && path.length > 0 && path.length <= 256 &&
     path.split('/').every(part => /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(part))
+}
+
+// Tools that change nothing outside the run. approveTool is not asked about them.
+const HARMLESS = new Set(['read', 'read_many', 'list', 'search', 'glob', 'run_recipe', RESULT_TOOL])
+
+/** Tools that the sandbox runs itself when it holds the workspace. */
+const WORKSPACE_TOOLS = new Set([
+  'read', 'read_many', 'list', 'search', 'glob', 'apply_patch', 'write_file', 'delete_file', 'move_file'
+])
+
+// Changes in a sandbox workspace reach the journal only when they are exported,
+// so that has to happen before a run ends or is checked.
+const needsExport = run => !!run.workspace?.open && !run.workspace.exported
+
+const checked = route => route.verifyMode !== 'none'
+const requestCheck = (run, route) => request(run, route.workspace ? 'workspace_check' : 'verification')
+
+function conclude(run, route) {
+  if (needsExport(run)) return request(run, 'workspace_export')
+  return checked(route) ? requestCheck(run, route) : finish(run, 'succeeded', 'completed', { status: 'skipped' })
+}
+
+// The budget is gone. Check what there is, once, because it may already be complete.
+function concludeExhausted(run, route, reason) {
+  if (needsExport(run)) return request(run, 'workspace_export')
+  if (run.generation > 0 && !run.verifiedOnExhausted && checked(route)) {
+    run.verifiedOnExhausted = true
+    return requestCheck(run, route)
+  }
+  return finish(run, 'budget_exhausted', reason)
+}
+
+const MAX_RESULT_RETRIES = 2
+
+// Accepts a result that fits the schema and moves on to the check. Otherwise the
+// model hears what is wrong, twice at most.
+function submitResult(run, route, value, respond) {
+  const { schema, wrapped } = route.resultSchema
+  const { valid, errors } = validateSchema(wrapped ? route.resultSchema.parameters : schema, value)
+  if (valid) {
+    run.data = wrapped ? value.result : value
+    respond(null)
+    return conclude(run, route)
+  }
+  run.resultRetries = (run.resultRetries ?? 0) + 1
+  respond(errors.join('; '))
+  if (run.resultRetries > MAX_RESULT_RETRIES) return finish(run, 'failed', 'invalid_result')
+}
+
+function finishWithText(run, route) {
+  const { args } = run.facts.at(-1)
+  const text = args.trim().replace(/^```(?:json)?\s*|\s*```$/g, '')
+  let value
+  try { value = JSON.parse(text) } catch {}
+  if (value !== undefined && route.resultSchema.wrapped) value = { result: value }
+  return submitResult(run, route, value ?? null, errors => {
+    if (errors === null) return
+    run.facts.pop()
+    run.facts.push({
+      kind: 'model_error', callId: '', name: '',
+      args: JSON.stringify({ code: 'result_required', message: `Finish by calling ${RESULT_TOOL} with a result that fits its schema. ${value === undefined ? '' : errors}`.trim() })
+    })
+  })
 }
 
 // Execute pure decisions in the same transaction as the journal. Return an
@@ -93,6 +193,9 @@ export function prepare(run, route) {
     return request(run, 'verification')
   }
 
+  // An accepted result ends the run once it has been exported and checked.
+  if (run.data !== undefined) return conclude(run, route)
+
   // If a multi-tool turn queued additional calls, push the next one as
   // `next_call` so Blood dispatches it without charging another model call.
   if (Array.isArray(run.queuedCalls) && run.queuedCalls.length > 0) {
@@ -103,28 +206,19 @@ export function prepare(run, route) {
     }
   }
 
-  const action = route.external ? { kind: 'model' } : nextStep(route.spec.limits.modelCalls, run.facts, route.externalToolNames)
+  const action = route.external ? { kind: 'model' } : replayStep(route.spec.limits.modelCalls, run.facts, route.externalToolNames)
   if (action.kind === 'model') {
     if (run.usage.modelCalls >= route.spec.limits.modelCalls || !reserve(run, route)) {
-      if (run.generation > 0 && !run.verifiedOnExhausted && route.verifyMode !== 'none') {
-        run.verifiedOnExhausted = true
-        return request(run, 'verification')
-      }
-      return finish(run, 'budget_exhausted', 'insufficient_budget')
+      return concludeExhausted(run, route, 'insufficient_budget')
     }
     return request(run, route.external ? 'external' : 'model')
   }
   if (action.kind === 'finish') {
-    if (route.verifyMode === 'none') return finish(run, 'succeeded', 'completed', { status: 'skipped' })
-    return request(run, 'verification')
+    return route.resultSchema && run.data === undefined ? finishWithText(run, route) : conclude(run, route)
   }
   if (action.kind === 'stop') {
-    if (action.code === 'budget_exhausted' && run.generation > 0 && !run.verifiedOnExhausted && route.verifyMode !== 'none') {
-      run.verifiedOnExhausted = true
-      return request(run, 'verification')
-    }
-    const outcome = action.code === 'budget_exhausted' ? 'budget_exhausted' : 'failed'
-    return finish(run, outcome, action.code)
+    if (action.code === 'budget_exhausted') return concludeExhausted(run, route, action.code)
+    return needsExport(run) ? request(run, 'workspace_export') : finish(run, 'failed', action.code)
   }
   const proposal = run.facts.at(-1)
   if (action.kind !== 'tool' || (proposal?.kind !== 'call' && proposal?.kind !== 'next_call') ||
@@ -132,12 +226,21 @@ export function prepare(run, route) {
     throw new Error('Unmatched tool intent')
   }
   const { name, callId } = action
+  const gated = gates(route.hooks, true)
+  if (run.clearedCall !== callId && name !== RESULT_TOOL && gates(route.hooks, !HARMLESS.has(name))) {
+    return request(run, 'hook')
+  }
   emit(run, 'tool.started', { name, callId })
-  const writable = route.spec.policy.allowedPaths
+  if (route.resultSchema && name === RESULT_TOOL) {
+    // Nothing that was queued behind the final result runs.
+    delete run.queuedCalls
+    return submitResult(run, route, JSON.parse(action.args), errors => toolResult(run, action, JSON.stringify(
+      errors === null ? { status: 'accepted' } : { error: 'invalid_result', message: errors })))
+  }
   if (route.toolRegistry?.has(name)) {
     const pending = request(run, 'external_tool')
     // Batch consecutive queued external/MCP tool calls so they run concurrently in one round-trip.
-    if (Array.isArray(run.queuedCalls) && run.queuedCalls.length > 0) {
+    if (!gated && Array.isArray(run.queuedCalls) && run.queuedCalls.length > 0) {
       const extra = []
       while (run.queuedCalls.length > 0 && route.toolRegistry.has(run.queuedCalls[0].name)) {
         extra.push(run.queuedCalls.shift())
@@ -146,83 +249,157 @@ export function prepare(run, route) {
     }
     return pending
   }
+  if (route.workspace && WORKSPACE_TOOLS.has(name)) {
+    const pending = request(run, 'workspace')
+    // One trip to the sandbox runs every file tool that the turn has in a row.
+    while (!gated && WORKSPACE_TOOLS.has(run.queuedCalls?.[0]?.name)) (pending.batch ??= []).push(run.queuedCalls.shift())
+    return pending
+  }
   if (name === 'read_many') {
     if (!route.spec.harness.parallelReads || !validateToolArguments(name, JSON.parse(action.args))) {
       return finish(run, 'failed', 'invalid_read_batch')
     }
     return request(run, 'reads')
   }
-  const snap = getCachedSnapshot(run, route, writable)
-  const result = broker(snap, action)
+  return runLocalTool(run, route, action)
+}
+
+/** Built-in tools that change nothing, so a turn may run a row of them at once. */
+const READ_ONLY = new Set(['read', 'list', 'search', 'glob'])
+
+// Runs a tool against the journal, inside the open transaction. Reads queued right
+// behind a read join it. The reducer still checks each of them, on the next replay.
+function runLocalTool(run, route, action) {
+  for (;;) {
+    const intent = localTool(run, route, action)
+    if (!route.caps?.multiTool || route.hooks?.beforeTool || intent || run.result || !READ_ONLY.has(action.name)) return intent
+    if (!READ_ONLY.has(run.queuedCalls?.[0]?.name)) return
+    action = run.queuedCalls.shift()
+    run.facts.push({ ...action, kind: 'next_call' })
+    emit(run, 'tool.started', { name: action.name, callId: action.callId })
+  }
+}
+
+function localTool(run, route, action) {
+  const { callId } = action
+  const refuse = (error, message) => {
+    emit(run, 'tool.rejected', { code: error, callId })
+    return toolResult(run, action, JSON.stringify({ error, ...(message && { message }) }))
+  }
+  const commit = ({ hashline, ...receipt }, entries, edit) => {
+    const newDigest = commitEdit(run, route, entries, edit)
+    const done = { ...receipt, ...(newDigest && { digest: newDigest }), generation: run.generation }
+    emit(run, 'journal.committed', { ...done, callId })
+    return toolResult(run, action, JSON.stringify({ ...done, ...(hashline && { hashline }) }))
+  }
+  const entries = route.workspace ? [] : getCachedSnapshot(run, route)
+  const result = callTool(run.id, entries, action, { lenient: !!route.caps?.enhancedTools })
   switch (result.kind) {
     case 'recipe':
       if (route.spec.verification.finalOnly) return toolResult(run, action, '{"status":"deferred_until_finish"}')
       return request(run, 'recipe')
     case 'exec':
-      if (!route.exec) {
-        emit(run, 'tool.rejected', { code: 'exec_disabled', callId })
-        return toolResult(run, action, JSON.stringify({ error: 'exec_disabled' }))
-      }
+      if (!route.exec) return refuse('exec_disabled')
       if (!route.exec.allow.includes(result.cmd)) {
         emit(run, 'tool.rejected', { code: 'command_not_allowed', callId })
         return toolResult(run, action, JSON.stringify({ error: 'command_not_allowed', allowed: route.exec.allow }))
       }
       return request(run, 'exec')
     case 'result': return toolResult(run, action, result.output)
-    case 'reject':
-      emit(run, 'tool.rejected', { code: result.code, callId })
-      return toolResult(run, action, JSON.stringify({ error: result.code, message: result.message }))
+    case 'reject': return refuse(result.code, result.message)
     case 'edit': {
-      const { path, text } = result
-      const parsedArgs = JSON.parse(action.args)
-      const isNew = !Object.hasOwn(run.files, path)
-      if (isNew) {
+      const { path, text, hashline } = result
+      const { expected } = JSON.parse(action.args)
+      if (!Object.hasOwn(run.files, path)) {
         if (!route.allowCreate || !isSafeNewPath(path)) {
-          emit(run, 'tool.rejected', { code: 'create_not_allowed', callId })
-          return toolResult(run, action, JSON.stringify({ error: 'create_not_allowed', message: 'creating new files is not enabled on this route' }))
+          return refuse('create_not_allowed', 'creating new files is not enabled on this route')
         }
-      } else if (!canEditPath(path, writable, route)) {
-        emit(run, 'tool.rejected', { code: 'not_writable', callId })
-        return toolResult(run, action, JSON.stringify({ error: 'not_writable', message: 'file is read only' }))
-      } else if (parsedArgs.expected && digest(run.files[path]) !== parsedArgs.expected) {
+      } else if (!canEditPath(path, route)) {
+        return refuse('not_writable', 'file is read only')
+      } else if (expected && digest(run.files[path]) !== expected) {
         throw new Error('Invalid edit receipt')
       }
-      const updated = { ...run.files, [path]: text }
-      const nextDigest = digest(text)
-      if (isNew) {
-        try { snapshot(updated, writable, { allowEmptyWritable: mayLackWritable(route) }) } catch {
-          return toolResult(run, action, JSON.stringify({ error: 'workspace_limit' }))
-        }
-      } else if (Buffer.byteLength(text, 'utf8') > 1024 * 1024) {
+      if (!fitsWorkspace(run, entries, { path, text })) {
         return toolResult(run, action, JSON.stringify({ error: 'workspace_limit' }))
       }
-      run.files = updated
-      const receipt = { path, digest: nextDigest, generation: ++run.generation }
-      updateCachedSnapshotEdit(run, snap, path, text, nextDigest, writable)
-      emit(run, 'journal.committed', { ...receipt, callId })
-      return toolResult(run, action, JSON.stringify(receipt))
+      return commit({ path, hashline }, entries, { path, text })
     }
     case 'delete': {
       const { path } = result
-      if (!route.caps?.deleteFile || !canEditPath(path, writable, route) || !Object.hasOwn(run.files, path)) {
-        emit(run, 'tool.rejected', { code: 'delete_not_allowed', callId })
-        return toolResult(run, action, JSON.stringify({ error: 'delete_not_allowed', message: 'deleting this file is not permitted' }))
+      if (!route.caps?.deleteFile || !canEditPath(path, route) || !Object.hasOwn(run.files, path)) {
+        return refuse('delete_not_allowed', 'deleting this file is not permitted')
       }
-      const updated = { ...run.files }
-      delete updated[path]
-      run.files = updated
-      const receipt = { path, deleted: true, generation: ++run.generation }
-      snapCache.set(run.id, {
-        generation: run.generation,
-        digest: run.digest,
-        files: run.files,
-        entries: snap.filter(e => e.path !== path)
-      })
-      emit(run, 'journal.committed', { ...receipt, callId })
-      return toolResult(run, action, JSON.stringify(receipt))
+      return commit({ path, deleted: true }, entries, { removed: [path] })
+    }
+    case 'move': {
+      const { from, to } = result
+      // A rename deletes one path and creates another, so it needs both permissions.
+      if (!route.caps?.moveFile || !canEditPath(from, route) || !Object.hasOwn(run.files, from) || !isSafeNewPath(to)) {
+        return refuse('move_not_allowed', 'moving this file is not permitted')
+      }
+      // A path from the original source may come back only if it was writable.
+      if (!canEditPath(to, route)) return refuse('not_writable', 'the destination is read only')
+      const edit = { path: to, text: run.files[from], removed: [from] }
+      if (!fitsWorkspace(run, entries, edit)) {
+        return toolResult(run, action, JSON.stringify({ error: 'workspace_limit' }))
+      }
+      return commit({ path: to, from }, entries, edit)
     }
     default: throw new Error('Invalid broker response')
   }
+}
+
+const EDIT_TOOLS = new Set(['apply_patch', 'write_file', 'delete_file', 'move_file'])
+
+/**
+ * Applies the edits of a journal to the files it began with. Every edit has to give
+ * the digest that its receipt recorded.
+ */
+export function replayEdits(start, facts) {
+  let files = start
+  let edits = 0
+  const key = id('replay')
+  facts.forEach((call, i) => {
+    if ((call.kind !== 'call' && call.kind !== 'next_call') || !EDIT_TOOLS.has(call.name)) return
+    const receipt = JSON.parse(facts[i + 1].args)
+    if (receipt.error) return
+    const entries = snapshot(files, Object.keys(files), { allowEmptyWritable: true })
+    const reply = callTool(key, entries, call, { lenient: true })
+    const next = { ...files }
+    if (reply.kind === 'delete') delete next[reply.path]
+    else if (reply.kind === 'move') {
+      next[reply.to] = next[reply.from]
+      delete next[reply.from]
+    } else if (reply.kind === 'edit') next[reply.path] = reply.text
+    if (receipt.deleted ? Object.hasOwn(next, receipt.path) : digest(next[receipt.path] ?? '') !== receipt.digest) {
+      throw new Error('The journal does not reproduce its own edits')
+    }
+    files = Object.fromEntries(Object.entries(next).sort(([a], [b]) => (a < b ? -1 : 1)))
+    edits++
+  })
+  return { files, edits }
+}
+
+// Bring the warm guest to the journal's files. 'full' writes every file every time.
+// 'delta' writes only what the journal changed, so a file that a command changed in
+// the guest stays changed, as it would on a developer's machine. `exact` is for the
+// final check, which must see the journal's version of every file.
+async function syncGuest(dev, run, route, { exact = false } = {}) {
+  const delta = route.syncMode === 'delta' && !(exact && dev.touched)
+  if (delta && dev.generation === run.generation) return
+  const files = {}
+  const synced = new Map()
+  for (const { path, text, digest } of getCachedSnapshot(run, route)) {
+    if (!delta || dev.synced?.get(path) !== digest) files[path] = text
+    synced.set(path, digest)
+  }
+  const removed = [...dev.paths].filter(path => !synced.has(path))
+  await Promise.all(removed.map(path => dev.guest.deleteFile?.(path)))
+  if (Object.keys(files).length) await dev.guest.writeFiles(files)
+  dev.paths = new Set(synced.keys())
+  dev.synced = synced
+  dev.generation = run.generation
+  if (!delta) dev.touched = false
 }
 
 // Run verification either in a fresh VM (default) or inside the already-warm
@@ -250,10 +427,7 @@ async function verify(run, route, signal, recordLease, devSandbox) {
       })
       guest = dev.guest
       signal.throwIfAborted()
-      const removed = [...dev.paths].filter(path => !Object.hasOwn(run.files, path))
-      await Promise.all(removed.map(path => guest.deleteFile?.(path)))
-      await guest.writeFiles({ ...run.files })
-      dev.paths = new Set(Object.keys(run.files))
+      await syncGuest(dev, run, route, { exact: true })
     } else {
       guest = await route.create({ runId: run.id, timeoutMs: remaining(), signal, onAllocated })
       onAllocated(guest.id)
@@ -283,6 +457,62 @@ async function verify(run, route, signal, recordLease, devSandbox) {
     }
   }
   return { cleanup, verification }
+}
+
+/** Starts the warm guest, with the workspace in it when that is where the files live. */
+export async function bootDevGuest(run, route, signal, onAllocated) {
+  const guest = await route.create({
+    runId: run.id + '-dev', timeoutMs: Math.max(1000, run.deadline - Date.now()), signal, ...(onAllocated && { onAllocated })
+  })
+  if (!route.workspace) return guest
+  try {
+    await route.workspace.open(guest, { signal })
+    return guest
+  } catch (error) {
+    await guest.close()
+    throw error
+  }
+}
+
+// File tools, the export and the check of a workspace that lives in the sandbox.
+async function useWorkspace(run, route, signal, recordLease, devSandbox) {
+  const { kind, batch = [] } = run.pending
+  let opened = false
+  let leased = false
+  const onAllocated = sandboxId => {
+    if (!leased) recordLease(sandboxId)
+    leased = true
+  }
+  try {
+    const { guest } = await devSandbox.acquire(async () => {
+      if (run.workspace?.open) throw new Error('Workspace lost')
+      const created = await bootDevGuest(run, route, signal, onAllocated)
+      onAllocated(created.id)
+      return created
+    })
+    opened = true
+    signal.throwIfAborted()
+    const timeoutMs = Math.max(1, run.deadline - Date.now())
+    if (kind === 'workspace_check') {
+      const { exitCode } = await guest.run({ ...structuredClone(route.command), timeoutMs, signal })
+      if (!Number.isInteger(exitCode)) throw new Error('Missing exit code')
+      return {
+        verification: {
+          status: exitCode === 0 ? 'passed' : 'failed', suite: 'verify', exitCode, tree: digest(run.workspace?.patch ?? '')
+        }
+      }
+    }
+    const policy = {
+      writable: route.spec.policy.allowedPaths, allowCreate: !!route.allowCreate,
+      deleteFile: !!route.caps.deleteFile, moveFile: !!route.caps.moveFile, lenient: !!route.caps.enhancedTools
+    }
+    if (kind === 'workspace_export') return { changes: await route.workspace.export(guest, policy, { signal, timeoutMs }) }
+    const calls = [run.facts.at(-1), ...batch]
+    return { results: await route.workspace.call(guest, calls, policy, { signal, timeoutMs }) }
+  } catch {
+    const cleanup = await devSandbox.close()
+    return { workspaceError: signal.aborted ? 'aborted' : opened ? 'workspace_lost' : 'workspace_unavailable', cleanup }
+  }
 }
 
 // Repeat a request only after HTTP 429, which says it was not accepted. Any
@@ -315,23 +545,19 @@ async function execInSandbox(run, route, signal, recordLease, devSandbox) {
   }
   try {
     const dev = await devSandbox.acquire(async () => {
-      const guest = await route.create({
-        runId: run.id + '-dev', timeoutMs: Math.max(1000, remaining()), signal, onAllocated
-      })
+      const guest = await bootDevGuest(run, route, signal, onAllocated)
       onAllocated(guest.id)
       return guest
     })
     signal.throwIfAborted()
     // The guest outlives a command, so files deleted since then must go too.
-    const removed = [...dev.paths].filter(path => !Object.hasOwn(run.files, path))
-    await Promise.all(removed.map(path => dev.guest.deleteFile?.(path)))
-    await dev.guest.writeFiles({ ...run.files })
-    dev.paths = new Set(Object.keys(run.files))
+    if (!route.workspace) await syncGuest(dev, run, route)
     signal.throwIfAborted()
     const timeoutMs = Math.min(route.exec.timeoutMs, Math.max(100, remaining()))
     const emitOutput = route.onExecOutput
       ? (stream => chunk => { try { route.onExecOutput({ runId: run.id, stream, chunk }) } catch {} })
       : null
+    dev.touched = true
     const out = await dev.guest.run({
       cmd, args, timeoutMs, signal,
       ...(emitOutput ? { onStdout: emitOutput('stdout'), onStderr: emitOutput('stderr') } : {})
@@ -347,6 +573,8 @@ async function execInSandbox(run, route, signal, recordLease, devSandbox) {
     }
   } catch (error) {
     const cleanup = await devSandbox.close()
+    // The workspace went with its sandbox, so there is nothing to carry on with.
+    if (route.workspace) return { execError: signal.aborted ? 'aborted' : 'workspace_lost', cleanup }
     if (signal.aborted) return { execError: 'aborted', cleanup }
     return {
       exec: { error: 'exec_failed', message: error?.code ? String(error.code) : 'sandbox_error' },
@@ -371,31 +599,47 @@ function providerFacts(facts) {
 
 export async function dispatch(run, route, signal, recordLease, onDelta, devSandbox) {
   signal.throwIfAborted()
-  const { spec } = route
+  const { spec, hooks } = route
+  if (run.pending.kind === 'hook') {
+    const { callId, name, args } = run.facts.at(-1)
+    const harmless = HARMLESS.has(name)
+    const decision = await decide(hooks, { runId: run.id, callId, name, args: JSON.parse(args), readOnly: harmless }, !harmless, signal)
+    if (!decision.args) return { decision }
+    let text
+    try { text = JSON.stringify(decision.args) } catch {}
+    const parsed = parseAndValidateArgsObject(text)
+    const known = route.toolRegistry?.has(name) || (parsed && validateToolArguments(name, parsed, route.caps))
+    return { decision: parsed && known ? { args: text } : { deny: true, reason: 'The hook returned arguments that do not fit the tool.' } }
+  }
+  if (run.pending.kind.startsWith('workspace')) return useWorkspace(run, route, signal, recordLease, devSandbox)
   if (run.pending.kind === 'reads') {
     const { paths } = JSON.parse(run.facts.at(-1).args)
-    const files = snapshot(run.files, spec.policy.allowedPaths, { allowEmptyWritable: mayLackWritable(route) })
-    return { reads: await readBatch(files, paths, signal) }
+    return { reads: await readBatch(getCachedSnapshot(run, route), paths, signal, run.id) }
   }
   if (run.pending.kind === 'external_tool') {
     const firstCall = run.facts.at(-1)
     const batch = run.pending.batch ?? []
     const remaining = Math.max(1000, run.deadline - Date.now())
+    const purse = createPurse(run, route, 1 + batch.length)
     const execOne = async call => {
       let parsedArgs = {}
       try { parsedArgs = JSON.parse(call.args) } catch {}
       const output = await route.toolRegistry.execute(call.name, parsedArgs, {
         signal,
-        timeoutMs: Math.min(30_000, remaining)
+        timeoutMs: Math.min(30_000, remaining),
+        // For tools that start work of their own, such as delegate.
+        runId: run.id, callId: call.callId, remainingMs: remaining, files: run.files, workspace: route.workspace, purse
       })
       return typeof output === 'string' ? output : JSON.stringify(output)
     }
     if (batch.length === 0) {
-      return { externalTool: await execOne(firstCall) }
+      const externalTool = await execOne(firstCall)
+      return { externalTool, delegatedMicrosUSD: purse.spent }
     }
     const [firstOut, ...batchOutputs] = await Promise.all([execOne(firstCall), ...batch.map(execOne)])
     return {
       externalTool: firstOut,
+      delegatedMicrosUSD: purse.spent,
       externalBatch: batch.map((call, i) => ({ call, output: batchOutputs[i] }))
     }
   }
@@ -447,6 +691,9 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
   }
   const { model, task, harness: h } = route.spec
   const remainingCalls = Math.max(1, spec.limits.modelCalls - run.usage.modelCalls + 1)
+  const about = { runId: run.id, call: run.usage.modelCalls, model: model.id }
+  await observe(hooks, 'beforeModel', { ...about, task: task.text, remainingCalls }, signal)
+  signal.throwIfAborted()
   const completion = await completeWithRetry(() => route.complete({
     model: model.id, task: task.text, facts: providerFacts(run.facts),
     signal, maxOutputTokens: model.maxOutputTokens, stream: !!model.stream, onDelta,
@@ -456,8 +703,15 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     lineReads: !!h.lineReads, optionalPatchDigest: !!h.optionalPatchDigest,
     multiTool: !!h.multiTool, recoverableErrors: !!h.recoverableErrors,
     ...(h.recoverableErrors ? { remainingCalls } : {}),
-    ...(h.compactHistory ? { compactAbove: compactAbove(route) } : {}),
-    ...(run.turnContext ? { turnContext: structuredClone(run.turnContext) } : {}),
+    ...(h.compactHistory ? { compactAbove: compactAbove(route), ...(h.compactLarge && { compactLarge: true }) } : {}),
+    ...(h.enhancedTools && { enhancedTools: true }),
+    ...(route.caps.moveFile && { moveFile: true }),
+    ...(h.concisePrompt && { concisePrompt: true }),
+    ...(h.promptCache && { promptCache: true }),
+    ...(route.readOnly && { readOnly: true }),
+    ...(route.repoMapText && { repoMap: route.repoMapText }),
+    ...(route.resultSchema && { resultSchema: route.resultSchema.parameters }),
+    ...(run.turnContext && Object.keys(run.turnContext).length ? { turnContext: run.turnContext } : {}),
     ...(route.exec ? { execAllow: route.exec.allow } : {}),
     ...(route.toolRegistry?.definitions?.length ? { externalTools: route.toolRegistry.definitions } : {})
   }), spec.limits.rateLimitRetries ?? 0, run.deadline, signal).catch(error => {
@@ -472,6 +726,11 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
       ![usage?.inputTokens, usage?.outputTokens].every(n => Number.isSafeInteger(n) && n >= 0)) {
     throw new Error('Invalid provider response')
   }
+  await observe(hooks, 'afterModel', {
+    ...about, model: reported, usage: { ...usage },
+    ...(modelError ? { error: modelError.code } : fact?.kind === 'done' ? { text: fact.args } : {}),
+    toolCalls: (facts ?? (fact?.kind === 'call' ? [fact] : [])).map(({ callId, name, args }) => ({ callId, name, args }))
+  }, signal)
   if (modelError) {
     if (typeof modelError.code !== 'string' || typeof modelError.message !== 'string') {
       throw new Error('Invalid provider modelError')
@@ -489,8 +748,52 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
   }
 }
 
+function settleHook(run, { deny, reason, args }) {
+  const call = run.facts.at(-1)
+  if (deny) {
+    emit(run, 'tool.rejected', { code: 'denied_by_hook', callId: call.callId })
+    return toolResult(run, call, JSON.stringify({ error: 'denied_by_hook', message: reason }))
+  }
+  // The journal shows the arguments that ran. The original stays in it as replaced.
+  if (args !== undefined && args !== call.args) run.facts[run.facts.length - 1] = { ...call, args }
+  run.clearedCall = call.callId
+}
+
+function settleWorkspaceTools(run, results, batch = []) {
+  run.workspace = { ...run.workspace, open: true }
+  const calls = [run.facts.at(-1), ...batch]
+  calls.forEach((call, i) => {
+    if (i > 0) {
+      run.facts.push({ ...call, kind: 'next_call' })
+      emit(run, 'tool.started', { name: call.name, callId: call.callId })
+    }
+    const { output, edit, error, message } = results[i]
+    if (error) {
+      emit(run, 'tool.rejected', { code: error, callId: call.callId })
+      return toolResult(run, call, JSON.stringify({ error, message }))
+    }
+    if (!edit) return toolResult(run, call, output)
+    run.workspace.exported = false
+    const { hashline, ...receipt } = { ...edit, generation: ++run.generation }
+    emit(run, 'journal.committed', { ...receipt, callId: call.callId })
+    toolResult(run, call, JSON.stringify({ ...receipt, ...(hashline && { hashline }) }))
+  })
+}
+
+function settleExport(run, { files, before, patch, ...changes }) {
+  if (!isDeepStrictEqual(run.files, files)) {
+    run.files = files
+    run.generation++
+    emit(run, 'journal.committed', { generation: run.generation, digest: digest(patch) })
+  }
+  run.workspace = { ...run.workspace, ...changes, patch, exported: true }
+  // The text of the changed files as they were, for a caller that compares.
+  if (Object.keys(before).length) run.workspace.before = before
+}
+
 export function settle(run, response, route) {
-  const { kind, id } = run.pending
+  const { kind, id, batch } = run.pending
+  if (kind === 'workspace' && response) response = { ...response, batch }
   let withinBudget = true
   const inference = kind === 'model' || kind === 'external'
   const sandbox = kind === 'verification' || kind === 'recipe'
@@ -498,7 +801,10 @@ export function settle(run, response, route) {
     if (kind === 'external') run.usage.modelCalls += response.usage.modelCalls
     withinBudget = record(run, response.usage, route)
     if (!response.failure) emit(run, 'model.completed', {
-      call: run.usage.modelCalls, model: response.reported, ...(response.refused && { rateLimited: response.refused })
+      call: run.usage.modelCalls, model: response.reported,
+      inputTokens: response.usage.inputTokens, outputTokens: response.usage.outputTokens,
+      ...(response.usage.cachedInputTokens !== undefined && { cachedInputTokens: response.usage.cachedInputTokens }),
+      ...(response.refused && { rateLimited: response.refused })
     })
   }
   if (kind === 'external') run.cleanup = response ? 'confirmed' : 'unknown'
@@ -513,7 +819,7 @@ export function settle(run, response, route) {
   if (run.phase === 'cancelling') return finish(run, 'cancelled', 'cancelled')
   if (Date.now() >= run.deadline) return finish(run, 'expired', 'wall_limit')
   if (run.pending) {
-    const reason = { model: 'inference_uncertain', external: 'harness_uncertain', reads: 'read_failed', external_tool: 'external_tool_failed' }[kind]
+    const reason = { model: 'inference_uncertain', external: 'harness_uncertain', reads: 'read_failed', external_tool: 'external_tool_failed', hook: 'hook_failed' }[kind]
     return finish(run, 'interrupted', reason ?? 'cleanup_uncertain')
   }
   if (!withinBudget) return finish(run, 'budget_exhausted', 'reported_usage_exceeded')
@@ -526,7 +832,17 @@ export function settle(run, response, route) {
     return finish(run, spent ? 'budget_exhausted' : 'failed', spent ? 'insufficient_budget' : 'harness_' + response.failure)
   }
   if (kind === 'reads') return toolResult(run, run.facts.at(-1), JSON.stringify(response.reads))
+  if (kind === 'hook') return settleHook(run, response.decision)
+  if (response.workspaceError) {
+    if (response.cleanup !== 'not_started') run.cleanup = response.cleanup
+    return finish(run, response.workspaceError === 'workspace_unavailable' ? 'failed' : 'interrupted', response.workspaceError)
+  }
+  if (kind === 'workspace') return settleWorkspaceTools(run, response.results, response.batch)
+  if (kind === 'workspace_export') return settleExport(run, response.changes)
   if (kind === 'external_tool') {
+    if (response.delegatedMicrosUSD) {
+      run.usage.delegatedMicrosUSD = (run.usage.delegatedMicrosUSD ?? 0) + response.delegatedMicrosUSD
+    }
     toolResult(run, run.facts.at(-1), response.externalTool)
     if (Array.isArray(response.externalBatch)) {
       for (const { call, output } of response.externalBatch) {
@@ -542,7 +858,10 @@ export function settle(run, response, route) {
       run.cleanup = response.cleanup
       emit(run, 'sandbox.cleanup', { status: run.cleanup })
     }
-    if (response.execError) return finish(run, 'interrupted', 'exec_' + response.execError)
+    if (response.execError) {
+      return finish(run, 'interrupted', response.execError === 'aborted' ? 'exec_aborted' : response.execError)
+    }
+    if (route.workspace) run.workspace = { ...run.workspace, open: true, exported: false }
     return toolResult(run, run.facts.at(-1), JSON.stringify(response.exec))
   }
   if (kind === 'external') {
@@ -577,7 +896,9 @@ export function settle(run, response, route) {
   emit(run, 'verification.finished', response.verification)
   const passed = response.verification.status === 'passed'
   if (run.verifiedOnExhausted) {
-    return finish(run, passed ? 'succeeded' : 'budget_exhausted', passed ? 'verified' : 'budget_exhausted', response.verification)
+    // A run that owes a structured result has not succeeded without one.
+    const complete = passed && (!route.resultSchema || run.data !== undefined)
+    return finish(run, complete ? 'succeeded' : 'budget_exhausted', complete ? 'verified' : 'budget_exhausted', response.verification)
   }
   if (!passed && (run.repairRounds ?? 0) < (route.maxRepairRounds ?? 0) &&
       run.usage.modelCalls < route.spec.limits.modelCalls && !route.external) {
@@ -586,6 +907,7 @@ export function settle(run, response, route) {
     // Remove the trailing `done` fact and append a bounded verification-failure
     // feedback turn so the agent can repair and retry cleanly.
     if (run.facts.at(-1)?.kind === 'done') run.facts.pop()
+    delete run.data
     run.facts.push({
       kind: 'model_error', callId: '', name: '',
       args: JSON.stringify({
