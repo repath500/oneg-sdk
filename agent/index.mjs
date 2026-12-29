@@ -172,6 +172,11 @@ const HARNESS_CATALOG = Object.freeze([
     notes: 'Claude Code CLI adapter (host-side relay, headless JSON output)'
   },
   {
+    id: 'critique-code',
+    kind: 'external',
+    notes: 'CritiqueCode (@critiquedotsh/harness) author + controller-owned review & verified repair loop (requires shell: enabled)'
+  },
+  {
     id: 'aider',
     kind: 'external',
     notes: 'Aider CLI adapter (--yes-always --no-git, host-side relay)'

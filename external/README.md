@@ -55,6 +55,7 @@ Install a trusted CLI in the sandbox image and specify its absolute path. The br
 | ID | Adapter | Guest requirements |
 | --- | --- | --- |
 | `claude-code` | `claudeCode` | `claude` with `dontAsk` and stream JSON support. Reads and edits are allowed. Bash requires explicit shell access. Use `provider: 'anthropic'`. |
+| `critique-code` | `critiqueCode` | [CritiqueCode](https://github.com/repath500/critique-code) (`@critiquedotsh/harness`, `critique-code` binary) running its controller-owned author, forced review, and verified repair loop in plain JSON mode (`chat --new --json`). Routes inference through the host relay via `CRITIQUE_INFERENCE_BASE_URL` / `OPENROUTER_BASE_URL` / `OPENAI_BASE_URL`. Set `shell: 'enabled'` on both sides. |
 | `aider` | `aider` | Aider with Git, auto-commits, lint and shell suggestions disabled. Omit project `.env` and `.aider.*` configuration. |
 | `goose` | `goose` | Goose with the developer extension. Its shell and file tools ship together, so set `shell: 'enabled'` on both sides. |
 | `amp` | `amp` | Amp execute mode requires shell access and your own `connect` with an Amp-compatible broker. The built-in relay cannot pin models or account for calls on Amp's proprietary service and rejects this route. |

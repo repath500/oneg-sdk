@@ -30,7 +30,7 @@ priv fn is_open_cloud_candidate(choice: Choice) -> bool {
     let has_new_axis =
         (choice.sandbox is .Daytona | .Fly | .Modal)
         || (choice.provider is .Groq | .Together | .DeepSeek | .Xai | .Fireworks | .Mistral | .Cerebras | .Ollama | .LmStudio)
-        || (choice.harness is .Aider | .Goose | .Amp | .Custom)
+        || (choice.harness is .CritiqueCode | .Aider | .Goose | .Amp | .Custom)
     has_new_axis
 }
 

@@ -1,6 +1,6 @@
 import { resolveCli } from './adapters.mjs'
 import { createCliClient } from './cli.mjs'
-export { aider, amp, claudeCode, goose, createCustomHarness } from './adapters.mjs'
+export { aider, amp, claudeCode, critiqueCode, goose, createCustomHarness } from './adapters.mjs'
 import { posix } from 'node:path'
 import { createCodexClient } from './codex.mjs'
 import { createOpenCodeClient } from './opencode.mjs'

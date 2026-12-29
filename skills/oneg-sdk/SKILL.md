@@ -166,7 +166,7 @@ const results = await fixer.parallel([
 
 ### Full Control with `launch()` & `await using`
 
-Need streaming, custom pricing cards, external harnesses (`claudeCode`, `aider`, `goose`, `amp`, `createCustomHarness`), or explicit SQLite journal paths? Use `launch()`:
+Need streaming, custom pricing cards, external harnesses (`claudeCode`, `critiqueCode`, `aider`, `goose`, `amp`, `createCustomHarness`), or explicit SQLite journal paths? Use `launch()`:
 
 ```js
 import { launch } from 'oneg-sdk'

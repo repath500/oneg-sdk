@@ -3,7 +3,7 @@ import type { FetchLike } from '../client/index.mjs'
 import type { PresetId } from '../providers/index.mjs'
 
 type RpcId = 'opencode' | 'codex'
-export type ExternalHarnessId = RpcId | 'claude-code' | 'aider' | 'goose' | 'amp' | 'custom'
+export type ExternalHarnessId = RpcId | 'claude-code' | 'critique-code' | 'aider' | 'goose' | 'amp' | 'custom'
 export interface CliInvocation {
   command: string
   args: string[]
@@ -30,6 +30,7 @@ export interface CliAdapter<Id extends string = string> {
 }
 export declare function createCustomHarness<Id extends string>(definition: CliAdapter<Id>): Readonly<CliAdapter<Id>>
 export declare const claudeCode: CliAdapter<'claude-code'>
+export declare const critiqueCode: CliAdapter<'critique-code'>
 export declare const aider: CliAdapter<'aider'>
 export declare const goose: CliAdapter<'goose'>
 export declare const amp: CliAdapter<'amp'>

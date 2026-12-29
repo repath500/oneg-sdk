@@ -46,6 +46,7 @@ export {
   ExternalHarnessError,
   guestConfig,
   claudeCode,
+  critiqueCode,
   aider,
   goose,
   amp,

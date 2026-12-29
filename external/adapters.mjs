@@ -1,13 +1,14 @@
 import { aider } from './aider.mjs'
 import { amp } from './amp.mjs'
 import { claudeCode } from './claude-code.mjs'
+import { critiqueCode } from './critique-code.mjs'
 import { goose } from './goose.mjs'
 import { createCustomHarness } from './cli.mjs'
 import { fail } from './rpc.mjs'
 
-export { aider, amp, claudeCode, goose, createCustomHarness }
+export { aider, amp, claudeCode, critiqueCode, goose, createCustomHarness }
 
-const builtins = new Map([aider, amp, claudeCode, goose].map(adapter => [adapter.id, adapter]))
+const builtins = new Map([aider, amp, claudeCode, critiqueCode, goose].map(adapter => [adapter.id, adapter]))
 
 export function resolveCli(value) {
   if (typeof value === 'string') return builtins.get(value)

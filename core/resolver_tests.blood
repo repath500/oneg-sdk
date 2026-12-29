@@ -389,6 +389,11 @@ test "open cloud candidates accept new providers, sandboxes, harnesses, and agen
     let ext_amp = resolve_json(make_req_json("amp", "daytona", "M1", "xai", 40))
     assert ext_amp.row == "OPEN_EXTERNAL"
 
+    let ext_critique = resolve_json(make_req_json("critique-code", "boat", "M1", "openrouter", 40))
+    assert ext_critique.row == "OPEN_EXTERNAL"
+    assert ext_critique.code == "DESIGN_ONLY_CANDIDATE"
+    assert !ext_critique.native_candidate()
+
     // Policy guard still rejects offline axes mixed with new cloud axes.
     let bad_mix = resolve_json(make_req_json("blood", "daytona", "scripted", "groq", 8))
     assert bad_mix.code == "OFFLINE_AXIS_MISMATCH"

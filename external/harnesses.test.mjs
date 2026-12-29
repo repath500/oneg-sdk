@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { aider, amp, claudeCode, createCustomHarness, createExternalHarness, createSandboxConnector, goose } from './index.mjs'
+import { aider, amp, claudeCode, critiqueCode, createCustomHarness, createExternalHarness, createSandboxConnector, goose } from './index.mjs'
 
 const context = { prompt: '/run pwd', model: 'm', token: 'run-only', baseUrl: 'http://127.0.0.1:1234/v1',
   writable: ['file'], readOnly: ['notes'], shell: 'disabled', allowCreateDelete: false }
@@ -17,8 +17,9 @@ test('CLI adapters restrict tools, configuration and shell access', () => {
     assert.ok(invocation.args.includes(flag))
   }
   assert.throws(() => aider.buildInvocation({ ...context, readOnly: ['.env'] }), { code: 'unsupported' })
-  for (const adapter of [amp, goose]) assert.throws(() => adapter.buildInvocation(context), { code: 'unsupported' })
+  for (const adapter of [amp, critiqueCode, goose]) assert.throws(() => adapter.buildInvocation(context), { code: 'unsupported' })
   assert.throws(() => createSandboxConnector({ harness: 'amp', provider: 'groq', model: 'm' }), { code: 'unsupported' })
+  assert.throws(() => createSandboxConnector({ harness: 'critique-code', provider: 'groq', model: 'm', sandbox: { binary: '/usr/local/bin/critique-code' } }), { code: 'unsupported' })
   assert.throws(() => createCustomHarness({ id: 'codex', buildInvocation() {}, parseOutput() {} }), { code: 'invalid_input' })
 })
 
@@ -59,6 +60,42 @@ test('Amp accepts only a successful terminal event and relies on its host broker
   assert.equal(events[0].env.AMP_API_KEY, context.token)
   assert.equal(events[0].env.AMP_URL, context.baseUrl)
   assert.deepEqual(events.slice(1), ['stop', 'receipt', 'close'])
+})
+
+test('CritiqueCode routes inference through the host relay and validates JSON envelopes', async () => {
+  const { events, run } = fixture(
+    'critique-code',
+    ['{"schema_version":"critique.code-cli.v1","command":"chat","finalization":"complete"}\n'],
+    { shell: 'enabled' }
+  )
+  assert.deepEqual((await run()).usage, { modelCalls: 1, inputTokens: 2, outputTokens: 3 })
+  assert.equal(events[0].command, 'critique-code')
+  assert.deepEqual(events[0].args.slice(0, 7), ['chat', '--new', '--json', '--cwd', '/guest', '--models', 'm'])
+  assert.equal(events[0].args[7], '--intent')
+  assert.equal(events[0].env.CRITIQUE_INFERENCE_BASE_URL, context.baseUrl)
+  assert.equal(events[0].env.CRITIQUE_API_KEY, context.token)
+  assert.equal(events[0].env.OPENROUTER_BASE_URL, context.baseUrl)
+  assert.equal(events[0].env.OPENROUTER_API_KEY, context.token)
+  assert.equal(events[0].env.CRITIQUE_CODE_TUI, 'plain')
+  assert.deepEqual(events.slice(1), ['stop', 'receipt', 'close'])
+
+  // Also accepts headless author artifact envelopes with termination: complete
+  const headless = fixture(
+    critiqueCode,
+    ['{"schema_version":"critique.author-headless-result.v1","termination":"complete"}\n'],
+    { shell: 'enabled' }
+  )
+  assert.equal((await headless.run()).model, 'm')
+
+  // Rejects kernel_required, blocked, and incomplete envelopes cleanly
+  for (const bad of [
+    '{"schema_version":"critique.code-cli.v1","command":"chat","kind":"kernel_required"}\n',
+    '{"schema_version":"critique.code-cli.v1","command":"chat","finalization":"blocked"}\n',
+    '{"schema_version":"critique.author-headless-result.v1","termination":"incomplete"}\n',
+  ]) {
+    const failing = fixture('critique-code', [bad], { shell: 'enabled' })
+    await assert.rejects(failing.run(), { code: 'agent_stopped', cleanup: 'confirmed' })
+  }
 })
 
 test('custom CLI receives a scoped token and split UTF-8 output', async () => {

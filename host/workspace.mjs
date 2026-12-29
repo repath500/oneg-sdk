@@ -118,7 +118,7 @@ export function registerRoute({
   requireValid(CAPABILITY_FLAGS.every(flag => typeof caps[flag] === 'boolean'), 'capabilities')
   if (harness) {
     requireValid(
-      ['opencode', 'codex', 'claude-code', 'aider', 'goose', 'amp', 'custom'].includes(harness.id) &&
+      ['opencode', 'codex', 'claude-code', 'critique-code', 'aider', 'goose', 'amp', 'custom'].includes(harness.id) &&
       typeof harness.run === 'function',
       'harness'
     )

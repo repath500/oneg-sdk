@@ -435,6 +435,7 @@ export function createSandboxConnector({
     fail('invalid_input', 'Invalid sandbox connector options')
   }
   if (harness === 'goose' && shell !== 'enabled') fail('unsupported', 'Goose developer tools require shell access')
+  if (harness === 'critique-code' && shell !== 'enabled') fail('unsupported', 'CritiqueCode requires shell access')
   if (harness === 'amp') fail('unsupported', 'Amp requires a custom Amp service broker')
   if (adapter && !sandbox?.binary) fail('invalid_input', 'CLI harnesses require a preinstalled sandbox.binary')
   if ((providerId === 'anthropic') !== (harness === 'claude-code')) fail('invalid_input', 'Claude Code requires Anthropic Messages')

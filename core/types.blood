@@ -14,6 +14,7 @@ pub enum Harness {
     OpenCode,
     Codex,
     ClaudeCode,
+    CritiqueCode,
     Aider,
     Goose,
     Amp,
@@ -29,6 +30,8 @@ pub fn Harness.from_id(id: str) -> Option<Harness> {
         .Some(.Codex)
     } else if id == "claude-code" {
         .Some(.ClaudeCode)
+    } else if id == "critique-code" {
+        .Some(.CritiqueCode)
     } else if id == "aider" {
         .Some(.Aider)
     } else if id == "goose" {
@@ -48,6 +51,7 @@ pub fn Harness.as_id(h: Harness) -> str {
         .OpenCode => "opencode",
         .Codex => "codex",
         .ClaudeCode => "claude-code",
+        .CritiqueCode => "critique-code",
         .Aider => "aider",
         .Goose => "goose",
         .Amp => "amp",
