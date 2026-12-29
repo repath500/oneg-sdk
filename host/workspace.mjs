@@ -60,6 +60,7 @@ const CAPABILITY_FLAGS = [
 export function registerRoute({
   revision, repository, commit, files, writable, task, provider, sandbox, model, slot = 'M1',
   recipe, harness, exec, toolRegistry, finalOnly = false, prewarmSandbox = false,
+  verifyMode = 'fresh', verifyReadback = true, compactAboveBytes, onExecOutput,
   stream = false, parallelReads = false, preserveReasoning = false,
   writeFile = false, deleteFile = false, glob = false, lineReads = false,
   optionalPatchDigest = false, multiTool = false, recoverableErrors = false, allowCreate = false,
@@ -69,6 +70,10 @@ export function registerRoute({
     requireValid(text(value, field === 'task' ? 32768 : 256) && value.trim(), field)
   }
   requireValid(typeof provider?.complete === 'function' && typeof sandbox?.create === 'function', 'adapters')
+  requireValid(['fresh', 'reuse', 'none'].includes(verifyMode), 'verifyMode')
+  requireValid(typeof verifyReadback === 'boolean', 'verifyReadback')
+  requireValid(compactAboveBytes === undefined || (Number.isInteger(compactAboveBytes) && compactAboveBytes >= 1024), 'compactAboveBytes')
+  requireValid(onExecOutput === undefined || typeof onExecOutput === 'function', 'onExecOutput')
   if (provider.id === 'openrouter') {
     requireValid(text(provider.upstream, 128) && provider.upstream.trim(), 'pinned upstream')
   }
@@ -147,7 +152,8 @@ export function registerRoute({
       ...(externalToolNames.length > 0 && { externalTools: externalToolNames })
     },
     verification: {
-      suite: 'verify', required: true,
+      suite: 'verify', required: verifyMode !== 'none',
+      ...(verifyMode !== 'fresh' && { mode: verifyMode }),
       ...(finalOnly && { finalOnly: true }),
       ...(maxRepairRounds > 0 && { maxRepairRounds })
     },
@@ -162,6 +168,7 @@ export function registerRoute({
     spec, source, baseSnapshot: entries, command, hash, row: matrix.row, pricing, exec: execPolicy,
     toolRegistry: toolRegistry ?? null, externalToolNames,
     caps, allowCreate, maxRepairRounds, prewarmSandbox: !!prewarmSandbox,
+    verifyMode, verifyReadback, compactAboveBytes, onExecOutput,
     external: harness?.run.bind(harness),
     complete: provider.complete.bind(provider), create: sandbox.create.bind(sandbox)
   }
@@ -172,7 +179,8 @@ export function registerRoute({
 export function registerTemplate({
   id, revision = 'template-1', provider, sandbox, model, slot = 'M1',
   harness, exec, toolRegistry, recipe, allowedRepositories,
-  finalOnly = true, stream = true, parallelReads = true, preserveReasoning = false,
+  finalOnly = true, verifyMode = 'fresh', verifyReadback = true, compactAboveBytes, onExecOutput,
+  stream = true, parallelReads = true, preserveReasoning = false,
   writeFile = true, deleteFile = false, glob = true, lineReads = true,
   optionalPatchDigest = true, multiTool = false, recoverableErrors = true, allowCreate = false,
   compactHistory = !harness && !preserveReasoning, maxRepairRounds = 0, pricing, maxModelCalls = 40, maxOutputTokens = 8192, maxWallSeconds = 600, rateLimitRetries = 2
@@ -188,6 +196,7 @@ export function registerTemplate({
   }
   const defaults = {
     revision, provider, sandbox, model, slot, harness, exec, toolRegistry, recipe, finalOnly,
+    verifyMode, verifyReadback, compactAboveBytes, onExecOutput,
     stream, parallelReads, preserveReasoning, writeFile, deleteFile, glob, lineReads,
     optionalPatchDigest, multiTool, recoverableErrors, allowCreate, compactHistory, maxRepairRounds,
     pricing, modelCalls: maxModelCalls, maxOutputTokens, wallSeconds: maxWallSeconds, rateLimitRetries

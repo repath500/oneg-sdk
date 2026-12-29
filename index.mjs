@@ -1,5 +1,6 @@
 export * from './client/index.mjs'
-export { oneg, parseModelString, parseSandboxString } from './oneg.mjs'
+export { oneg, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
+export { createSandboxSession, SandboxSessionError } from './session.mjs'
 export { createCloudHost } from './host/cloud.mjs'
 export { launch } from './host/launch.mjs'
 export { readGitSource, exportUnifiedDiff } from './host/git.mjs'
@@ -7,12 +8,18 @@ export { closeNativeBridge } from './host/native.mjs'
 export { listen } from './host/server.mjs'
 export {
   createProvider,
+  createProviderRouter,
+  ROUTER_STRATEGIES,
+  DEFAULT_RETRY_STATUSES,
+  DEFAULT_RETRY_CODES,
   PROVIDER_PRESETS,
   SUPPORTED_PROVIDERS,
   parseModelSpec
 } from './providers/index.mjs'
 export {
   createSandboxDriver,
+  createSandboxPool,
+  SandboxPoolError,
   createBoatSandboxDriver,
   createDaytonaSandboxDriver,
   createDockerSandboxDriver,

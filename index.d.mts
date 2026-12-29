@@ -30,8 +30,14 @@ export type {
   ExternalSession,
   GuestSandbox
 } from './external/index.mjs'
-export { oneg, parseModelString, parseSandboxString } from './oneg.mjs'
-export type { OnegAgent, OnegFunction, OnegOptions, OnegParallelItem, OnegResult } from './oneg.mjs'
+export { oneg, parseModelString, parseSandboxString, readDirectoryFiles } from './oneg.mjs'
+export type { OnegAgent, OnegFunction, OnegOptions, OnegParallelItem, OnegResult, OnegStreamEvent } from './oneg.mjs'
+export { createSandboxSession, SandboxSessionError } from './session.mjs'
+export type { SandboxExecResult, SandboxSession, SandboxSessionOptions } from './session.mjs'
+export { createProviderRouter, ROUTER_STRATEGIES, DEFAULT_RETRY_STATUSES, DEFAULT_RETRY_CODES } from './providers/index.mjs'
+export type { ProviderRouteSpec, ProviderRouter, ProviderRouterOptions, ProviderRouterRouteStats, RouterStrategy } from './providers/index.mjs'
+export { createSandboxPool, SandboxPoolError } from './sandboxes/index.mjs'
+export type { SandboxPool, SandboxPoolOptions, SandboxPoolStats } from './sandboxes/index.mjs'
 export {
   connectMcpServer,
   createGitHubTools,
@@ -273,6 +279,8 @@ export interface Pricing {
   inferenceMicrosUSD: number
 }
 
+export type VerifyMode = 'fresh' | 'reuse' | 'none'
+
 export interface Route {
   /** Rotate when trusted configuration changes outside the public spec. */
   revision: string
@@ -290,8 +298,16 @@ export interface Route {
   harness?: ExternalHarness
   /** Opt-in allowlisted commands the agent may run in an isolated dev sandbox. */
   exec?: ExecPolicy
-  /** Boot the dev sandbox in parallel with Turn 1 model inference when exec is enabled. */
+  /** Boot the dev sandbox in parallel with Turn 1 model inference when exec or reuse verify is enabled. */
   prewarmSandbox?: boolean
+  /** Verification VM policy: 'fresh' (default), 'reuse' (reuse warm dev VM), or 'none' (skip verification VM). */
+  verifyMode?: VerifyMode
+  /** Read back every uploaded file before verification command (default true on registerRoute). */
+  verifyReadback?: boolean
+  /** Byte threshold above which obsolete tool outputs are compacted from prompts. */
+  compactAboveBytes?: number
+  /** Stream live stdout/stderr chunks from sandbox exec() calls. */
+  onExecOutput?: (event: { runId: string, stream: 'stdout' | 'stderr', chunk: string }) => void
   /** Optional external tool registry (MCP servers, GitHub tools, custom tools). */
   toolRegistry?: ExternalToolRegistry
   stream?: boolean
@@ -377,6 +393,8 @@ export interface CloudHost {
   interrupt(runId: string, operationId: string): Progress | undefined
   subscribe(runId: string, listener: (event: RunEvent | { kind: 'text.delta', runId: string, data: { operationId: string, text: string } }) => void): () => void
   listActiveRuns(): RunRecord[]
+  getFiles(runId: string): Files | undefined
+  getBaseFiles(runId: string): Files | undefined
   close(): void
   shutdown(): Promise<void>
 }
@@ -415,8 +433,12 @@ export interface LaunchOptions {
   sandboxSpec?: SandboxTierSpec
   strictSandboxSpec?: boolean
   verify?: string | Command | [string, ...string[]]
+  verifyMode?: VerifyMode
+  verifyReadback?: boolean
   exec?: ExecPolicy
   prewarmSandbox?: boolean
+  compactAboveBytes?: number
+  onExecOutput?: (event: { runId: string, stream: 'stdout' | 'stderr', chunk: string }) => void
   harness?: ExternalHarness
   mcpServers?: McpServerConfig[]
   github?: GitHubToolsConfig
@@ -456,6 +478,8 @@ export declare function launch(options: LaunchOptions): Promise<{
   stream(): AsyncGenerator<RunEvent | { kind: 'text.delta', runId: string, data: { operationId: string, text: string } }, void, void>
   wait(): Promise<FinishedRunResult>
   result(): Promise<FinishedRunResult | { status: 'pending', pending: true, runId: string }>
+  files(): Files | undefined
+  baseFiles(): Files | undefined
   cancel(): Promise<unknown>
   close(): Promise<void>
   [Symbol.asyncDispose](): Promise<void>

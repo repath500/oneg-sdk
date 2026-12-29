@@ -10,7 +10,7 @@ import {
   selectSandboxProvider
 } from '../sandboxes/index.mjs'
 
-const SDK_VERSION = '0.2.0'
+const SDK_VERSION = '0.3.0'
 
 const PROVIDER_CATALOG = Object.freeze([
   {
@@ -631,7 +631,16 @@ export const AGENT_TOOL_DEFINITIONS = Object.freeze([
         verify: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Verification command argv run in a fresh isolated sandbox, e.g. ["node", "--test"].'
+          description: 'Optional verification command argv (e.g. ["node", "--test"]). If omitted, skips spinning up a verification VM for maximum speed.'
+        },
+        verifyMode: {
+          type: 'string',
+          enum: ['none', 'reuse', 'fresh'],
+          description: 'Verification VM strategy: "none" skips verify VM, "reuse" runs verify in the warm dev VM, "fresh" boots an isolated verify VM.'
+        },
+        prewarm: {
+          type: 'boolean',
+          description: 'Boot the dev sandbox in parallel with Turn 1 inference (default true when exec or reuse verify is active).'
         },
         execCommands: {
           type: 'array',
@@ -852,6 +861,16 @@ export function createAgentToolset(options = {}) {
       }
     }
 
+    const hasVerify = Boolean(args.verify ?? defaults.verify)
+    const execPolicy =
+      Array.isArray(args.execCommands) && args.execCommands.length
+        ? { allow: args.execCommands }
+        : defaults.exec
+          ? defaults.exec
+          : undefined
+    const verifyMode = args.verifyMode ?? defaults.verifyMode ?? (hasVerify ? (execPolicy ? 'reuse' : 'fresh') : 'none')
+    const prewarm = args.prewarm ?? defaults.prewarm ?? true
+
     const launchOptions = {
       task: args.task,
       ...(args.files ? { files: args.files } : {}),
@@ -861,20 +880,20 @@ export function createAgentToolset(options = {}) {
       provider: providerConfig,
       sandbox: sandboxConfig,
       verify: args.verify ?? defaults.verify ?? ['true'],
-      ...(Array.isArray(args.execCommands) && args.execCommands.length
-        ? { exec: { allow: args.execCommands } }
-        : defaults.exec
-          ? { exec: defaults.exec }
-          : {}),
+      verifyMode,
+      verifyReadback: false,
+      ...(execPolicy ? { exec: execPolicy } : {}),
+      prewarmSandbox: Boolean(prewarm) && (Boolean(execPolicy) || verifyMode === 'reuse'),
       ...(githubConfig ? { github: githubConfig } : {}),
       ...(defaults.mcpServers ? { mcpServers: defaults.mcpServers } : {}),
       ...(defaults.tools ? { tools: defaults.tools } : {}),
       ...(defaults.toolRegistry ? { toolRegistry: defaults.toolRegistry } : {}),
       modelCalls: args.maxCalls ?? defaults.modelCalls ?? 24,
-      maxRepairRounds: args.maxRepairRounds ?? defaults.maxRepairRounds ?? 1,
+      maxRepairRounds: verifyMode === 'none' ? 0 : (args.maxRepairRounds ?? defaults.maxRepairRounds ?? 1),
       wallSeconds: args.wallSeconds ?? defaults.wallSeconds ?? 300,
       multiTool: args.multiTool ?? defaults.multiTool ?? true,
       allowCreate: args.allowCreate ?? defaults.allowCreate ?? true,
+      compactAboveBytes: 32 * 1024,
       writeFile: true,
       glob: true,
       lineReads: true,

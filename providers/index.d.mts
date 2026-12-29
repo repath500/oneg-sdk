@@ -42,3 +42,55 @@ export declare class ProviderError extends Error {
 export declare function isProviderError(value: unknown): value is ProviderError
 /** Returns the URL without a trailing slash. Throws on anything but https, or http on loopback. */
 export declare function validateBaseUrl(baseUrl: unknown): string
+
+export type RouterStrategy = 'failover' | 'fastest' | 'cheapest' | 'round-robin'
+
+export interface ProviderRouteSpec {
+  provider: Provider | Options
+  model?: string
+  id?: string
+  label?: string
+  costPerMillion?: number
+  weight?: number
+}
+
+export interface ProviderRouterOptions {
+  routes: readonly (Provider | ProviderRouteSpec)[]
+  strategy?: RouterStrategy
+  retryStatuses?: readonly number[]
+  retryCodes?: readonly string[]
+  failureThreshold?: number
+  cooldownMs?: number
+  now?: () => number
+  onFailover?: (info: { from: string, to: string, error: unknown, attempt: number }) => void
+}
+
+export interface ProviderRouterRouteStats {
+  readonly index: number
+  readonly label: string
+  readonly providerId: string
+  readonly model: string | null
+  readonly calls: number
+  readonly successes: number
+  readonly failures: number
+  readonly consecutiveFailures: number
+  readonly emaLatencyMs: number | null
+  readonly lastErrorCode: string | null
+  readonly circuit: 'closed' | 'open' | 'half-open'
+  readonly openUntil: number | null
+}
+
+export interface ProviderRouter extends Provider {
+  stats(): Readonly<{
+    strategy: RouterStrategy
+    totalCalls: number
+    totalFailovers: number
+    routes: readonly ProviderRouterRouteStats[]
+  }>
+  reset(): void
+}
+
+export declare const ROUTER_STRATEGIES: readonly RouterStrategy[]
+export declare const DEFAULT_RETRY_STATUSES: readonly number[]
+export declare const DEFAULT_RETRY_CODES: readonly string[]
+export declare function createProviderRouter(options: ProviderRouterOptions): ProviderRouter

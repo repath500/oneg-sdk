@@ -4,6 +4,12 @@
  * format translate to and from it, so validation lives in one place.
  */
 
+export {
+  createProviderRouter,
+  ROUTER_STRATEGIES,
+  DEFAULT_RETRY_STATUSES,
+  DEFAULT_RETRY_CODES,
+} from "./router.mjs";
 import { PROVIDER_PRESETS } from "./presets.mjs";
 export { PROVIDER_PRESETS, SUPPORTED_PROVIDERS, parseModelSpec } from "./presets.mjs";
 import { anthropic } from "./anthropic.mjs";

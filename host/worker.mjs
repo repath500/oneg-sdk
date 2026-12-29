@@ -88,7 +88,10 @@ export function prepare(run, route) {
     run.phase = 'running'
     emit(run, 'attempt.started', { row: route.row })
   }
-  if (route.external && run.externalDone) return request(run, 'verification')
+  if (route.external && run.externalDone) {
+    if (route.verifyMode === 'none') return finish(run, 'succeeded', 'completed', { status: 'skipped' })
+    return request(run, 'verification')
+  }
 
   // If a multi-tool turn queued additional calls, push the next one as
   // `next_call` so Blood dispatches it without charging another model call.
@@ -103,7 +106,7 @@ export function prepare(run, route) {
   const action = route.external ? { kind: 'model' } : nextStep(route.spec.limits.modelCalls, run.facts, route.externalToolNames)
   if (action.kind === 'model') {
     if (run.usage.modelCalls >= route.spec.limits.modelCalls || !reserve(run, route)) {
-      if (run.generation > 0 && !run.verifiedOnExhausted) {
+      if (run.generation > 0 && !run.verifiedOnExhausted && route.verifyMode !== 'none') {
         run.verifiedOnExhausted = true
         return request(run, 'verification')
       }
@@ -111,9 +114,12 @@ export function prepare(run, route) {
     }
     return request(run, route.external ? 'external' : 'model')
   }
-  if (action.kind === 'finish') return request(run, 'verification')
+  if (action.kind === 'finish') {
+    if (route.verifyMode === 'none') return finish(run, 'succeeded', 'completed', { status: 'skipped' })
+    return request(run, 'verification')
+  }
   if (action.kind === 'stop') {
-    if (action.code === 'budget_exhausted' && run.generation > 0 && !run.verifiedOnExhausted) {
+    if (action.code === 'budget_exhausted' && run.generation > 0 && !run.verifiedOnExhausted && route.verifyMode !== 'none') {
       run.verifiedOnExhausted = true
       return request(run, 'verification')
     }
@@ -129,7 +135,16 @@ export function prepare(run, route) {
   emit(run, 'tool.started', { name, callId })
   const writable = route.spec.policy.allowedPaths
   if (route.toolRegistry?.has(name)) {
-    return request(run, 'external_tool')
+    const pending = request(run, 'external_tool')
+    // Batch consecutive queued external/MCP tool calls so they run concurrently in one round-trip.
+    if (Array.isArray(run.queuedCalls) && run.queuedCalls.length > 0) {
+      const extra = []
+      while (run.queuedCalls.length > 0 && route.toolRegistry.has(run.queuedCalls[0].name)) {
+        extra.push(run.queuedCalls.shift())
+      }
+      if (extra.length > 0) pending.batch = extra
+    }
+    return pending
   }
   if (name === 'read_many') {
     if (!route.spec.harness.parallelReads || !validateToolArguments(name, JSON.parse(action.args))) {
@@ -210,13 +225,14 @@ export function prepare(run, route) {
   }
 }
 
-// A fresh VM for every verification. Never run model-supplied commands, carry
-// guest mutations back to the journal, or send command output to inference.
-async function verify(run, route, signal, recordLease) {
+// Run verification either in a fresh VM (default) or inside the already-warm
+// dev VM when verifyMode === 'reuse' to avoid a second cold boot.
+async function verify(run, route, signal, recordLease, devSandbox) {
   let guest
   let cleanup = 'unknown'
   let verification
   let allocated
+  const reuseWarm = route.verifyMode === 'reuse' && devSandbox?.hasWarm?.()
   function onAllocated(sandboxId) {
     if (!sandboxId || typeof sandboxId !== 'string' || (allocated && allocated !== sandboxId)) {
       throw new Error('Invalid sandbox ID')
@@ -226,14 +242,30 @@ async function verify(run, route, signal, recordLease) {
   }
   try {
     const remaining = () => Math.max(1, run.deadline - Date.now())
-    guest = await route.create({ runId: run.id, timeoutMs: remaining(), signal, onAllocated })
-    onAllocated(guest.id)
-    signal.throwIfAborted()
-    await guest.writeFiles({ ...run.files })
-    await Promise.all(Object.entries(run.files).map(async ([path, text]) => {
+    if (reuseWarm) {
+      const dev = await devSandbox.acquire(async () => {
+        const created = await route.create({ runId: run.id, timeoutMs: remaining(), signal, onAllocated })
+        onAllocated(created.id)
+        return created
+      })
+      guest = dev.guest
       signal.throwIfAborted()
-      if (await guest.readFile(path) !== text) throw new Error('Guest source mismatch')
-    }))
+      const removed = [...dev.paths].filter(path => !Object.hasOwn(run.files, path))
+      await Promise.all(removed.map(path => guest.deleteFile?.(path)))
+      await guest.writeFiles({ ...run.files })
+      dev.paths = new Set(Object.keys(run.files))
+    } else {
+      guest = await route.create({ runId: run.id, timeoutMs: remaining(), signal, onAllocated })
+      onAllocated(guest.id)
+      signal.throwIfAborted()
+      await guest.writeFiles({ ...run.files })
+    }
+    if (route.verifyReadback !== false) {
+      await Promise.all(Object.entries(run.files).map(async ([path, text]) => {
+        signal.throwIfAborted()
+        if (await guest.readFile(path) !== text) throw new Error('Guest source mismatch')
+      }))
+    }
     signal.throwIfAborted()
     const { exitCode } = await guest.run({ ...structuredClone(route.command), timeoutMs: remaining(), signal })
     if (!Number.isInteger(exitCode)) throw new Error('Missing exit code')
@@ -244,7 +276,9 @@ async function verify(run, route, signal, recordLease) {
   } catch (error) {
     if (!guest && allocated && error?.details?.cleanupFailed === false) cleanup = 'confirmed'
   } finally {
-    if (guest) {
+    if (reuseWarm) {
+      cleanup = await devSandbox.close()
+    } else if (guest) {
       try { await guest.close(); cleanup = 'confirmed' } catch { cleanup = 'unconfirmed' }
     }
   }
@@ -295,7 +329,13 @@ async function execInSandbox(run, route, signal, recordLease, devSandbox) {
     dev.paths = new Set(Object.keys(run.files))
     signal.throwIfAborted()
     const timeoutMs = Math.min(route.exec.timeoutMs, Math.max(100, remaining()))
-    const out = await dev.guest.run({ cmd, args, timeoutMs, signal })
+    const emitOutput = route.onExecOutput
+      ? (stream => chunk => { try { route.onExecOutput({ runId: run.id, stream, chunk }) } catch {} })
+      : null
+    const out = await dev.guest.run({
+      cmd, args, timeoutMs, signal,
+      ...(emitOutput ? { onStdout: emitOutput('stdout'), onStderr: emitOutput('stderr') } : {})
+    })
     if (!Number.isInteger(out?.exitCode)) throw new Error('Missing exit code')
     const limit = route.exec.maxOutputBytes
     return {
@@ -318,7 +358,8 @@ async function execInSandbox(run, route, signal, recordLease, devSandbox) {
 // About 24k tokens of tool history, or half of what the price card allows for
 // one request if that is less, at roughly four bytes a token.
 const COMPACT_ABOVE_BYTES = 96 * 1024
-const compactAbove = pricing => Math.min(COMPACT_ABOVE_BYTES, pricing ? pricing.maxInputTokens * 2 : Infinity)
+const compactAbove = route =>
+  route.compactAboveBytes ?? Math.min(COMPACT_ABOVE_BYTES, route.pricing ? route.pricing.maxInputTokens * 2 : Infinity)
 
 function providerFacts(facts) {
   let hasNext = false
@@ -337,15 +378,26 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     return { reads: await readBatch(files, paths, signal) }
   }
   if (run.pending.kind === 'external_tool') {
-    const call = run.facts.at(-1)
-    let parsedArgs = {}
-    try { parsedArgs = JSON.parse(call.args) } catch {}
+    const firstCall = run.facts.at(-1)
+    const batch = run.pending.batch ?? []
     const remaining = Math.max(1000, run.deadline - Date.now())
-    const output = await route.toolRegistry.execute(call.name, parsedArgs, {
-      signal,
-      timeoutMs: Math.min(30_000, remaining)
-    })
-    return { externalTool: typeof output === 'string' ? output : JSON.stringify(output) }
+    const execOne = async call => {
+      let parsedArgs = {}
+      try { parsedArgs = JSON.parse(call.args) } catch {}
+      const output = await route.toolRegistry.execute(call.name, parsedArgs, {
+        signal,
+        timeoutMs: Math.min(30_000, remaining)
+      })
+      return typeof output === 'string' ? output : JSON.stringify(output)
+    }
+    if (batch.length === 0) {
+      return { externalTool: await execOne(firstCall) }
+    }
+    const [firstOut, ...batchOutputs] = await Promise.all([execOne(firstCall), ...batch.map(execOne)])
+    return {
+      externalTool: firstOut,
+      externalBatch: batch.map((call, i) => ({ call, output: batchOutputs[i] }))
+    }
   }
   if (run.pending.kind === 'exec') {
     return execInSandbox(run, route, signal, recordLease, devSandbox)
@@ -382,8 +434,12 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     return { files: Object.fromEntries(entries.map(file => [file.path, file.text])), usage, reported: model }
   }
   if (run.pending.kind !== 'model') {
+    const willReuseDev = run.pending.kind === 'verification' && route.verifyMode === 'reuse' && devSandbox?.hasWarm?.()
+    if (willReuseDev) {
+      return verify(run, route, signal, recordLease, devSandbox)
+    }
     const [result, devCleanup] = await Promise.all([
-      verify(run, route, signal, recordLease),
+      verify(run, route, signal, recordLease, devSandbox),
       run.pending.kind === 'verification' && devSandbox ? devSandbox.close() : Promise.resolve('not_started')
     ])
     if (devCleanup === 'unconfirmed') result.cleanup = 'unconfirmed'
@@ -400,7 +456,7 @@ export async function dispatch(run, route, signal, recordLease, onDelta, devSand
     lineReads: !!h.lineReads, optionalPatchDigest: !!h.optionalPatchDigest,
     multiTool: !!h.multiTool, recoverableErrors: !!h.recoverableErrors,
     ...(h.recoverableErrors ? { remainingCalls } : {}),
-    ...(h.compactHistory ? { compactAbove: compactAbove(route.pricing) } : {}),
+    ...(h.compactHistory ? { compactAbove: compactAbove(route) } : {}),
     ...(run.turnContext ? { turnContext: structuredClone(run.turnContext) } : {}),
     ...(route.exec ? { execAllow: route.exec.allow } : {}),
     ...(route.toolRegistry?.definitions?.length ? { externalTools: route.toolRegistry.definitions } : {})
@@ -470,7 +526,17 @@ export function settle(run, response, route) {
     return finish(run, spent ? 'budget_exhausted' : 'failed', spent ? 'insufficient_budget' : 'harness_' + response.failure)
   }
   if (kind === 'reads') return toolResult(run, run.facts.at(-1), JSON.stringify(response.reads))
-  if (kind === 'external_tool') return toolResult(run, run.facts.at(-1), response.externalTool)
+  if (kind === 'external_tool') {
+    toolResult(run, run.facts.at(-1), response.externalTool)
+    if (Array.isArray(response.externalBatch)) {
+      for (const { call, output } of response.externalBatch) {
+        run.facts.push({ ...call, kind: 'next_call' })
+        emit(run, 'tool.started', { name: call.name, callId: call.callId })
+        toolResult(run, call, output)
+      }
+    }
+    return
+  }
   if (kind === 'exec') {
     if (response.cleanup && response.cleanup !== 'not_started') {
       run.cleanup = response.cleanup

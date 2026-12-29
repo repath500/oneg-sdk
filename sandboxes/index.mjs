@@ -23,6 +23,7 @@ import {
   selectSandboxProvider,
 } from "./tiers.mjs";
 import { createVercelSandboxDriver } from "./vercel.mjs";
+import { createSandboxPool, SandboxPoolError } from "./pool.mjs";
 
 export {
   DEFAULT_LIMITS,
@@ -31,6 +32,7 @@ export {
   SANDBOX_TIERS,
   SDK_VERSIONS,
   SandboxDriverError,
+  SandboxPoolError,
   isSandboxDriverError,
   truncateUtf8,
   truncateUtf8Tail,
@@ -40,6 +42,7 @@ export {
   createE2BSandboxDriver,
   createFlySandboxDriver,
   createModalSandboxDriver,
+  createSandboxPool,
   createVercelSandboxDriver,
   getSandboxCatalog,
   parseSandboxShorthand,

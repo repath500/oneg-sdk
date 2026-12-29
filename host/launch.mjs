@@ -44,8 +44,12 @@ export async function launch({
   recoverableErrors = true,
   allowCreate = false,
   compactHistory = !preserveReasoning,
+  compactAboveBytes,
   finalOnly = true,
+  verifyMode = 'fresh',
+  verifyReadback = true,
   prewarmSandbox = false,
+  onExecOutput,
   maxRepairRounds = 0,
   modelCalls = 24,
   maxOutputTokens = 8192,
@@ -105,10 +109,13 @@ export async function launch({
     model,
     recipe,
     ...(isExternal
-      ? { harness, finalOnly }
+      ? { harness, finalOnly, verifyMode, verifyReadback }
       : {
           exec, ...(activeToolRegistry ? { toolRegistry: activeToolRegistry } : {}),
-          finalOnly, prewarmSandbox, stream, parallelReads, preserveReasoning,
+          finalOnly, verifyMode, verifyReadback, prewarmSandbox,
+          ...(compactAboveBytes !== undefined ? { compactAboveBytes } : {}),
+          ...(onExecOutput ? { onExecOutput } : {}),
+          stream, parallelReads, preserveReasoning,
           writeFile, deleteFile, glob, lineReads, optionalPatchDigest,
           multiTool, recoverableErrors, allowCreate, compactHistory, maxRepairRounds,
           pricing, rateLimitRetries
@@ -190,6 +197,8 @@ export async function launch({
       return handle.result()
     },
     result: () => handle.result(),
+    files: () => host.getFiles(handle.id),
+    baseFiles: () => host.getBaseFiles(handle.id),
     cancel: () => handle.cancel(),
     close,
     [Symbol.asyncDispose]: close

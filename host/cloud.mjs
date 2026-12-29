@@ -247,6 +247,9 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
 
   function devHandle(runId) {
     return {
+      hasWarm() {
+        return devGuests.has(runId)
+      },
       prewarm(createGuest) {
         if (devGuests.has(runId)) return
         const entry = { guest: null, paths: new Set(), pending: null }
@@ -332,8 +335,8 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     const route = byHash.get(run.digest)
     const dev = devHandle(runId)
     // Pre-warm the dev sandbox in parallel with the first model call so exec()
-    // starts immediately on turn 2/3 with zero cold-boot wait.
-    if (intent.kind === 'model' && route?.exec && route.prewarmSandbox && run.usage.modelCalls === 1 && !devGuests.has(runId)) {
+    // or verifyMode === 'reuse' starts immediately with zero cold-boot wait.
+    if (intent.kind === 'model' && route?.prewarmSandbox && (route.exec || route.verifyMode === 'reuse') && run.usage.modelCalls === 1 && !devGuests.has(runId)) {
       const remaining = Math.max(1000, run.deadline - Date.now())
       dev.prewarm(() => route.create({ runId: run.id + '-dev', timeoutMs: remaining, signal: controller.signal }))
     }
@@ -430,6 +433,14 @@ export function createCloudHost({ database = ':memory:', routes = [], templates 
     interrupt,
     subscribe,
     listActiveRuns,
+    getFiles(runId) {
+      const run = read(runId)
+      return run ? { ...run.files } : undefined
+    },
+    getBaseFiles(runId) {
+      const run = read(runId)
+      return run ? { ...run.base } : undefined
+    },
     close() {
       if (active.size) throw new Error('Wait for pending operations before closing')
       for (const runId of [...devGuests.keys()]) void closeDevGuest(runId)

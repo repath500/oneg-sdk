@@ -1,6 +1,6 @@
 ---
 name: oneg-sdk
-description: Set up, configure, and launch durable cloud coding agents with LeemerLabs ONeg SDK (v0.2.0) and the AgentRed Blood harness across 16 model providers, 7 sandboxes (Boat, Vercel Sandbox, E2B, Daytona, Fly, Modal, Docker), 7+ harnesses (AgentRed, OpenCode, Codex, Claude Code, Aider, Goose, Amp, custom), portable compute tiers, MCP/GitHub tools, and the turnkey MCP server.
+description: Set up, configure, and launch fast, efficient cloud coding agents with LeemerLabs ONeg SDK (v0.3.0) and the AgentRed Blood harness: warm VM pools, persistent sessions, smart multi-provider failover routing, 16 model providers, 7 sandboxes, 7+ harnesses, portable compute tiers, MCP/GitHub tools, and the turnkey MCP server.
 ---
 
 # ONeg SDK & AgentRed Setup Skill
@@ -16,7 +16,7 @@ Requirements: **Node.js >= 22.19** (built-in `node:sqlite`), **Git**, **Make**, 
 npm install github:repath500/oneg-sdk
 make -C node_modules/oneg-sdk build
 
-# Or clone locally and run all 444 tests (81 Blood + 363 Node)
+# Or clone locally and run all 479 tests (81 Blood + 398 Node)
 git clone https://github.com/repath500/oneg-sdk.git
 cd oneg-sdk
 make test
@@ -56,21 +56,50 @@ Provider API keys **always stay on the host** and are never injected into sandbo
 - **Optional integrations:**
   - `GITHUB_TOKEN` or `GH_TOKEN` (host-side scoped GitHub tools with `allowedRepos`)
 
-## 3. Launch a Verified Cloud Coding Agent in 5 Lines (`oneg()`)
+## 3. Launch a Fast Cloud Coding Agent in 5 Lines (`oneg()`)
 
 ```js
 import { oneg } from 'oneg-sdk'
 
 const res = await oneg('Fix the off-by-one bug in paginate.mjs so page 1 starts at index 0.', {
-  dir: './src',                              // or git: '.' or files: { 'paginate.mjs': '...' }
+  dir: './src',                              // supports include/exclude globs, or git: '.' or files: { ... }
   model: 'openrouter/tencent/hy4.1-flash',   // or 'anthropic/claude-sonnet-4-6', 'groq/llama-3.3-70b-versatile', 'ollama/qwen2.5-coder'
-  sandbox: 'boat:small',                     // or 'vercel:small', 'e2b:medium', 'daytona:large', 'fly:small', 'docker'
-  test: 'node --test',                       // auto-enables sandbox exec + fresh-VM final verification
+  sandbox: 'boat:small',                     // or 'vercel:small', 'e2b:medium', 'daytona:large', 'fly:small', 'docker', or oneg.pool(...)
+  test: 'node --test',                       // reuses prewarmed dev VM (1 VM total); omit for 0 VMs! Use verifyMode: 'fresh' for a separate check VM
   budget: 0.05,                              // hard USD ceiling
-  prewarm: true                              // boots dev VM in parallel with Turn 1 inference
+  apply: true                                // writes changed files straight back to disk (or call res.apply())
 })
 
-console.log(res.ok, res.verified, res.costUSD, res.patch)
+console.log(res.ok, res.changedFiles, res.costUSD)
+```
+
+### Warm VM Pools, Persistent Sessions & Smart Failover Routing
+
+```js
+import { oneg } from 'oneg-sdk'
+
+// 1. 0 ms VM acquisition for high-throughput or parallel agents
+const pool = oneg.pool('boat:small', { minWarm: 2, maxWarm: 6 })
+
+// 2. Automatic failover / fastest-latency routing with circuit breakers
+const router = oneg.router({
+  strategy: 'fastest', // 'failover' | 'fastest' | 'cheapest' | 'round-robin'
+  routes: [
+    { provider: { id: 'groq', apiKey: process.env.GROQ_API_KEY }, model: 'llama-3.3-70b-versatile' },
+    { provider: { id: 'openrouter', upstream: 'tencent', apiKey: process.env.OPENROUTER_API_KEY }, model: 'tencent/hy4.1-flash' }
+  ]
+})
+
+// 3. Persistent sandbox session: run setup once, run multiple agent tasks with 0 ms boot
+const box = await oneg.sandbox(pool, { dir: './app', setup: 'npm ci' })
+try {
+  const r1 = await box.run('Fix auth middleware', { provider: router, model: 'tencent/hy4.1-flash', test: 'npm test' })
+  const r2 = await box.run('Add rate-limit test', { provider: router, model: 'tencent/hy4.1-flash', test: 'npm test' })
+  await box.apply() // write all changes back to ./app
+} finally {
+  await box.close()
+  await pool.close()
+}
 ```
 
 ### Reusable Agent Profiles & Bounded Parallel Runs

@@ -118,3 +118,42 @@ export declare function isSandboxDriverError(value: unknown): value is SandboxDr
 export declare function truncateUtf8(text: string, maxBytes: number): string
 /** Keeps the end of the text, where errors usually are. */
 export declare function truncateUtf8Tail(text: string, maxBytes: number): string
+
+export declare class SandboxPoolError extends Error {
+  readonly code: string
+  readonly provider?: string
+  constructor(message: string, options?: { code?: string, provider?: string, cause?: unknown })
+}
+
+export interface SandboxPoolOptions {
+  minWarm?: number
+  maxWarm?: number
+  idleTtlMs?: number
+  bootTimeoutMs?: number
+  sweepIntervalMs?: number
+  onBootError?: (error: unknown) => void
+  now?: () => number
+}
+
+export interface SandboxPoolStats {
+  readonly provider: SandboxDriverId
+  readonly warm: number
+  readonly booting: number
+  readonly hits: number
+  readonly misses: number
+  readonly expired: number
+  readonly bootErrors: number
+  readonly closed: boolean
+}
+
+export interface SandboxPool<Id extends SandboxDriverId = SandboxDriverId> extends SandboxDriver<Id> {
+  warm(count?: number): Promise<void>
+  stats(): Readonly<SandboxPoolStats>
+  close(): Promise<void>
+  [Symbol.asyncDispose](): Promise<void>
+}
+
+export declare function createSandboxPool<Id extends SandboxDriverId = SandboxDriverId>(
+  driver: SandboxDriver<Id>,
+  options?: SandboxPoolOptions
+): SandboxPool<Id>

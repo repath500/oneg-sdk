@@ -1,8 +1,8 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
+import { mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { launch } from './host/launch.mjs'
-import { createProvider } from './providers/index.mjs'
-import { createSandboxDriver, parseSandboxShorthand } from './sandboxes/index.mjs'
+import { createProvider, createProviderRouter } from './providers/index.mjs'
+import { createSandboxDriver, createSandboxPool, parseSandboxShorthand } from './sandboxes/index.mjs'
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.next', 'dist', 'build', '.turbo', '.cache'])
 
@@ -40,6 +40,38 @@ const KNOWN_PROVIDER_PREFIXES = new Set([
   'openai'
 ])
 
+function globToRegExp(pattern) {
+  let out = '^'
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?'
+          i += 2
+        } else {
+          out += '.*'
+          i += 1
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (ch === '?') {
+      out += '[^/]'
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      out += '\\' + ch
+    } else {
+      out += ch
+    }
+  }
+  return new RegExp(out + '$')
+}
+
+function compileGlobs(patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return null
+  return patterns.map(p => globToRegExp(String(p)))
+}
+
 function splitCommand(cmd) {
   if (Array.isArray(cmd)) return cmd.map(String)
   if (typeof cmd !== 'string' || !cmd.trim()) return ['true']
@@ -64,8 +96,10 @@ function splitCommand(cmd) {
   return out.length ? out : ['true']
 }
 
-function readDirectoryFiles(dirPath, { maxFiles = 200, maxTotalBytes = 3 * 1024 * 1024 } = {}) {
+export function readDirectoryFiles(dirPath, { maxFiles = 500, maxTotalBytes = 4 * 1024 * 1024, include, exclude } = {}) {
   const root = path.resolve(dirPath)
+  const includeRe = compileGlobs(include)
+  const excludeRe = compileGlobs(exclude)
   const files = {}
   let count = 0
   let totalBytes = 0
@@ -75,13 +109,16 @@ function readDirectoryFiles(dirPath, { maxFiles = 200, maxTotalBytes = 3 * 1024 
     for (const entry of entries) {
       if (count >= maxFiles) return
       if (entry.isSymbolicLink()) continue
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue
-        walk(path.join(absDir, entry.name), relPrefix ? `${relPrefix}/${entry.name}` : entry.name)
+        if (excludeRe && excludeRe.some(re => re.test(rel) || re.test(rel + '/'))) continue
+        walk(path.join(absDir, entry.name), rel)
         continue
       }
       if (!entry.isFile()) continue
-      const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+      if (includeRe && !includeRe.some(re => re.test(rel))) continue
+      if (excludeRe && excludeRe.some(re => re.test(rel))) continue
       const abs = path.join(absDir, entry.name)
       const st = statSync(abs)
       if (st.size > 1024 * 1024 || totalBytes + st.size > maxTotalBytes) continue
@@ -97,6 +134,53 @@ function readDirectoryFiles(dirPath, { maxFiles = 200, maxTotalBytes = 3 * 1024 
 
   walk(root, '')
   return files
+}
+
+function diffFileSets(before = {}, after = {}) {
+  const changed = []
+  const keys = new Set([...Object.keys(before), ...Object.keys(after)])
+  for (const k of [...keys].sort()) {
+    const inBefore = Object.hasOwn(before, k)
+    const inAfter = Object.hasOwn(after, k)
+    if (!inBefore && inAfter) changed.push(k)
+    else if (inBefore && !inAfter) changed.push(k)
+    else if (before[k] !== after[k]) changed.push(k)
+  }
+  return changed
+}
+
+function applyFileChanges(targetDir, before = {}, after = {}) {
+  if (!targetDir || typeof targetDir !== 'string') {
+    throw new TypeError('apply(targetDir) requires a target directory path')
+  }
+  const rootReal = realpathSync(path.resolve(targetDir))
+  const written = []
+  const deleted = []
+  const changed = diffFileSets(before, after)
+
+  for (const rel of changed) {
+    if (!rel || path.isAbsolute(rel) || rel.split('/').some(seg => !seg || seg === '.' || seg === '..')) {
+      throw new Error(`Unsafe relative path '${rel}'`)
+    }
+    const dest = path.resolve(rootReal, rel)
+    if (dest !== rootReal && !dest.startsWith(rootReal + path.sep)) {
+      throw new Error(`Path escapes target directory: '${rel}'`)
+    }
+    if (Object.hasOwn(after, rel)) {
+      const parent = path.dirname(dest)
+      mkdirSync(parent, { recursive: true })
+      const parentReal = realpathSync(parent)
+      if (parentReal !== rootReal && !parentReal.startsWith(rootReal + path.sep)) {
+        throw new Error(`Symlink parent escapes target directory: '${rel}'`)
+      }
+      writeFileSync(dest, after[rel], 'utf8')
+      written.push(rel)
+    } else {
+      rmSync(dest, { force: true })
+      deleted.push(rel)
+    }
+  }
+  return { written, deleted }
 }
 
 function firstEnv(env, keys) {
@@ -156,7 +240,7 @@ export function parseSandboxString(spec) {
   }
 }
 
-function resolveProviderOption(providerInput, parsedModel, env) {
+export function resolveProviderOption(providerInput, parsedModel = {}, env = process.env) {
   if (typeof providerInput?.complete === 'function') return providerInput
   let id = typeof providerInput === 'string' ? providerInput : providerInput?.id ?? parsedModel.providerId
   if (!id || id === 'auto') {
@@ -180,7 +264,7 @@ function resolveProviderOption(providerInput, parsedModel, env) {
   return createProvider(base)
 }
 
-function resolveSandboxOption(sandboxInput, tierInput, specInput, env) {
+export function resolveSandboxOption(sandboxInput, tierInput, specInput, env = process.env) {
   if (typeof sandboxInput?.create === 'function') return sandboxInput
   const parsed = typeof sandboxInput === 'string' ? parseSandboxString(sandboxInput) : sandboxInput ?? { id: 'auto' }
   let id = parsed.id
@@ -271,15 +355,12 @@ function normalizeBudgetPricing(budget, pricing) {
   }
 }
 
-/**
- * Clean, zero-boilerplate entry point to run a verified cloud coding agent in one call.
- * Handles auto provider/sandbox env wiring, directory/git loading, pre-warmed sandboxes,
- * and automatic resource cleanup.
- */
-export async function oneg(task, options = {}) {
+function buildLaunchSpec(task, options = {}) {
   const {
     files: rawFiles,
     dir,
+    include,
+    exclude,
     git,
     writable,
     model: rawModel = process.env.ONEG_MODEL ?? process.env.TURNKEEP_MODEL,
@@ -289,6 +370,8 @@ export async function oneg(task, options = {}) {
     spec,
     test: testCmd,
     verify: rawVerify,
+    verifyMode: rawVerifyMode,
+    verifyReadback = false,
     exec: rawExec,
     github: rawGithub,
     mcp: mcpServers,
@@ -301,8 +384,11 @@ export async function oneg(task, options = {}) {
     prewarm = true,
     multiTool = true,
     allowCreate = true,
+    deleteFile = true,
+    compactAboveBytes = 32 * 1024,
     database = ':memory:',
     onDelta,
+    onExecOutput,
     signal,
     env = process.env,
     harness,
@@ -316,73 +402,160 @@ export async function oneg(task, options = {}) {
   const provider = resolveProviderOption(rawProvider, parsedModel, env)
   const sandbox = resolveSandboxOption(rawSandbox, tier, spec, env)
 
-  const files = rawFiles ?? (dir ? readDirectoryFiles(dir) : undefined)
+  const files = rawFiles ?? (dir ? readDirectoryFiles(dir, { include, exclude }) : undefined)
   const normalizedGit =
     typeof git === 'string' ? { cwd: path.resolve(git), commit: 'HEAD' } : git
 
-  const verifyArgv = rawVerify ?? (testCmd ? splitCommand(testCmd) : ['true'])
+  const hasVerifyCommand = rawVerify !== undefined && rawVerify !== false || Boolean(testCmd)
+  const verifyArgv =
+    rawVerify === false
+      ? ['true']
+      : rawVerify ?? (testCmd ? splitCommand(testCmd) : ['true'])
   const verifyBin = Array.isArray(verifyArgv) ? verifyArgv[0] : verifyArgv?.cmd
   const execPolicy =
     rawExec !== undefined
       ? rawExec
-      : verifyBin && verifyBin !== 'true' && /^[A-Za-z0-9._-]{1,64}$/.test(verifyBin)
+      : hasVerifyCommand && verifyBin && verifyBin !== 'true' && /^[A-Za-z0-9._-]{1,64}$/.test(verifyBin)
         ? { allow: [verifyBin] }
         : undefined
 
+  // Speed-first verification defaults:
+  // - No test/verify requested -> 'none' (0 wasted VMs!)
+  // - test/verify + exec enabled -> 'reuse' (verify inside the warm dev VM, 1 VM total!)
+  // - test/verify without exec -> 'fresh' (1 VM total)
+  const verifyMode =
+    rawVerifyMode ??
+    (!hasVerifyCommand ? 'none' : execPolicy ? 'reuse' : 'fresh')
+
   const github = normalizeGitHubOption(rawGithub, env)
   const pricing = normalizeBudgetPricing(budget, rawPricing)
-  const startedAt = performance.now()
 
-  const job = await launchFn({
-    task,
-    ...(files ? { files } : {}),
-    ...(normalizedGit ? { git: normalizedGit } : {}),
-    ...(writable ? { writable } : {}),
-    model: parsedModel.model,
+  return {
+    launchFn,
     provider,
     sandbox,
-    verify: verifyArgv,
-    ...(execPolicy ? { exec: execPolicy } : {}),
-    ...(github ? { github } : {}),
-    ...(mcpServers ? { mcpServers } : {}),
-    ...(tools ? { tools } : {}),
-    ...(harness ? { harness } : {}),
-    ...(pricing ? { pricing } : {}),
-    modelCalls: maxCalls,
-    maxRepairRounds,
-    wallSeconds,
-    prewarmSandbox: prewarm && Boolean(execPolicy),
-    multiTool,
-    allowCreate,
-    database,
-    onDelta,
-    signal
-  })
+    parsedModel,
+    initialFiles: files,
+    dir,
+    launchOptions: {
+      task,
+      ...(files ? { files } : {}),
+      ...(normalizedGit ? { git: normalizedGit } : {}),
+      ...(writable ? { writable } : {}),
+      model: parsedModel.model,
+      provider,
+      sandbox,
+      verify: verifyArgv,
+      verifyMode,
+      verifyReadback,
+      ...(execPolicy ? { exec: execPolicy } : {}),
+      ...(github ? { github } : {}),
+      ...(mcpServers ? { mcpServers } : {}),
+      ...(tools ? { tools } : {}),
+      ...(harness ? { harness } : {}),
+      ...(pricing ? { pricing } : {}),
+      modelCalls: maxCalls,
+      maxRepairRounds: verifyMode === 'none' ? 0 : maxRepairRounds,
+      wallSeconds,
+      prewarmSandbox: prewarm && (Boolean(execPolicy) || verifyMode === 'reuse'),
+      multiTool,
+      allowCreate,
+      deleteFile,
+      compactAboveBytes,
+      database,
+      onDelta,
+      ...(onExecOutput ? { onExecOutput } : {}),
+      signal
+    }
+  }
+}
+
+function formatOnegResult(result, { job, initialFiles, dir, provider, sandbox, parsedModel, startedAt }) {
+  const durationMs = Math.round(performance.now() - startedAt)
+  const costUSD =
+    typeof result.usage?.inferenceMicrosUSD === 'number'
+      ? Number((result.usage.inferenceMicrosUSD / 1_000_000).toFixed(6))
+      : null
+  const finalFiles = job.files?.() ?? {}
+  const baseFiles = job.baseFiles?.() ?? initialFiles ?? {}
+  const changedFiles = diffFileSets(baseFiles, finalFiles)
+  return {
+    ok: result.outcome === 'succeeded',
+    runId: result.runId,
+    outcome: result.outcome,
+    reason: result.reason,
+    verified: result.verification?.status === 'passed',
+    verification: result.verification,
+    patch: result.patch,
+    files: finalFiles,
+    changedFiles,
+    apply(targetDir = dir) {
+      return applyFileChanges(targetDir, baseFiles, finalFiles)
+    },
+    usage: result.usage,
+    costUSD,
+    cleanup: result.cleanup,
+    durationMs,
+    provider: provider.id,
+    sandbox: sandbox.id,
+    model: parsedModel.model,
+    raw: result
+  }
+}
+
+/**
+ * Clean, zero-boilerplate entry point to run a fast, efficient cloud coding agent in one call.
+ * Skips wasted verification VMs when no test/verify command is requested, reuses pre-warmed
+ * dev VMs for fast verification, supports live event/tool/exec streaming, and can apply edits
+ * straight back to disk via `res.apply()` or `apply: true`.
+ */
+export async function oneg(task, options = {}) {
+  const startedAt = performance.now()
+  const { onTool, onEvent, apply = false } = options
+  const ctx = buildLaunchSpec(task, options)
+  const job = await ctx.launchFn(ctx.launchOptions)
+
+  let unsub = null
+  if ((onTool || onEvent) && typeof job.host?.subscribe === 'function') {
+    unsub = job.host.subscribe(job.id, evt => {
+      if (onEvent) { try { onEvent(evt) } catch {} }
+      if (onTool && (evt.kind === 'tool.started' || evt.kind === 'tool.finished' || evt.kind === 'tool.rejected')) {
+        try { onTool(evt) } catch {}
+      }
+    })
+  }
 
   try {
     const result = await job.wait()
-    const durationMs = Math.round(performance.now() - startedAt)
-    const costUSD =
-      typeof result.usage?.inferenceMicrosUSD === 'number'
-        ? Number((result.usage.inferenceMicrosUSD / 1_000_000).toFixed(6))
-        : null
-    return {
-      ok: result.outcome === 'succeeded',
-      runId: result.runId,
-      outcome: result.outcome,
-      reason: result.reason,
-      verified: result.verification?.status === 'passed',
-      verification: result.verification,
-      patch: result.patch,
-      usage: result.usage,
-      costUSD,
-      cleanup: result.cleanup,
-      durationMs,
-      provider: provider.id,
-      sandbox: sandbox.id,
-      model: parsedModel.model,
-      raw: result
+    const formatted = formatOnegResult(result, { ...ctx, job, startedAt })
+    if (apply && formatted.ok && ctx.dir) {
+      formatted.apply(ctx.dir)
     }
+    return formatted
+  } finally {
+    unsub?.()
+    await job.close()
+  }
+}
+
+/**
+ * Stream live events (token deltas, tool calls, journal commits) from a cloud agent run,
+ * ending with `{ kind: 'oneg.result', result }`. Automatically cleans up on exit or break.
+ */
+oneg.stream = async function* streamOneg(task, options = {}) {
+  const startedAt = performance.now()
+  const ctx = buildLaunchSpec(task, options)
+  const job = await ctx.launchFn(ctx.launchOptions)
+  try {
+    for await (const evt of job.stream()) {
+      yield evt
+    }
+    const result = await job.wait()
+    const formatted = formatOnegResult(result, { ...ctx, job, startedAt })
+    if (options.apply && formatted.ok && ctx.dir) {
+      formatted.apply(ctx.dir)
+    }
+    yield { kind: 'oneg.result', result: formatted }
   } finally {
     await job.close()
   }
@@ -397,6 +570,9 @@ oneg.agent = function createAgent(defaults = {}) {
     defaults: Object.freeze({ ...defaults }),
     run(task, overrides = {}) {
       return oneg(task, { ...defaults, ...overrides })
+    },
+    stream(task, overrides = {}) {
+      return oneg.stream(task, { ...defaults, ...overrides })
     },
     parallel(tasks, opts = {}) {
       return oneg.parallel(tasks, { ...defaults, ...opts })
@@ -430,6 +606,33 @@ oneg.parallel = async function runParallel(tasks, options = {}) {
 
   await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, () => worker()))
   return results
+}
+
+/**
+ * Create a warm sandbox pool (0 ms VM acquisition) from any sandbox shorthand or driver.
+ * Example: `const pool = oneg.pool('boat:small', { minWarm: 2 })`
+ */
+oneg.pool = function createPool(sandboxInput, options = {}) {
+  const { env = process.env, tier, spec, ...poolOptions } = options
+  const driver = resolveSandboxOption(sandboxInput, tier, spec, env)
+  return createSandboxPool(driver, poolOptions)
+}
+
+/**
+ * Boot a persistent cloud sandbox session (run setup once, reuse across multiple agent runs).
+ * Example: `const box = await oneg.sandbox('boat:small', { dir: './app', setup: 'npm ci' })`
+ */
+oneg.sandbox = async function openSandbox(sandboxInput, options = {}) {
+  const { createSandboxSession } = await import('./session.mjs')
+  return createSandboxSession({ sandbox: sandboxInput, ...options })
+}
+
+/**
+ * Create a smart multi-provider failover / latency / cost router.
+ * Example: `const router = oneg.router({ routes: [...], strategy: 'fastest' })`
+ */
+oneg.router = function createRouter(options) {
+  return createProviderRouter(options)
 }
 
 export default oneg

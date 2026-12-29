@@ -2,23 +2,27 @@
 
 The [typed SDK](index.d.mts) runs the native **AgentRed** (`blood`) coding harness with a [native tool broker](broker/README.md), a SQLite WAL worker, an ergonomic 5-line API ([`oneg()`](oneg.mjs)), and an optional authenticated loopback HTTP/SSE service. See the [cloud worker guide](CLOUD.md) for registered routes, Git source selection, CLI, crash recovery and opt-in vendor setup.
 
-## 5-line quickstart (`v0.2.0`)
+## 5-line quickstart (`v0.3.0`)
 
 ```js
 import { oneg } from 'oneg-sdk'
 
 const res = await oneg('Fix the off-by-one bug in paginate.mjs', {
-  dir: './src',                            // or git: '.' or files: { ... }
-  model: 'openrouter/tencent/hy4.1-flash', // 16 providers: openrouter, anthropic, openai-*, google, groq, deepseek, together, xai, fireworks, mistral, cerebras, ollama, lmstudio, vercel-gateway, openai-compatible
-  sandbox: 'boat:small',                   // 7 sandboxes: boat, vercel, e2b, daytona, fly, modal, docker (+ :micro|:small|:medium|:large|:xlarge)
-  test: 'node --test',                     // runs in dev VM + fresh-VM final verification
+  dir: './src',                            // or git: '.' or files: { ... }; supports include/exclude globs
+  model: 'openrouter/tencent/hy4.1-flash', // 16 providers + multi-provider failover/fastest router
+  sandbox: 'boat:small',                   // 7 sandboxes + 0 ms warm VM pools (`oneg.pool`)
+  test: 'node --test',                     // reuses prewarmed dev VM by default (1 VM total); omit for 0 VMs!
   budget: 0.05,                            // hard USD ceiling
-  prewarm: true                            // boots dev sandbox in parallel with Turn 1 inference
+  apply: true                              // writes changed files directly back to disk
 })
-console.log(res.ok, res.verified, res.costUSD, res.patch)
+console.log(res.ok, res.changedFiles, res.costUSD)
 ```
 
-Reusable agent profiles (`oneg.agent(defaults)`) and bounded fan-out (`oneg.parallel(tasks, { concurrency })`) are built in; full low-level control stays on [`launch()`](host/launch.mjs) (with `await using job = await launch(...)` support) and `createCloudHost()`.
+- **0-VM / 1-VM speed-first execution:** `oneg()` skips verification VMs completely when no `test`/`verify` is passed (`verifyMode: 'none'`), reuses the prewarmed dev VM when `test`+`exec` are active (`verifyMode: 'reuse'`), and supports strict isolated verification (`verifyMode: 'fresh'`) on demand.
+- **Warm VM Pools (`oneg.pool` / `createSandboxPool`):** Keep clean microVMs pre-booted in the background for **0 ms** acquisition across concurrent runs (`const pool = oneg.pool('boat:small', { minWarm: 2 })`).
+- **Persistent Cloud Sessions (`oneg.sandbox` / `createSandboxSession`):** Boot once, run `setup: 'npm ci'` once, execute commands directly, and run multiple agent tasks on the same warm VM with 0 ms boot and zero repeated installs.
+- **Smart Provider Router (`oneg.router` / `createProviderRouter`):** Automatic failover, `'fastest'` rolling EMA latency routing, `'cheapest'` cost routing, `'round-robin'`, per-route model overrides, and circuit breakers across all 16 providers.
+- **Streaming, profiles & parallel fan-out:** `oneg.stream(task, opts)`, `oneg.agent(defaults)`, `oneg.parallel(tasks, { concurrency })`, `onTool`, `onExecOutput`, and `res.apply()`. Full low-level control stays on [`launch()`](host/launch.mjs) and `createCloudHost()`.
 
 ## Open ecosystem coverage
 
@@ -97,7 +101,7 @@ Blood is now **1.8× faster than `libfx agent`** on 5-call runs and matches `lib
 
 ## New subsystems
 
-- **Ergonomic 5-line API (`oneg.mjs`):** `oneg(task, opts)`, `oneg.agent(defaults)`, `oneg.parallel(tasks, { concurrency })`, `dir:` directory loader, `provider/model` & `sandbox:tier` shorthands, plain USD `budget`, and `prewarm: true` parallel dev-VM boot during Turn 1 inference.
+- **Fast Cloud Agent API (`oneg.mjs`, `session.mjs`):** `oneg(task, opts)`, `oneg.stream()`, `oneg.agent(defaults)`, `oneg.parallel()`, `oneg.pool()` (`0 ms` warm microVM pools), `oneg.sandbox()` (persistent cloud sandbox sessions with one-time `setup` and multi-task reuse), `oneg.router()` (failover / fastest / cheapest multi-provider routing with circuit breakers), `verifyMode: 'none' | 'reuse' | 'fresh'`, `include`/`exclude` globs, live `onExecOutput` streaming, concurrent external tool batching, and `res.apply()` / `apply: true`.
 - **7 Sandbox Drivers & Portable Tiers ([`sandboxes/README.md`](sandboxes/README.md), [`sandboxes/tiers.mjs`](sandboxes/tiers.mjs)):** Zero-dependency REST/CLI drivers for `boat`, `daytona`, `fly`, `modal`, and `docker` (plus optional-SDK `vercel` and `e2b`), portable tier resolution (`micro` | `small` | `medium` | `large` | `xlarge`), and multi-provider ranking (`resolveSandboxSpec`, `selectSandboxProvider`, `getSandboxCatalog`).
 - **16 Model Providers & 7+ Harnesses ([`providers/presets.mjs`](providers/presets.mjs), [`external/README.md`](external/README.md)):** First-class presets for `groq`, `together`, `deepseek`, `xai`, `fireworks`, `mistral`, `cerebras`, `ollama`, and `lmstudio`, plus CLI adapters for `opencode`, `codex`, `claude-code`, `aider`, `goose`, `amp`, and `createCustomHarness()`.
 - **MCP Client, GitHub Access & External Tools ([`tools/`](tools/README.md)):** Connect stdio or Streamable HTTP/SSE MCP servers (`connectMcpServer`), scoped host-side GitHub read/write tools (`createGitHubTools`), and custom tools (`createExternalToolRegistry`) directly into Blood runs via `oneg({ mcp, github, tools })` or `launch({ mcpServers, github, tools })`.
